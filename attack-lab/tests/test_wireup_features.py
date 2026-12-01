@@ -474,13 +474,27 @@ def test_web_ui_logic_endpoint() -> None:
     assert resp.json()["results"][0]["finding"] == "protected"
 
 
-def test_web_ui_logic_endpoint_rejects_outside_lab() -> None:
+def test_web_ui_logic_endpoint_accepts_any_host() -> None:
+    # Giới hạn lab cũ đã gỡ (01/12/2026): /api/logic/run chấp nhận mọi host.
+    # Mock engine để không gửi probe thật ra internet.
     client = TestClient(web_ui.app)
-    resp = client.post("/api/logic/run", json={
-        "target_url": "https://example.com",
-        "endpoint": "/api/v1/vulnerable/users/list/",
-    })
-    assert resp.status_code in (400, 422)
+    seen: dict = {}
+
+    class _FakeEngine:
+        def __init__(self, base_url, timeout=6.0, proxy_prefix=""):
+            seen["base_url"] = base_url
+
+        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10):
+            return {"target_url": "https://example.com", "tests_requested": [],
+                    "results": [], "findings": []}
+
+    with patch.object(web_ui, "LogicExploitEngine", _FakeEngine):
+        resp = client.post("/api/logic/run", json={
+            "target_url": "https://example.com",
+            "endpoint": "/api/v1/vulnerable/users/list/",
+        })
+        assert resp.status_code == 200
+        assert seen["base_url"] == "https://example.com"
 
 
 def test_web_ui_stealth_helpers() -> None:

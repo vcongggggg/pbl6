@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 ATTACK_LAB_DIR = Path(__file__).resolve().parents[1]
@@ -335,20 +337,20 @@ def test_intercepting_proxy_capture_har_and_replay() -> None:
     web_ui._CAPTURE_STORE.clear()
 
 
-def test_scope_allowlist_and_differential_baseline_verification(monkeypatch) -> None:
-    """Phase 0 & 1: Enforce lab allowlist and reject false-positive 2xx matches against benign baseline."""
-    client = TestClient(web_ui.app)
-
-    # External & metadata targets blocked when not in RED_ALLOWED_HOSTS
-    monkeypatch.delenv("RED_ALLOWED_HOSTS", raising=False)
-    for out_of_scope in ("https://example.com", "http://169.254.169.254/latest/meta-data/"):
-        r_bad = client.post("/api/recon", json={"target_url": out_of_scope})
-        assert r_bad.status_code == 400
-
+def test_no_url_scope_limit_and_differential_baseline_verification() -> None:
+    """Phase 0 & 1: Không còn giới hạn host (gỡ 01/12/2026) — validate_http_url
+    chấp nhận mọi http/https URL; chỉ chặn URL sai định dạng hoặc nhúng
+    credentials. Baseline differential vẫn chặn false-positive 2xx."""
+    # Mọi host đều chấp nhận, kể cả host công khai và metadata IP.
+    assert web_ui.validate_http_url("https://example.com") == "https://example.com"
+    assert web_ui.validate_http_url("http://169.254.169.254/latest/meta-data/") == "http://169.254.169.254/latest/meta-data"
     assert web_ui.validate_http_url("http://127.0.0.1:8000/") == "http://127.0.0.1:8000"
     assert web_ui.validate_http_url("http://192.168.1.25:8000") == "http://192.168.1.25:8000"
-    monkeypatch.setenv("RED_ALLOWED_HOSTS", "staging-lab.internal")
     assert web_ui.validate_http_url("https://staging-lab.internal") == "https://staging-lab.internal"
+    # URL sai định dạng vẫn bị chặn.
+    for bad in ("ftp://example.com", "http://", "https://user:pass@example.com"):
+        with pytest.raises(HTTPException, match="valid http:// or https:// URL|credentials"):
+            web_ui.validate_http_url(bad)
 
     # Differential baseline prevents static keyword false positives
     baseline = {

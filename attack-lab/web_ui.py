@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import ipaddress
 import json
 import logging
 import os
@@ -97,41 +96,21 @@ class CaptureTargetRequest(BaseModel):
     target_url: str = Field(..., min_length=1, max_length=512)
 
 
-def _is_allowed_lab_host(hostname: str) -> bool:
-    """Allow localhost, private RFC1918 lab hosts, or hosts explicitly listed in RED_ALLOWED_HOSTS."""
-    host = hostname.strip().lower().strip("[]")
-    if host in ("localhost", "127.0.0.1", "::1"):
-        return True
-    extra_allowed = {
-        h.strip().lower()
-        for h in os.getenv("RED_ALLOWED_HOSTS", "").split(",")
-        if h.strip()
-    }
-    if host in extra_allowed:
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_loopback or (ip.is_private and not ip.is_link_local)
-    except ValueError:
-        return False
-
-
 def validate_http_url(raw_url: str) -> str:
-    """Validate an http/https URL and restrict scanning to authorized lab targets."""
+    """Validate an http/https URL (scheme + hostname, no embedded credentials).
+
+    KHÔNG còn giới hạn phạm vi host: công cụ chấp nhận mọi URL mà người vận
+    hành nhập, kể cả host công khai. Người vận hành chỉ được quét/kiểm thử
+    các hệ thống mà mình có quyền (scope đã duyệt / hệ thống của chính mình);
+    mọi giới hạn lab cũ (localhost/RFC1918/RED_ALLOWED_HOSTS) đã gỡ bỏ theo
+    lệnh của user ngày 01/12/2026.
+    """
     cleaned = raw_url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(status_code=400, detail="target_url/spec_url must be a valid http:// or https:// URL.")
     if parsed.username or parsed.password:
         raise HTTPException(status_code=400, detail="Embedded URL credentials are not allowed.")
-    if not _is_allowed_lab_host(parsed.hostname):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Target host '{parsed.hostname}' is outside the authorized lab scope "
-                "(localhost/RFC1918 or RED_ALLOWED_HOSTS)."
-            ),
-        )
     return cleaned
 
 
@@ -874,8 +853,8 @@ class LogicRunRequest(BaseModel):
 async def run_logic(req: LogicRunRequest) -> dict[str, Any]:
     """Chạy bộ kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment).
 
-    Chỉ chạy trên target lab đã allowlist (validate_http_url + guard host của
-    LogicExploitEngine). Trả về report có từng variant + finding.
+    Không còn giới hạn host: chạy trên mọi target người vận hành nhập (chỉ
+    kiểm thử hệ thống mình có quyền). Trả về report có từng variant + finding.
     """
     target = validate_http_url(req.target_url)
     engine = LogicExploitEngine(base_url=target, timeout=6.0, proxy_prefix=req.proxy_prefix)
