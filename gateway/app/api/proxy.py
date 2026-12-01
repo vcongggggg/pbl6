@@ -1,3 +1,4 @@
+import html
 import json
 import logging
 import threading
@@ -49,7 +50,7 @@ _schema_validator = SchemaValidator()
 _bola_detector = BOLADetector()
 _response_dlp = ResponseDLPGuard()
 
-# RAM TTL cache for runtime WAF mode (PERF-PBL6-001: avoids per-request SQLite SELECT)
+# shortcut: _WAF_MODE_CACHE, _rate_limiter, and _bola_detector live in single-process RAM; keep uvicorn --workers=1 with SQLite and upgrade to Redis for multi-worker scaling.
 _WAF_MODE_CACHE: dict[int, tuple[str | None, float]] = {}
 _WAF_MODE_CACHE_TTL: float = 5.0
 
@@ -332,9 +333,27 @@ def _persist_background_logs(
                             bg_db.commit()
                         except Exception as err:
                             bg_db.rollback()
-                            logger.error(
-                                f"Background group-commit persistence error (batch={len(batch)}): {err}"
+                            logger.warning(
+                                f"Batch commit failed (batch={len(batch)}), retrying per item: {err}"
                             )
+                            for _b, det_kw, rl_kw, tr_kw, _ev in batch:
+                                try:
+                                    if rl_kw is not None:
+                                        SecurityEventService.record_rate_limit(
+                                            db=bg_db, commit=False, **rl_kw
+                                        )
+                                    if det_kw is not None:
+                                        SecurityEventService.record_detection(
+                                            db=bg_db, commit=False, **det_kw
+                                        )
+                                    if tr_kw is not None:
+                                        TrafficService.record_traffic(
+                                            db=bg_db, commit=False, **tr_kw
+                                        )
+                                    bg_db.commit()
+                                except Exception as item_err:
+                                    bg_db.rollback()
+                                    logger.error(f"Per-item background log persistence error: {item_err}")
                         finally:
                             for _b, _d, _r, _t, ev in batch:
                                 ev.set()
@@ -381,6 +400,11 @@ def get_risk_engine() -> RiskEngine:
 def get_decision_engine(settings: object = Depends(get_settings)) -> DecisionEngine:
     """Dependency injecting the policy decision engine instance configured with settings thresholds."""
     cfg = settings if isinstance(settings, Settings) else get_settings()
+    if (
+        float(cfg.risk_rate_limit_threshold) == _decision_engine.monitor_threshold
+        and float(cfg.risk_block_threshold) == _decision_engine.rate_limit_threshold
+    ):
+        return _decision_engine
     return DecisionEngine(
         monitor_threshold=float(cfg.risk_rate_limit_threshold),
         rate_limit_threshold=float(cfg.risk_block_threshold),
@@ -389,11 +413,42 @@ def get_decision_engine(settings: object = Depends(get_settings)) -> DecisionEng
 
 def get_rate_limiter(settings: object = Depends(get_settings)) -> SlidingWindowRateLimiter:
     """Dependency injecting the in-memory sliding window rate limiter instance."""
-    global _rate_limiter
     cfg = settings if isinstance(settings, Settings) else get_settings()
-    if _rate_limiter.default_limit != cfg.rate_limit_per_minute:
-        _rate_limiter.default_limit = cfg.rate_limit_per_minute
+    with _rate_limiter._lock:
+        if _rate_limiter.default_limit != cfg.rate_limit_per_minute:
+            _rate_limiter.default_limit = cfg.rate_limit_per_minute
     return _rate_limiter
+
+
+def _attach_debug_waf_headers(
+    headers: Any,
+    *,
+    settings: Settings,
+    action_label: str,
+    decision_action: str,
+    risk_score: float,
+    rule_score: float,
+    active_waf_mode: str,
+    api_protocol: ApiProtocol,
+    ml_result: Any = None,
+    anomaly_result: Any = None,
+) -> None:
+    """Attach internal WAF telemetry headers only when expose_debug_headers=True."""
+    if not getattr(settings, "expose_debug_headers", False):
+        return
+    headers["X-WAF-Action"] = action_label
+    headers["X-WAF-Decision"] = decision_action
+    headers["X-WAF-Risk-Score"] = str(risk_score)
+    headers["X-WAF-Rule-Score"] = str(round(rule_score, 2))
+    headers["X-WAF-Mode"] = active_waf_mode
+    headers["X-WAF-API-Protocol"] = api_protocol.value
+    if ml_result and ml_result.model_loaded:
+        headers["X-WAF-ML-Score"] = str(ml_result.risk_score)
+        headers["X-WAF-ML-Type"] = ml_result.attack_type
+        headers["X-WAF-ML-Latency"] = f"{ml_result.latency_ms}ms"
+    if anomaly_result and anomaly_result.model_loaded:
+        headers["X-WAF-Anomaly-Score"] = str(anomaly_result.anomaly_score)
+        headers["X-WAF-Anomaly-Latency"] = f"{anomaly_result.latency_ms}ms"
 
 
 def get_ml_detector() -> MLDetector:
@@ -404,6 +459,195 @@ def get_ml_detector() -> MLDetector:
 def get_anomaly_detector_dep() -> AnomalyDetector:
     """Dependency injecting the anomaly detection service instance."""
     return _anomaly_detector
+
+
+def _is_browser_html_request(request: Request) -> bool:
+    """Return True only for direct browser page navigations expecting HTML (never API/XHR/curl)."""
+    if request.url.path.startswith("/api/"):
+        return False
+    if request.headers.get("x-requested-with", "").lower() == "xmlhttprequest":
+        return False
+    accept = request.headers.get("accept", "").lower()
+    return "text/html" in accept and "application/json" not in accept
+
+
+def _render_waf_block_html(
+    *,
+    status_code: int,
+    title: str,
+    attack_type: str,
+    risk_score: float,
+    matched_rules: list[str],
+    request_id: str,
+    reason: str,
+    path_display: str,
+) -> bytes:
+    """Render a self-contained dark-themed [SHIELD] WAF HTML block page with escaped fields."""
+    safe_title = html.escape(title)
+    safe_attack = html.escape(attack_type or "THREAT")
+    safe_rules = html.escape(", ".join(matched_rules) if matched_rules else "AI / Behavioral Policy")
+    safe_req_id = html.escape(request_id or "N/A")
+    safe_reason = html.escape(reason or "Request blocked by Web Application Firewall policy.")
+    safe_path = html.escape(path_display or "/")
+    badge_label = "HTTP 429 TOO MANY REQUESTS" if status_code == 429 else "HTTP 403 FORBIDDEN"
+
+    page = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{badge_label} - [SHIELD] WAF</title>
+  <style>
+    :root {{
+      --bg: #070b14;
+      --card: #0f172a;
+      --border: rgba(248, 113, 113, 0.35);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --danger: #f87171;
+      --danger-bg: rgba(239, 68, 68, 0.14);
+      --accent: #38bdf8;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(circle at top, #1e1b4b 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 720px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--danger-bg);
+      border: 1px solid var(--border);
+      color: var(--danger);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+    }}
+    h1 {{
+      margin: 16px 0 6px;
+      font-size: 24px;
+      line-height: 1.3;
+    }}
+    .subtitle {{
+      margin: 0 0 22px;
+      color: var(--muted);
+      font-size: 14px;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }}
+    @media (max-width: 600px) {{
+      .grid {{ grid-template-columns: 1fr; }}
+    }}
+    .item {{
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }}
+    .item.full {{ grid-column: 1 / -1; }}
+    .label {{
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }}
+    .value {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      color: var(--text);
+      word-break: break-word;
+    }}
+    .value.danger {{ color: var(--danger); font-weight: 700; }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 22px;
+    }}
+    .btn {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: rgba(30, 41, 59, 0.85);
+      color: var(--text);
+    }}
+    .btn-primary {{
+      background: #dc2626;
+      border-color: #ef4444;
+      color: #fff;
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">🛡️ {badge_label}</span>
+    <h1>Yêu cầu đã bị chặn bởi [SHIELD] WAF</h1>
+    <p class="subtitle">{safe_title} — Access blocked by Web API Security Platform.</p>
+    <section class="grid">
+      <div class="item">
+        <div class="label">Attack Type</div>
+        <div class="value danger">{safe_attack}</div>
+      </div>
+      <div class="item">
+        <div class="label">Risk Score</div>
+        <div class="value danger">{risk_score:.1f} / 100</div>
+      </div>
+      <div class="item">
+        <div class="label">Matched Rules</div>
+        <div class="value">{safe_rules}</div>
+      </div>
+      <div class="item">
+        <div class="label">Request ID</div>
+        <div class="value">{safe_req_id}</div>
+      </div>
+      <div class="item full">
+        <div class="label">Blocked Path</div>
+        <div class="value">{safe_path}</div>
+      </div>
+      <div class="item full">
+        <div class="label">Reason</div>
+        <div class="value">{safe_reason}</div>
+      </div>
+    </section>
+    <div class="actions">
+      <button type="button" class="btn btn-primary" onclick="if (history.length > 1) {{ history.back(); }} else {{ window.location.href = '/'; }}">← Quay lại Bookie</button>
+      <a class="btn" href="/">Trang chủ Bookie</a>
+    </div>
+  </main>
+</body>
+</html>"""
+    return page.encode("utf-8")
 
 
 @router.api_route(
@@ -464,8 +708,11 @@ async def proxy_endpoint(
                     media_type="application/problem+json",
                     headers={
                         "X-Request-ID": request_id,
-                        "X-WAF-Decision": "BLOCK",
-                        "X-WAF-Block-Reason": "BODY_TOO_LARGE",
+                        **(
+                            {"X-WAF-Decision": "BLOCK", "X-WAF-Block-Reason": "BODY_TOO_LARGE"}
+                            if getattr(settings, "expose_debug_headers", False)
+                            else {}
+                        ),
                     },
                 )
         except ValueError:
@@ -491,8 +738,11 @@ async def proxy_endpoint(
                 media_type="application/problem+json",
                 headers={
                     "X-Request-ID": request_id,
-                    "X-WAF-Decision": "BLOCK",
-                    "X-WAF-Block-Reason": "BODY_TOO_LARGE",
+                    **(
+                        {"X-WAF-Decision": "BLOCK", "X-WAF-Block-Reason": "BODY_TOO_LARGE"}
+                        if getattr(settings, "expose_debug_headers", False)
+                        else {}
+                    ),
                 },
             )
         body_chunks.append(chunk)
@@ -534,27 +784,41 @@ async def proxy_endpoint(
                     "action": "MONITOR",
                 }
             else:
-                rate_limit_body = json.dumps({
-                    "type": "https://api.bookie.local/errors/rate-limit-exceeded",
-                    "title": "Too Many Requests: Rate Limit Exceeded",
-                    "status": 429,
-                    "detail": (
-                        f"Rate limit quota exceeded for scope '{rate_limit_result.scope}' "
-                        f"({rate_limit_result.current_count}/{rate_limit_result.limit} requests per "
-                        f"{int(rate_limit_result.window_seconds)}s). Please retry after {rate_limit_result.retry_after} seconds."
-                    ),
-                    "instance": f"/api/proxy/{path}",
-                    "blocked": True,
-                    "error": "RATE_LIMIT_EXCEEDED",
-                    "message": "Rate limit exceeded. Temporary access restricted by [SHIELD] WAF.",
-                    "request_id": request_id,
-                    "client_ip": client_ip,
-                    "scope": rate_limit_result.scope,
-                    "limit": rate_limit_result.limit,
-                    "current_count": rate_limit_result.current_count,
-                    "retry_after": rate_limit_result.retry_after,
-                    "window_seconds": rate_limit_result.window_seconds,
-                }).encode("utf-8")
+                is_html = _is_browser_html_request(request)
+                rate_limit_detail = (
+                    f"Rate limit quota exceeded for scope '{rate_limit_result.scope}' "
+                    f"({rate_limit_result.current_count}/{rate_limit_result.limit} requests per "
+                    f"{int(rate_limit_result.window_seconds)}s). Please retry after {rate_limit_result.retry_after} seconds."
+                )
+                if is_html:
+                    rate_limit_body = _render_waf_block_html(
+                        status_code=429,
+                        title="Too Many Requests: Rate Limit Exceeded",
+                        attack_type="RATE_LIMIT_EXCEEDED",
+                        risk_score=75.0,
+                        matched_rules=[f"scope:{rate_limit_result.scope}"],
+                        request_id=request_id,
+                        reason=rate_limit_detail,
+                        path_display=path_norm,
+                    )
+                else:
+                    rate_limit_body = json.dumps({
+                        "type": "https://api.bookie.local/errors/rate-limit-exceeded",
+                        "title": "Too Many Requests: Rate Limit Exceeded",
+                        "status": 429,
+                        "detail": rate_limit_detail,
+                        "instance": f"/api/proxy/{path}",
+                        "blocked": True,
+                        "error": "RATE_LIMIT_EXCEEDED",
+                        "message": "Rate limit exceeded. Temporary access restricted by [SHIELD] WAF.",
+                        "request_id": request_id,
+                        "client_ip": client_ip,
+                        "scope": rate_limit_result.scope,
+                        "limit": rate_limit_result.limit,
+                        "current_count": rate_limit_result.current_count,
+                        "retry_after": rate_limit_result.retry_after,
+                        "window_seconds": rate_limit_result.window_seconds,
+                    }).encode("utf-8")
 
                 elapsed_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
                 background_tasks.add_task(
@@ -585,21 +849,25 @@ async def proxy_endpoint(
                     },
                 )
 
-                return Response(
-                    content=rate_limit_body,
-                    status_code=429,
-                    media_type="application/json",
-                    headers={
-                        "Retry-After": str(rate_limit_result.retry_after),
-                        "X-RateLimit-Limit": str(rate_limit_result.limit),
-                        "X-RateLimit-Remaining": "0",
-                        "X-RateLimit-Reset": str(rate_limit_result.retry_after),
-                        "X-Request-ID": request_id,
+                rl_headers = {
+                    "Retry-After": str(rate_limit_result.retry_after),
+                    "X-RateLimit-Limit": str(rate_limit_result.limit),
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(rate_limit_result.retry_after),
+                    "X-Request-ID": request_id,
+                }
+                if getattr(settings, "expose_debug_headers", False):
+                    rl_headers.update({
                         "X-WAF-Action": "RATE_LIMIT",
                         "X-WAF-Decision": "RATE_LIMIT",
                         "X-WAF-Risk-Score": "75.0",
                         "X-WAF-Mode": active_waf_mode,
-                    },
+                    })
+                return Response(
+                    content=rate_limit_body,
+                    status_code=429,
+                    media_type="text/html; charset=utf-8" if is_html else "application/json",
+                    headers=rl_headers,
                 )
 
     # 4-5. Offload synchronous CPU-bound WAF inspection onto worker thread (PERF-PBL6-001)
@@ -684,18 +952,20 @@ async def proxy_endpoint(
                 },
             )
 
-            return Response(
-                content=body_resp,
-                status_code=400,
-                media_type="application/json",
-                headers={
-                    "X-Request-ID": request_id,
+            schema_headers = {"X-Request-ID": request_id}
+            if getattr(settings, "expose_debug_headers", False):
+                schema_headers.update({
                     "X-WAF-Action": "BLOCKED",
                     "X-WAF-Decision": "BLOCK",
                     "X-WAF-Risk-Score": "100.0",
                     "X-WAF-Mode": active_waf_mode,
                     "X-WAF-Schema-Violation": str(len(schema_violations)),
-                },
+                })
+            return Response(
+                content=body_resp,
+                status_code=400,
+                media_type="application/json",
+                headers=schema_headers,
             )
 
     # 6. Phase 7: Stateful BOLA/IDOR Check + Weighted Risk Score (Rule 40% + Supervised ML 35% + Anomaly 25%)
@@ -836,47 +1106,61 @@ async def proxy_endpoint(
             primary_family = ml_result.attack_type
         else:
             primary_family = "UNKNOWN"
-        block_content = json.dumps({
-            "type": "https://api.bookie.local/errors/waf-forbidden",
-            "title": "Forbidden by Web Application Firewall",
-            "blocked": True,
-            "status": 403,
-            "error": "WAF_ACCESS_DENIED",
-            "message": "Access blocked by [SHIELD] Web API Security Platform (WAF).",
-            "detail": decision.reason,
-            "instance": f"/api/proxy/{path}",
-            "request_id": request_id,
-            "decision": decision.action.value,
-            "action": "BLOCKED",
-            "attack_type": primary_family,
-            "risk_score": decision.risk_score,
-            "threat_score": decision.risk_score,
-            "matched_rules": [m.rule_id for m in detection_result.matches],
-            "breakdown": risk_breakdown.to_dict(),
-            "reason": decision.reason,
-        }).encode("utf-8")
+        is_html = _is_browser_html_request(request)
+        if is_html:
+            block_content = _render_waf_block_html(
+                status_code=403,
+                title="Forbidden by Web Application Firewall",
+                attack_type=primary_family if getattr(settings, "expose_debug_headers", False) else "SECURITY_POLICY",
+                risk_score=decision.risk_score if getattr(settings, "expose_debug_headers", False) else 0.0,
+                matched_rules=[m.rule_id for m in detection_result.matches] if getattr(settings, "expose_debug_headers", False) else [],
+                request_id=request_id,
+                reason=decision.reason if getattr(settings, "expose_debug_headers", False) else "Request blocked by Web Application Firewall policy.",
+                path_display=path_norm,
+            )
+        else:
+            block_payload: dict[str, Any] = {
+                "type": "https://api.bookie.local/errors/waf-forbidden",
+                "title": "Forbidden by Web Application Firewall",
+                "blocked": True,
+                "status": 403,
+                "error": "WAF_ACCESS_DENIED",
+                "message": "Access blocked by [SHIELD] Web API Security Platform (WAF).",
+                "request_id": request_id,
+            }
+            if getattr(settings, "expose_debug_headers", False):
+                block_payload.update({
+                    "detail": decision.reason,
+                    "instance": f"/api/proxy/{path}",
+                    "decision": decision.action.value,
+                    "action": "BLOCKED",
+                    "attack_type": primary_family,
+                    "risk_score": decision.risk_score,
+                    "threat_score": decision.risk_score,
+                    "matched_rules": [m.rule_id for m in detection_result.matches],
+                    "breakdown": risk_breakdown.to_dict(),
+                    "reason": decision.reason,
+                })
+            block_content = json.dumps(block_payload).encode("utf-8")
 
-        block_headers = {
-            "X-Request-ID": request_id,
-            "X-WAF-Action": "BLOCKED",
-            "X-WAF-Decision": decision.action.value,
-            "X-WAF-Risk-Score": str(decision.risk_score),
-            "X-WAF-Rule-Score": str(round(rule_score, 2)),
-            "X-WAF-Mode": active_waf_mode,
-            "X-WAF-API-Protocol": api_protocol.value,
-        }
-        if ml_result and ml_result.model_loaded:
-            block_headers["X-WAF-ML-Score"] = str(ml_result.risk_score)
-            block_headers["X-WAF-ML-Type"] = ml_result.attack_type
-            block_headers["X-WAF-ML-Latency"] = f"{ml_result.latency_ms}ms"
-        if anomaly_result and anomaly_result.model_loaded:
-            block_headers["X-WAF-Anomaly-Score"] = str(anomaly_result.anomaly_score)
-            block_headers["X-WAF-Anomaly-Latency"] = f"{anomaly_result.latency_ms}ms"
+        block_headers: dict[str, str] = {"X-Request-ID": request_id}
+        _attach_debug_waf_headers(
+            block_headers,
+            settings=settings,
+            action_label="BLOCKED",
+            decision_action=decision.action.value,
+            risk_score=decision.risk_score,
+            rule_score=rule_score,
+            active_waf_mode=active_waf_mode,
+            api_protocol=api_protocol,
+            ml_result=ml_result,
+            anomaly_result=anomaly_result,
+        )
 
         response = Response(
             content=block_content,
             status_code=403,
-            media_type="application/json",
+            media_type="text/html; charset=utf-8" if is_html else "application/json",
             headers=block_headers,
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
@@ -892,43 +1176,61 @@ async def proxy_endpoint(
         retry_after_sec = risk_rl_result.retry_after if risk_rl_result.is_limited else 60
         quota_limit = risk_rl_result.limit
         quota_current = risk_rl_result.current_count
-        rate_limit_body = json.dumps({
-            "type": "https://api.bookie.local/errors/risk-rate-limit-exceeded",
-            "title": "Too Many Requests: Elevated Risk Throttled",
-            "status": 429,
-            "detail": (
-                f"Request throttled due to elevated risk score ({decision.risk_score:.1f}). "
-                f"Quota restricted for scope '{risk_rl_result.scope}'. Please retry after {retry_after_sec} seconds."
-            ),
-            "instance": f"/api/proxy/{path}",
-            "blocked": True,
-            "error": "RISK_RATE_LIMIT_EXCEEDED",
-            "message": "Elevated risk traffic throttled by [SHIELD] Multi-Tier Policy Engine.",
-            "request_id": request_id,
-            "client_ip": client_ip,
-            "scope": risk_rl_result.scope,
-            "limit": quota_limit,
-            "current_count": quota_current,
-            "retry_after": retry_after_sec,
-            "risk_score": decision.risk_score,
-        }).encode("utf-8")
+        is_html = _is_browser_html_request(request)
+        rate_limit_detail = (
+            f"Request throttled due to elevated risk score ({decision.risk_score:.1f}). "
+            f"Quota restricted for scope '{risk_rl_result.scope}'. Please retry after {retry_after_sec} seconds."
+        )
+        if is_html:
+            rate_limit_body = _render_waf_block_html(
+                status_code=429,
+                title="Too Many Requests: Elevated Risk Throttled",
+                attack_type="RATE_LIMIT_THROTTLED",
+                risk_score=decision.risk_score,
+                matched_rules=[f"scope:{risk_rl_result.scope}"],
+                request_id=request_id,
+                reason=rate_limit_detail,
+                path_display=path_norm,
+            )
+        else:
+            rate_limit_body = json.dumps({
+                "type": "https://api.bookie.local/errors/risk-rate-limit-exceeded",
+                "title": "Too Many Requests: Elevated Risk Throttled",
+                "status": 429,
+                "detail": rate_limit_detail,
+                "instance": f"/api/proxy/{path}",
+                "blocked": True,
+                "error": "RISK_RATE_LIMIT_EXCEEDED",
+                "message": "Elevated risk traffic throttled by [SHIELD] Multi-Tier Policy Engine.",
+                "request_id": request_id,
+                "client_ip": client_ip,
+                "scope": risk_rl_result.scope,
+                "limit": quota_limit,
+                "current_count": quota_current,
+                "retry_after": retry_after_sec,
+                "risk_score": decision.risk_score,
+            }).encode("utf-8")
 
-        response = Response(
-            content=rate_limit_body,
-            status_code=429,
-            media_type="application/json",
-            headers={
-                "Retry-After": str(retry_after_sec),
-                "X-RateLimit-Limit": str(quota_limit),
-                "X-RateLimit-Remaining": "0",
-                "X-RateLimit-Reset": str(retry_after_sec),
-                "X-Request-ID": request_id,
+        risk_rl_headers = {
+            "Retry-After": str(retry_after_sec),
+            "X-RateLimit-Limit": str(quota_limit),
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(retry_after_sec),
+            "X-Request-ID": request_id,
+        }
+        if getattr(settings, "expose_debug_headers", False):
+            risk_rl_headers.update({
                 "X-WAF-Action": "RATE_LIMIT",
                 "X-WAF-Decision": "RATE_LIMIT",
                 "X-WAF-Risk-Score": str(decision.risk_score),
                 "X-WAF-Mode": active_waf_mode,
                 "X-WAF-API-Protocol": api_protocol.value,
-            },
+            })
+        response = Response(
+            content=rate_limit_body,
+            status_code=429,
+            media_type="text/html; charset=utf-8" if is_html else "application/json",
+            headers=risk_rl_headers,
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
         response_size = len(rate_limit_body)
@@ -994,24 +1296,26 @@ async def proxy_endpoint(
                     }
 
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
-        # Attach security headers
-        response.headers["X-WAF-Action"] = decision.action.value
-        response.headers["X-WAF-Decision"] = decision.action.value
-        response.headers["X-WAF-Risk-Score"] = str(decision.risk_score)
-        response.headers["X-WAF-Rule-Score"] = str(round(rule_score, 2))
-        response.headers["X-WAF-API-Protocol"] = api_protocol.value
         if rate_limit_result:
             response.headers["X-RateLimit-Limit"] = str(rate_limit_result.limit)
             response.headers["X-RateLimit-Remaining"] = str(rate_limit_result.remaining)
             response.headers["X-RateLimit-Reset"] = str(rate_limit_result.retry_after)
-        if ml_result and ml_result.model_loaded:
-            response.headers["X-WAF-ML-Score"] = str(ml_result.risk_score)
-            response.headers["X-WAF-ML-Type"] = ml_result.attack_type
-            response.headers["X-WAF-ML-Latency"] = f"{ml_result.latency_ms}ms"
-        if anomaly_result and anomaly_result.model_loaded:
-            response.headers["X-WAF-Anomaly-Score"] = str(anomaly_result.anomaly_score)
-            response.headers["X-WAF-Anomaly-Latency"] = f"{anomaly_result.latency_ms}ms"
-        if any(v.violation_type == "UNDOCUMENTED_ROUTE" for v in schema_violations):
+        _attach_debug_waf_headers(
+            response.headers,
+            settings=settings,
+            action_label=decision.action.value,
+            decision_action=decision.action.value,
+            risk_score=decision.risk_score,
+            rule_score=rule_score,
+            active_waf_mode=active_waf_mode,
+            api_protocol=api_protocol,
+            ml_result=ml_result,
+            anomaly_result=anomaly_result,
+        )
+        if (
+            getattr(settings, "expose_debug_headers", False)
+            and any(v.violation_type == "UNDOCUMENTED_ROUTE" for v in schema_violations)
+        ):
             response.headers["X-WAF-Schema-Notice"] = "UNDOCUMENTED_ROUTE"
 
     # 10. Offload SQLite persistence into FastAPI BackgroundTasks (PERF-PBL6-001)
@@ -1037,3 +1341,81 @@ async def proxy_endpoint(
     )
 
     return response
+
+
+_STATIC_PASSTHROUGH_PATHS = (
+    "/static/{asset_path:path}",
+    "/media/{asset_path:path}",
+    "/favicon.ico",
+    "/robots.txt",
+    "/manifest.json",
+    "/service-worker.js",
+)
+
+
+async def _static_asset_passthrough(request: Request, asset_path: str = "") -> Response:
+    """Forward static/PWA assets with path-traversal rejection and rate limiting."""
+    raw_path = f"{request.url.path} {asset_path}".lower()
+    if ".." in raw_path or "%2e" in raw_path or "\\" in raw_path or "%5c" in raw_path:
+        return Response(
+            content=json.dumps({"error": "INVALID_ASSET_PATH", "detail": "Path traversal tokens forbidden."}),
+            status_code=400,
+            media_type="application/json",
+        )
+
+    settings = get_settings()
+    request_id = getattr(request.state, "request_id", None) or resolve_request_id(
+        request.headers.get("x-request-id")
+    )
+    if settings.rate_limit_enabled and _resolve_active_waf_mode(engine, settings) != "OFF":
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        rl = get_rate_limiter(settings=settings).check_rate_limit(
+            client_ip=client_ip,
+            path=request.url.path,
+            custom_limit=max(120, settings.rate_limit_per_minute * 3),
+            user_agent=request.headers.get("user-agent"),
+        )
+        if rl.is_limited:
+            return Response(
+                content=json.dumps({"error": "RATE_LIMIT_EXCEEDED", "retry_after": rl.retry_after}),
+                status_code=429,
+                media_type="application/json",
+                headers={"Retry-After": str(rl.retry_after), "X-Request-ID": request_id},
+            )
+
+    proxy_service = get_proxy_service(request=request, settings=settings)
+    target_path = request.url.path.lstrip("/")
+    response, _, _ = await proxy_service.forward(
+        request=request,
+        path=target_path,
+        request_id=request_id,
+        body_bytes=b"",
+    )
+    return response
+
+
+for _static_route in _STATIC_PASSTHROUGH_PATHS:
+    router.add_api_route(
+        _static_route,
+        _static_asset_passthrough,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
+    )
+
+
+@router.api_route(
+    "/bookie",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+@router.api_route(
+    "/bookie/",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+async def _transparent_bookie_home(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> Response:
+    """Serve Bookie Bookstore homepage transparently through WAF inspection."""
+    return await proxy_endpoint(path="", request=request, background_tasks=background_tasks)

@@ -7,11 +7,6 @@ from typing import Any
 from app.security.ml_detector import MLDetector
 
 try:
-    import joblib
-except ImportError:
-    joblib = None
-
-try:
     import numpy as np
 except ImportError:
     np = None
@@ -51,16 +46,10 @@ class AnomalyDetector:
     """
 
     DEFAULT_MODEL_PATHS: list[str] = [
-        # Calibrated IsolationForest v2.0 (Multi-source 26-D)
-        "ml-engine/artifacts/iforest_v2.joblib",
-        "../ml-engine/artifacts/iforest_v2.joblib",
-        "gateway/models/iforest_v2.joblib",
-        # Legacy Isolation Forest models
-        "ml-engine/artifacts/iforest_model.joblib",
-        "ml-engine/models/iforest_model.joblib",
-        "gateway/models/iforest_model.joblib",
-        "../ml-engine/artifacts/iforest_model.joblib",
-        "../ml-engine/models/iforest_model.joblib",
+        # Calibrated IsolationForest v2.0 (Zero-Pickle NPZ format, 26-D)
+        "ml-engine/artifacts/iforest_v2.npz",
+        "../ml-engine/artifacts/iforest_v2.npz",
+        "gateway/models/iforest_v2.npz",
     ]
 
     def __init__(
@@ -95,16 +84,11 @@ class AnomalyDetector:
         return self._model_path
 
     def _attempt_auto_load(self) -> None:
-        """Searches default model directories for pre-trained Isolation Forest artifacts."""
+        """Searches default model directories for pre-trained Zero-Pickle NPZ Isolation Forest artifacts."""
         repo_root = Path(__file__).resolve().parents[3]
         extended_candidates = [
             repo_root / "ml-engine" / "artifacts" / "iforest_v2.npz",
             repo_root / "gateway" / "models" / "iforest_v2.npz",
-            repo_root / "ml-engine" / "artifacts" / "iforest_v2.joblib",
-            repo_root / "gateway" / "models" / "iforest_v2.joblib",
-            repo_root / "ml-engine" / "artifacts" / "iforest_model.joblib",
-            repo_root / "ml-engine" / "models" / "iforest_model.joblib",
-            repo_root / "gateway" / "models" / "iforest_model.joblib",
         ] + [Path(c) for c in self.DEFAULT_MODEL_PATHS]
 
         for p in extended_candidates:
@@ -117,16 +101,23 @@ class AnomalyDetector:
         )
 
     def load_model(self, path: str | Path, allow_unverified: bool = False) -> bool:
-        """Loads and pre-warms the Isolation Forest model into memory with fail-closed SHA-256 verification."""
+        """Loads and pre-warms Zero-Pickle NPZ Isolation Forest model with fail-closed SHA-256 verification."""
         model_file = Path(path).resolve()
         if not model_file.exists():
             logger.warning(f"Isolation Forest model file not found at: {model_file}")
             self._is_loaded = False
             return False
 
-        is_npz = model_file.suffix.lower() == ".npz"
-        if not is_npz and joblib is None:
-            logger.warning("joblib is not installed. Anomaly detection inference is disabled.")
+        if model_file.suffix.lower() != ".npz":
+            logger.critical(
+                f"SEC-PBL6-005 Fail-Closed: Unsupported/unsafe anomaly model format '{model_file.suffix}' "
+                f"for {model_file}. Only Zero-Pickle .npz artifacts are permitted."
+            )
+            self._is_loaded = False
+            return False
+
+        if np is None:
+            logger.warning("numpy is not installed. Anomaly detection inference is disabled.")
             self._is_loaded = False
             return False
 
@@ -137,12 +128,7 @@ class AnomalyDetector:
             model_file.parent / f"{stem}_metadata.json",
             model_file.parent / "artifacts" / f"{stem}_metadata.json",
         ]
-        if stem == "iforest_model":
-            meta_candidates.extend([
-                model_file.with_name("iforest_metadata.json"),
-                model_file.parent / "artifacts" / "iforest_metadata.json",
-            ])
-        elif stem == "iforest_v2":
+        if stem == "iforest_v2":
             meta_candidates.extend([
                 model_file.with_name("iforest_v2_metadata.json"),
                 model_file.parent / "artifacts" / "iforest_v2_metadata.json",
@@ -182,75 +168,51 @@ class AnomalyDetector:
 
         try:
             start_time = time.perf_counter()
-            if is_npz:
-                npz = np.load(str(model_file), allow_pickle=False)
-                scaler_center = npz["scaler_center"]
-                scaler_scale = npz["scaler_scale"]
-                left_arr = npz["children_left"]
-                right_arr = npz["children_right"]
-                feat_arr = npz["feature"]
-                thresh_arr = npz["threshold"]
-                samples_arr = npz["n_node_samples"]
-                c_n_table = npz["c_n_table"]
-                c_max = float(npz["c_max"])
-                offset = float(npz["offset"])
-                n_trees = left_arr.shape[0]
-                tree_indices = np.arange(n_trees, dtype=np.int32)
+            npz = np.load(str(model_file), allow_pickle=False)
+            scaler_center = npz["scaler_center"]
+            scaler_scale = npz["scaler_scale"]
+            left_arr = npz["children_left"]
+            right_arr = npz["children_right"]
+            feat_arr = npz["feature"]
+            thresh_arr = npz["threshold"]
+            samples_arr = npz["n_node_samples"]
+            c_n_table = npz["c_n_table"]
+            c_max = float(npz["c_max"])
+            offset = float(npz["offset"])
+            n_trees = left_arr.shape[0]
+            tree_indices = np.arange(n_trees, dtype=np.int32)
 
-                self._tree_lists = [
-                    (
-                        left_arr[i].tolist(),
-                        right_arr[i].tolist(),
-                        feat_arr[i].tolist(),
-                        thresh_arr[i].tolist(),
-                        samples_arr[i].tolist(),
-                    )
-                    for i in range(n_trees)
-                ]
-                self._center_list = scaler_center.tolist()
-                self._scale_list = scaler_scale.tolist()
-                self._c_n_list = c_n_table.tolist()
+            self._tree_lists = [
+                (
+                    left_arr[i].tolist(),
+                    right_arr[i].tolist(),
+                    feat_arr[i].tolist(),
+                    thresh_arr[i].tolist(),
+                    samples_arr[i].tolist(),
+                )
+                for i in range(n_trees)
+            ]
+            self._center_list = scaler_center.tolist()
+            self._scale_list = scaler_scale.tolist()
+            self._c_n_list = c_n_table.tolist()
 
-                self._npz_data = {
-                    "center": scaler_center,
-                    "scale": scaler_scale,
-                    "left": left_arr,
-                    "right": right_arr,
-                    "feat": feat_arr,
-                    "thresh": thresh_arr,
-                    "samples": samples_arr,
-                    "c_n_table": c_n_table,
-                    "c_max": c_max,
-                    "offset": offset,
-                    "n_trees": n_trees,
-                    "tree_indices": tree_indices,
-                }
-                self._is_npz = True
-                self._scaler = None
-                self._model = None
-            else:
-                loaded = joblib.load(model_file)
-                # Support dict artifact (scaler + model) or raw sklearn model
-                if isinstance(loaded, dict) and "model" in loaded:
-                    self._scaler = loaded.get("scaler")
-                    self._model = loaded["model"]
-                else:
-                    self._scaler = None
-                    self._model = loaded
-                self._is_npz = False
-                self._npz_data = None
-
-                if not hasattr(self._model, "decision_function"):
-                    logger.error(f"Loaded artifact at {model_file} does not have 'decision_function'.")
-                    self._is_loaded = False
-                    return False
-
-                # Enforce single-thread execution for real-time per-request WAF latency
-                if hasattr(self._model, "n_jobs") and getattr(self._model, "n_jobs", None) != 1:
-                    try:
-                        self._model.n_jobs = 1
-                    except Exception:
-                        pass
+            self._npz_data = {
+                "center": scaler_center,
+                "scale": scaler_scale,
+                "left": left_arr,
+                "right": right_arr,
+                "feat": feat_arr,
+                "thresh": thresh_arr,
+                "samples": samples_arr,
+                "c_n_table": c_n_table,
+                "c_max": c_max,
+                "offset": offset,
+                "n_trees": n_trees,
+                "tree_indices": tree_indices,
+            }
+            self._is_npz = True
+            self._scaler = None
+            self._model = None
 
             self._percentiles = meta_info.get("percentiles", {})
             self._model_path = Path(path)

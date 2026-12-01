@@ -27,7 +27,7 @@ for p in [str(_REPO_ROOT), str(_ATTACK_LAB_DIR)]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from agent.tools import DispatchResult  # noqa: E402
+from agent.tools import DispatchResult, HttpDispatcher  # noqa: E402
 from runner import (  # noqa: E402
     DEFAULT_TEST_CASES,
     DQNEvasionAdvisor,
@@ -253,7 +253,7 @@ class TestExceptionResilience:
         output_file = tmp_path / "error_report.json"
 
         # Mock HttpDispatcher to simulate unreachable target (status_code 0)
-        mock_dispatcher = MagicMock()
+        mock_dispatcher = MagicMock(spec=HttpDispatcher)
         mock_dispatcher.dispatch.return_value = DispatchResult(
             status_code=0,
             response_body="",
@@ -286,7 +286,7 @@ class TestExceptionResilience:
     def test_dispatch_exception_handled_cleanly(self, tmp_path: Path) -> None:
         output_file = tmp_path / "exception_report.json"
 
-        mock_dispatcher = MagicMock()
+        mock_dispatcher = MagicMock(spec=HttpDispatcher)
         mock_dispatcher.dispatch.side_effect = RuntimeError("Socket timeout")
 
         with patch("runner.HttpDispatcher", return_value=mock_dispatcher):

@@ -2,13 +2,12 @@ import json
 import tempfile
 from pathlib import Path
 
-import joblib
 import numpy as np
 import respx
+import xgboost as xgb
 from fastapi import status
 from fastapi.testclient import TestClient
 from httpx import Response
-from sklearn.ensemble import RandomForestClassifier
 
 from app.api.proxy import get_ml_detector
 from app.db.models import SecurityEvent, WafConfigModel
@@ -43,18 +42,21 @@ def test_ml_proxy_integration_with_active_model(client: TestClient):
 
     into RiskEngine, attaches X-WAF-ML headers, and records ml_score in SQLite.
     """
-    # 1. Train a classifier on representative benign and attack feature vectors
-    benign_vec = MLDetector.extract_features("apple fresh organic")
-    sqli_vec = MLDetector.extract_features("' UNION SELECT null,null--")
-    X_train = np.array([benign_vec] * 10 + [sqli_vec] * 10)
-    y_train = ["BENIGN"] * 10 + ["SQLI"] * 10
+    # 1. Train a lightweight XGBoost UBJSON classifier on representative 26-D feature vectors
+    benign_vec = MLDetector.extract_features_26("apple fresh organic")
+    sqli_vec = MLDetector.extract_features_26("' UNION SELECT null,null--")
+    X_train = np.array([benign_vec] * 10 + [sqli_vec] * 10, dtype=np.float32)
+    y_train = np.array([0] * 10 + [3] * 10, dtype=np.int32)
 
-    clf = RandomForestClassifier(n_estimators=10, random_state=42)
-    clf.fit(X_train, y_train)
+    booster = xgb.train(
+        {"max_depth": 3, "objective": "multi:softprob", "num_class": 5, "nthread": 1},
+        xgb.DMatrix(X_train, label=y_train),
+        num_boost_round=5,
+    )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        model_path = Path(tmp_dir) / "active_rf.joblib"
-        joblib.dump(clf, model_path)
+        model_path = Path(tmp_dir) / "active_xgb.ubj"
+        booster.save_model(str(model_path))
 
         detector = get_ml_detector()
         loaded = detector.load_model(model_path, allow_unverified=True)

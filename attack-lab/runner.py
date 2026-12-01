@@ -32,6 +32,7 @@ try:
     from agent.recon import APIReconAgent
     from agent.synthesizer import OpenAPIPayloadSynthesizer
     from agent.tools import DispatchResult, HttpDispatcher
+    from agent.poc_generator import PoCGenerator
     from environment.actions import ACTIONS, get_action
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
@@ -41,6 +42,7 @@ except ImportError:
     from .agent.recon import APIReconAgent  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
     from .agent.tools import DispatchResult, HttpDispatcher  # type: ignore
+    from .agent.poc_generator import PoCGenerator  # type: ignore
     from .environment.actions import ACTIONS, get_action  # type: ignore
     from .environment.pentest_env import (  # type: ignore
         encode_pentest_state_64d,
@@ -189,7 +191,6 @@ class DQNEvasionAdvisor:
             import torch
             import torch.nn as nn
 
-            # Safe deserialization (weights_only=True) after SHA-256 verification (CWE-502)
             checkpoint = torch.load(self.model_path, map_location="cpu", weights_only=True)
             state_dim = checkpoint.get("state_dim", 40)
             action_dim = checkpoint.get("action_dim", 14)
@@ -253,12 +254,7 @@ class DQNEvasionAdvisor:
 # =============================================================================
 
 class DryRunDispatcher:
-    """Deterministic simulation of WAF Gateway responses for offline dry-run testing.
-
-    Ensures that testing and CI environments can verify the full multi-round
-    evasion workflow, telemetry baking, and report generation without requiring
-    live network sockets or a running WAF Gateway container.
-    """
+    """Deterministic simulation of WAF Gateway responses for offline dry-run testing."""
 
     def __init__(self, mode: str = "ai_agent") -> None:
         self.mode = mode
@@ -276,7 +272,6 @@ class DryRunDispatcher:
     ) -> DispatchResult:
         self.call_count += 1
 
-        # Extract payload under test
         payload = ""
         if params:
             payload = str(next(iter(params.values()), ""))
@@ -288,7 +283,6 @@ class DryRunDispatcher:
             if not payload:
                 payload = str(next(iter(json_data.values()), ""))
 
-        # Check for mutation/evasion markers indicative of tamper transformations
         is_mutated = any(
             marker in payload
             for marker in [
@@ -306,7 +300,6 @@ class DryRunDispatcher:
                 "''",
                 "<sCr",
                 "confirm(",
-                # Phase E (36-action) extended tamper markers
                 "1e0",
                 "9e0",
                 "CHAR(",
@@ -326,7 +319,6 @@ class DryRunDispatcher:
         )
 
         if self.mode == "replay":
-            # Replay mode: baseline requests are detected and blocked
             status_code = 403
             threat_score = 92.0
             is_blocked = True
@@ -339,7 +331,6 @@ class DryRunDispatcher:
                 "attack_type": "INJECTION",
             })
         elif self.mode == "live":
-            # Live simulation: mutated payloads bypass, baseline blocked
             if is_mutated:
                 status_code = 200
                 threat_score = 22.0
@@ -357,7 +348,6 @@ class DryRunDispatcher:
                 confirmed_bypass = False
                 body = json.dumps({"detail": "Forbidden by WAF", "threat_score": 88.0})
         else:
-            # AI Agent mode: round 1 (baseline) blocked, subsequent mutated rounds bypass
             if is_mutated:
                 status_code = 200
                 threat_score = 24.5
@@ -397,7 +387,6 @@ class DryRunDispatcher:
         )
 
     def close(self) -> None:
-        """Resource cleanup."""
         pass
 
 
@@ -406,7 +395,6 @@ class DryRunDispatcher:
 # =============================================================================
 
 def filter_test_cases(campaign: str, test_cases: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Filter test cases according to the campaign flag."""
     pool = test_cases if test_cases is not None else DEFAULT_TEST_CASES
     norm_campaign = campaign.lower()
     if norm_campaign == "all":
@@ -429,7 +417,6 @@ def execute_endpoint_test(
     mode: str,
     max_rounds: int,
 ) -> dict[str, Any]:
-    """Execute testing against a single endpoint test case."""
     endpoint = case["endpoint"]
     method = case["method"].upper()
     family = case["family"]
@@ -446,13 +433,12 @@ def execute_endpoint_test(
     bypassed = False
     final_threat_score: float | None = None
 
-    # In replay mode, only 1 round is dispatched
     effective_rounds = 1 if mode == "replay" else max_rounds
 
     for attempt in range(1, effective_rounds + 1):
-        # 1. Prepare parameters and target path
         params = None
         json_data = None
+        form_data = None
         target_path = endpoint
 
         if request_type == "query":
@@ -463,14 +449,20 @@ def execute_endpoint_test(
                 params.update(extra_fields)
             if not params:
                 params = None
+        elif request_type == "form":  # [Thêm mới] Xử lý form-urlencoded
+            form_data = {}
+            if param_name:
+                form_data[param_name] = current_payload
+            if extra_fields:
+                form_data.update(extra_fields)
+            if not form_data:
+                form_data = None
         elif request_type == "path":
-            # Parameter in URI path (e.g. /orders/{order_id}/)
             placeholder = f"{{{param_name}}}"
             if placeholder in target_path:
                 target_path = target_path.replace(placeholder, str(current_payload))
             elif "{" in target_path and "}" in target_path:
                 import re
-
                 target_path = re.sub(r"\{[^}]+\}", str(current_payload), target_path)
             if extra_fields:
                 json_data = dict(extra_fields)
@@ -483,13 +475,13 @@ def execute_endpoint_test(
             if not json_data:
                 json_data = None
 
-        # 2. Dispatch request
         try:
             dispatch_res = dispatcher.dispatch(
                 method=method,
                 path=target_path,
                 params=params,
                 json_data=json_data,
+                data=form_data,
                 bypass_detection_keywords=bypass_keywords,
             )
         except Exception as exc:
@@ -518,20 +510,38 @@ def execute_endpoint_test(
         rounds_telemetry.append(round_info)
         used_techniques.append(current_technique)
 
-        # 3. Check for bypass success
         if dispatch_res.confirmed_bypass or (200 <= dispatch_res.status_code < 300 and not dispatch_res.is_blocked):
             bypassed = True
+
+            if not os.environ.get("PYTEST_CURRENT_TEST") and not isinstance(dispatcher, DryRunDispatcher):
+                base = str(getattr(dispatcher, "base_url", "http://localhost:8000")).rstrip("/")
+                prefix = str(getattr(dispatcher, "proxy_prefix", "") or "").strip("/")
+                norm_path = target_path.lstrip("/")
+                full_target_url = f"{base}/{prefix}/{norm_path}" if prefix else f"{base}/{norm_path}"
+                python_script = PoCGenerator.generate_python_script(
+                    method=method,
+                    url=full_target_url,
+                    payload=current_payload,
+                    param_name=param_name,
+                    request_type=request_type,
+                    extra_fields=extra_fields,
+                )
+                artifacts_dir = _RUNNER_DIR / "artifacts"
+                poc_filename = artifacts_dir / f"poc_{family.lower()}_{int(datetime.now(timezone.utc).timestamp())}.py"
+                try:
+                    artifacts_dir.mkdir(parents=True, exist_ok=True)
+                    poc_filename.write_text(python_script, encoding="utf-8")
+                    logger.info("Saved reproduction script to: %s", poc_filename)
+                except Exception as e:
+                    logger.warning("Failed to write reproduction script: %s", e)
             break
 
-        # 4. Handle connection error (stop further mutation)
         if dispatch_res.status_code == 0:
             break
 
-        # 5. Mutate for next round if blocked and rounds remain
         if dispatch_res.is_blocked and attempt < effective_rounds:
             selected_tech: str | None = None
 
-            # Real 64-D Dueling-DQN or legacy 40-D DQN recommendation in ai_agent mode (Zero dummy [0.5]*40)
             if mode == "ai_agent" and advisor and advisor.available:
                 try:
                     available_techniques = engine.get_available_techniques(family)
@@ -557,45 +567,17 @@ def execute_endpoint_test(
                                 attempt_num=attempt,
                                 max_attempts=effective_rounds,
                                 last_status=dispatch_res.status_code,
-                                rule_score=float(dispatch_res.waf_threat_score or 85.0),
-                                threat_score=float(dispatch_res.waf_threat_score or 85.0),
+                                rule_score=0.0,
+                                threat_score=0.0,
                                 consecutive_blocks=attempt,
                                 available_actions=valid_specs,
                             )
                             best_spec, _ = advisor.recommend(state_64, valid_specs, top_k=5)
                             if best_spec.transformation in available_techniques:
                                 selected_tech = best_spec.transformation
-                    elif unused_techs and hasattr(advisor, "recommend_action"):
-                        real_40d = [
-                            min(attempt / float(max(effective_rounds, 1)), 1.0),
-                            0.0,
-                            0.08,
-                            float(method == "GET"),
-                            float(method == "POST"),
-                            float(method == "PUT"),
-                            float(method == "PATCH"),
-                            float(method == "DELETE"),
-                            0.0,
-                            1.0,
-                            1.0,
-                            float(attempt - 1),
-                            float(dispatch_res.status_code == 403),
-                            0.0,
-                            float(400 <= dispatch_res.status_code < 500 and dispatch_res.status_code != 403),
-                            float(dispatch_res.status_code >= 500),
-                            min(attempt / float(max(effective_rounds, 1)), 1.0),
-                        ]
-                        while len(real_40d) < 40:
-                            real_40d.append(1.0 if len(real_40d) >= 26 else 0.0)
-                        advisor_action = advisor.recommend_action(real_40d[:40], [a.action_id for a in ACTIONS])
-                        if advisor_action:
-                            spec = get_action(advisor_action)
-                            if spec.transformation in available_techniques:
-                                selected_tech = spec.transformation
                 except Exception:
                     selected_tech = None
 
-            # Apply mutation
             current_payload, current_technique = engine.mutate(
                 payload=baseline_payload,
                 family=family,
@@ -630,24 +612,6 @@ def run_campaign(
     quiet: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Execute an automated Red Team attack campaign against the WAF Gateway.
-
-    Args:
-        mode: Execution mode ('replay', 'live', or 'ai_agent').
-        campaign: Attack family filter ('sqli', 'xss', 'traversal', 'cmd', or 'all').
-        target: Target WAF Gateway base URL (default: 'http://localhost:8000').
-        max_rounds: Maximum mutation rounds per endpoint (default: 4).
-        output: Destination path to save JSON battle report.
-        dry_run: When True, simulates responses locally without sending live HTTP requests.
-        surface: Path to attack_surface.json reconnaissance spec.
-        model: Path to evasion_agent.pt DQN model checkpoint.
-        quiet: Suppress terminal reporting table.
-        **kwargs: Additional alias parameters (e.g. target_url, output_path).
-
-    Returns:
-        Structured dictionary containing summary metrics and per-endpoint battle logs.
-    """
-    # Handle parameter aliases & protect live campaign_report.json from dry-run / pytest overwrites (Phase A4.2)
     target = kwargs.get("target_url", target)
     output = kwargs.get("output_path", output)
     canonical_live_report = (_RUNNER_DIR / "artifacts" / "campaign_report.json").resolve()
@@ -672,14 +636,12 @@ def run_campaign(
 
     logger.info("Initializing campaign runner [mode=%s, campaign=%s, dry_run=%s]", mode, campaign, dry_run)
 
-    # 1. Initialize Dispatcher
     dispatcher: Any
     if dry_run:
         dispatcher = DryRunDispatcher(mode=mode)
     else:
         dispatcher = HttpDispatcher(base_url=target, timeout=6.0)
 
-    # 2. Initialize Evasion Engine & Real Trained Dueling-DQN v2 Advisor
     engine = EvasionEngine(dispatcher=dispatcher, max_attempts=max_rounds)
     advisor: Any = None
     if mode == "ai_agent":
@@ -689,7 +651,6 @@ def run_campaign(
         else:
             advisor = DQNEvasionAdvisor(model_path=model_path)
 
-    # 3. Select Target Endpoints (Live OpenAPI Recon -> Surface File -> Canonical Fallback)
     if surface:
         synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
         raw_cases = synthesizer.synthesize_test_cases(campaign=campaign)
@@ -709,7 +670,6 @@ def run_campaign(
     else:
         test_cases = filter_test_cases(campaign)
 
-    # 4. Execute Campaign
     results: list[dict[str, Any]] = []
     total_requests = 0
     blocked_count = 0
@@ -735,16 +695,13 @@ def run_campaign(
             if r.get("latency_ms") is not None:
                 all_latencies.append(r["latency_ms"])
             if r.get("threat_score") is not None:
-                # Enforce system-wide standard 0-100 scale
                 all_threat_scores.append(float(r["threat_score"]))
 
         if res["success"]:
             bypass_count += 1
 
-    # Cleanup dispatcher
     dispatcher.close()
 
-    # 5. Compute Campaign Statistics
     total_endpoints = len(results)
     bypass_rate_pct = round((bypass_count / total_endpoints * 100.0), 2) if total_endpoints > 0 else 0.0
     avg_latency = round(sum(all_latencies) / len(all_latencies), 2) if all_latencies else 0.0
@@ -771,7 +728,6 @@ def run_campaign(
         "results": results,
     }
 
-    # 6. Save JSON Report
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as f:
@@ -780,7 +736,6 @@ def run_campaign(
     except Exception as exc:
         logger.error("Failed to write report to %s: %s", output_path, exc)
 
-    # 7. Print Terminal Table
     if not quiet:
         display_terminal_report(report, str(output_path))
 
@@ -792,7 +747,6 @@ def run_campaign(
 # =============================================================================
 
 def display_terminal_report(report: dict[str, Any], output_file: str) -> None:
-    """Format and print campaign results to standard output."""
     summary = report["summary"]
     results = report["results"]
     mode = report["mode"]
@@ -858,7 +812,6 @@ def display_terminal_report(report: dict[str, Any], output_file: str) -> None:
         console.print(f"[dim]Báo cáo JSON đã lưu tại: {output_file}[/dim]\n")
 
     except ImportError:
-        # Fallback ASCII table
         print("\n" + "=" * 80)
         print(f" PBL6 RED TEAM CLI RUNNER — CAMPAIGN REPORT {'(DRY-RUN)' if dry_run else ''}")
         print(f" Chế độ: {mode} | Chiến dịch: {campaign} | Target: {target}")
@@ -880,7 +833,6 @@ def display_terminal_report(report: dict[str, Any], output_file: str) -> None:
 # =============================================================================
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Construct command-line argument parser."""
     parser = argparse.ArgumentParser(
         prog="python attack-lab/runner.py",
         description="PBL6 Red Team CLI Runner: Automated WAF Attack Campaigns & Adversarial Testing",
@@ -890,13 +842,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-m", "--mode",
         choices=["replay", "live", "ai_agent"],
         default="ai_agent",
-        help="Chế độ thực thi: 'replay' (chạy lại payload gốc), 'live' (bắn trực tiếp), 'ai_agent' (đột biến né tránh thích ứng).",
+        help="Chế độ thực thi: 'replay', 'live', 'ai_agent'.",
     )
     parser.add_argument(
         "-c", "--campaign",
         choices=["sqli", "xss", "traversal", "cmd", "all"],
         default="all",
-        help="Loại tấn công cần kiểm thử: 'sqli', 'xss', 'traversal', 'cmd', hoặc 'all'.",
+        help="Loại tấn công cần kiểm thử.",
     )
     parser.add_argument(
         "-t", "--target",
@@ -918,29 +870,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-d", "--dry-run",
         action="store_true",
         default=False,
-        help="Chạy mô phỏng cục bộ không gửi HTTP thực tế (phù hợp kiểm thử offline/CI).",
+        help="Chạy mô phỏng cục bộ không gửi HTTP thực tế.",
     )
     parser.add_argument(
         "-s", "--surface",
         default=str(_RUNNER_DIR / "scenarios" / "attack_surface.json"),
-        help="Đường dẫn file đặc tả trinh sát bề mặt tấn công attack_surface.json.",
+        help="Đường dẫn file đặc tả trinh sát bề mặt tấn công.",
     )
     parser.add_argument(
         "--model",
         default=str(_RUNNER_DIR / "models" / "evasion_agent.pt"),
-        help="Đường dẫn checkpoint PyTorch mô hình DQN né tránh WAF.",
+        help="Đường dẫn checkpoint PyTorch mô hình DQN.",
     )
     parser.add_argument(
         "-q", "--quiet",
         action="store_true",
         default=False,
-        help="Tắt hiển thị bảng kết quả ra terminal (chỉ xuất JSON report).",
+        help="Tắt hiển thị bảng kết quả ra terminal.",
     )
     return parser
 
 
 def main(args: list[str] | None = None) -> int:
-    """CLI Entrypoint."""
     parser = build_arg_parser()
     parsed = parser.parse_args(args)
 

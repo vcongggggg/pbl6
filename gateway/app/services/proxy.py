@@ -28,6 +28,10 @@ SENSITIVE_GATEWAY_HEADERS = {
     "x-api-key",
 }
 
+# Response headers stripped before returning upstream responses to clients
+# (httpx already decompresses gzip/brotli bodies into upstream_response.content)
+RESPONSE_STRIP_HEADERS = HOP_BY_HOP_HEADERS | {"content-encoding"}
+
 
 def filter_request_headers(
     request_headers: dict[str, str] | list[tuple[str, str]],
@@ -42,20 +46,11 @@ def filter_request_headers(
     return filtered
 
 
-def filter_response_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
-    """Strip hop-by-hop response headers (single-value dict helper for backward compatibility)."""
-    filtered: dict[str, str] = {}
-    for key, value in upstream_headers.items():
-        if key.lower() not in HOP_BY_HOP_HEADERS:
-            filtered[key] = value
-    return filtered
-
-
 def filter_response_header_items(upstream_headers: httpx.Headers) -> list[tuple[str, str]]:
-    """Strip hop-by-hop response headers while preserving multi-value headers like Set-Cookie (SEC-PBL6-007)."""
+    """Strip hop-by-hop and content-encoding response headers while preserving multi-value headers like Set-Cookie (SEC-PBL6-007)."""
     items: list[tuple[str, str]] = []
     for key, value in upstream_headers.multi_items():
-        if key.lower() not in HOP_BY_HOP_HEADERS:
+        if key.lower() not in RESPONSE_STRIP_HEADERS:
             items.append((key, value))
     return items
 

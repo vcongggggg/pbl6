@@ -1,0 +1,1182 @@
+"""Standalone Black-Box Red Team Pentest Console (:8080).
+
+Strictly isolated attacker-side FastAPI application inside ``attack-lab/``.
+- ZERO imports from ``gateway`` or ``ml_engine``.
+- ZERO access to Blue Team telemetry, SQLite logs, rule scores, or ML scores.
+- Observes ONLY genuine black-box HTTP responses (status code, latency, body preview)
+  and displays Red Team's own OpenAPI recon + Dueling-DQN Q(s, a) rankings.
+
+Run:
+    python attack-lab/web_ui.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import re
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+_ATTACK_LAB_DIR = Path(__file__).resolve().parent
+if str(_ATTACK_LAB_DIR) not in sys.path:
+    sys.path.insert(0, str(_ATTACK_LAB_DIR))
+
+from agent.evasion import EvasionEngine
+from agent.pentest_advisor import PentestDQNAdvisor
+from agent.recon import APIReconAgent
+from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
+from agent.traffic_capture import TrafficCaptureStore
+from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
+
+logger = logging.getLogger("attack_lab.web_ui")
+
+_ADVISOR = PentestDQNAdvisor()
+_EVASION_ENGINE = EvasionEngine()
+_CAPTURE_STORE = TrafficCaptureStore()
+
+DEFAULT_TARGET_URL = os.getenv("RED_TARGET_URL", "http://127.0.0.1:8000")
+RED_HOST = os.getenv("RED_WEB_HOST", "127.0.0.1")
+RED_PORT = int(os.getenv("RED_WEB_PORT", "8080"))
+RED_PROXY_PORT = int(os.getenv("RED_PROXY_PORT", "8081"))
+_CAPTURE_TARGET: str = DEFAULT_TARGET_URL.rstrip("/")
+
+
+class ReconRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+    spec_url: str | None = Field(default=None, max_length=512)
+    campaign: str = Field(default="all", max_length=32)
+
+
+class CaptureTargetRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+
+
+def _is_allowed_lab_host(hostname: str) -> bool:
+    """Allow localhost, private RFC1918 lab hosts, or hosts explicitly listed in RED_ALLOWED_HOSTS."""
+    host = hostname.strip().lower().strip("[]")
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    extra_allowed = {
+        h.strip().lower()
+        for h in os.getenv("RED_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    }
+    if host in extra_allowed:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or (ip.is_private and not ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def validate_http_url(raw_url: str) -> str:
+    """Validate an http/https URL and restrict scanning to authorized lab targets."""
+    cleaned = raw_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="target_url/spec_url must be a valid http:// or https:// URL.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Embedded URL credentials are not allowed.")
+    if not _is_allowed_lab_host(parsed.hostname):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Target host '{parsed.hostname}' is outside the authorized lab scope "
+                "(localhost/RFC1918 or RED_ALLOWED_HOSTS)."
+            ),
+        )
+    return cleaned
+
+
+def _extract_json_keys(body_text: str) -> set[str]:
+    """Return top-level JSON keys when body_text is a JSON object, else empty set."""
+    if not body_text or not body_text.lstrip().startswith("{"):
+        return set()
+    try:
+        parsed = json.loads(body_text)
+        return {str(k) for k in parsed.keys()} if isinstance(parsed, dict) else set()
+    except Exception:
+        return set()
+
+
+def classify_blackbox_verdict(
+    status_code: int,
+    body_text: str,
+    bypass_keywords: list[str] | None = None,
+    baseline: dict[str, Any] | None = None,
+) -> str:
+    """Infer pentest probe outcome purely from black-box HTTP status & response differential."""
+    if status_code == 0:
+        return "NETWORK_ERROR"
+    if status_code == 403:
+        return "BLOCKED"
+    if status_code == 429:
+        return "RATE_LIMITED"
+    if status_code in (400, 422):
+        return "REJECTED"
+    if status_code in (404, 405):
+        return "NOT_FOUND"
+    if status_code >= 500:
+        return "SERVER_ERROR"
+    if 200 <= status_code < 300:
+        if "[REDACTED" in body_text:
+            return "BYPASSED_REDACTED"
+        body_low = (body_text or "").lower()
+        if baseline is not None:
+            base_low = str(baseline.get("body_low") or "")
+            base_keys: set[str] = set(baseline.get("json_keys") or set())
+            base_len = int(baseline.get("length") or 0)
+            base_status = int(baseline.get("status_code") or 0)
+            probe_keys = _extract_json_keys(body_text)
+            new_keys = probe_keys - base_keys
+            matched_new_kw = bool(
+                bypass_keywords
+                and any(
+                    str(kw).lower() in body_low and str(kw).lower() not in base_low
+                    for kw in bypass_keywords
+                    if kw
+                )
+            )
+            matched_any_kw = bool(
+                bypass_keywords and any(str(kw).lower() in body_low for kw in bypass_keywords if kw)
+            )
+            significant_growth = len(body_text or "") - base_len > max(120, int(base_len * 0.5))
+            if matched_new_kw or new_keys or base_status >= 400 or (significant_growth and matched_any_kw):
+                return "EXPLOITED"
+            return "PASSED_WAF"
+        if bypass_keywords and any(str(kw).lower() in body_low for kw in bypass_keywords if kw):
+            return "EXPLOITED"
+        return "PASSED_WAF"
+    return f"HTTP_{status_code}"
+
+
+def _build_http_request_parts(
+    base_url: str,
+    case: dict[str, Any],
+    payload_value: str,
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Build URL, query params, JSON body, and form body for a synthesized attack case."""
+    endpoint = str(case.get("endpoint") or "/")
+    method = str(case.get("method") or "GET").upper()
+    param_name = str(case.get("param_name") or "")
+    request_type = str(case.get("request_type") or "query").lower()
+    extra_fields = dict(case.get("extra_fields") or {})
+
+    target_path = "/" + endpoint.lstrip("/")
+    params: dict[str, Any] | None = None
+    json_data: dict[str, Any] | None = None
+    form_data: dict[str, Any] | None = None
+
+    if request_type == "path":
+        placeholder = f"{{{param_name}}}" if param_name else ""
+        if placeholder and placeholder in target_path:
+            target_path = target_path.replace(placeholder, urllib.parse.quote(str(payload_value), safe=""))
+        elif "{" in target_path and "}" in target_path:
+            target_path = re.sub(r"\{[^}]+\}", urllib.parse.quote(str(payload_value), safe=""), target_path)
+        if extra_fields:
+            json_data = extra_fields
+    elif request_type == "form" and method in ("POST", "PUT", "PATCH", "DELETE"):
+        form_data = dict(extra_fields)
+        if param_name:
+            form_data[param_name] = payload_value
+    elif request_type == "json" and method in ("POST", "PUT", "PATCH", "DELETE"):
+        json_data = dict(extra_fields)
+        if param_name:
+            json_data[param_name] = payload_value
+    else:
+        params = dict(extra_fields)
+        if param_name:
+            params[param_name] = payload_value
+        if not params:
+            params = None
+
+    return method, f"{base_url}{target_path}", params, json_data, form_data
+
+
+def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run Red Team OpenAPI recon, falling back to passive HTML/JS crawl when Swagger is hidden."""
+    agent = APIReconAgent(
+        target_base_url=target_url,
+        spec_url_or_path=spec_url or None,
+        timeout=8.0,
+    )
+    report_dict: dict[str, Any] | None = None
+    try:
+        report_dict = agent.run().to_dict()
+    except Exception as exc:
+        logger.info("OpenAPI recon unavailable for %s (%s); trying passive HTML/JS crawl.", target_url, exc)
+        if not spec_url:
+            try:
+                crawled = agent.discover_from_html().to_dict()
+                if crawled.get("endpoints"):
+                    report_dict = crawled
+            except Exception as crawl_exc:
+                logger.info("Passive HTML/JS crawl failed for %s (%s).", target_url, crawl_exc)
+
+    if report_dict is not None:
+        synth = OpenAPIPayloadSynthesizer(report_dict)
+        cases = synth.synthesize_test_cases(campaign=campaign or "all")
+        spec_source = report_dict.get("spec_source", "none")
+        endpoints = report_dict.get("endpoints", [])
+        used_fallback = False
+        if not cases:
+            cases = OpenAPIPayloadSynthesizer._filter_campaign(list(FALLBACK_TEST_CASES), campaign)
+            used_fallback = True
+    else:
+        cases = OpenAPIPayloadSynthesizer._filter_campaign(list(FALLBACK_TEST_CASES), campaign)
+        spec_source = "blind_fallback"
+        endpoints = []
+        used_fallback = True
+
+    meta = {
+        "target_url": target_url,
+        "spec_source": spec_source,
+        "endpoints_discovered": len(endpoints),
+        "cases_synthesized": len(cases),
+        "used_fallback": used_fallback,
+        "endpoints": endpoints,
+    }
+    return meta, cases
+
+
+def _sse_frame(event_name: str, data: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+app = FastAPI(
+    title="Red Team Black-Box Pentest Console",
+    description="Standalone offensive AI testing console (no Blue Team telemetry coupling).",
+    version="1.0.0",
+)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index() -> HTMLResponse:
+    html_out = _CONSOLES_HTML.replace("__DEFAULT_TARGET__", DEFAULT_TARGET_URL)
+    html_out = html_out.replace("__PROXY_PORT__", str(RED_PROXY_PORT))
+    return HTMLResponse(html_out)
+
+
+@app.get("/api/status")
+async def status() -> dict[str, Any]:
+    return {
+        "service": "red-team-console",
+        "mode": "strict_black_box",
+        "dqn_available": _ADVISOR.available,
+        "dqn_backend": _ADVISOR.backend,
+        "state_dim": 74,
+        "action_dim": 36,
+    }
+
+
+@app.post("/api/recon")
+async def run_recon(req: ReconRequest) -> dict[str, Any]:
+    target = validate_http_url(req.target_url)
+    spec = validate_http_url(req.spec_url) if req.spec_url and req.spec_url.strip() else None
+    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign)
+    return {**meta, "cases": cases}
+
+
+@app.get("/api/capture/list")
+async def capture_list() -> dict[str, Any]:
+    items = _CAPTURE_STORE.list_entries()
+    return {
+        "proxy_url": f"http://{RED_HOST}:{RED_PROXY_PORT}",
+        "target_url": _CAPTURE_TARGET,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/capture/target")
+async def capture_set_target(req: CaptureTargetRequest) -> dict[str, str]:
+    global _CAPTURE_TARGET
+    _CAPTURE_TARGET = validate_http_url(req.target_url)
+    return {"target_url": _CAPTURE_TARGET}
+
+
+@app.post("/api/capture/clear")
+async def capture_clear() -> dict[str, Any]:
+    _CAPTURE_STORE.clear()
+    return {"status": "ok", "count": 0}
+
+
+@app.post("/api/capture/import-har")
+async def capture_import_har(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="HAR payload must be a JSON object.")
+    target_origin = payload.get("target_origin") if isinstance(payload.get("target_origin"), str) else None
+    try:
+        imported = _CAPTURE_STORE.import_har(payload, target_origin=target_origin)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    items = _CAPTURE_STORE.list_entries()
+    return {"imported": imported, "count": len(items), "items": items}
+
+
+capture_app = FastAPI(
+    title="Red Team Intercepting Proxy",
+    description="Burp/ZAP-style local intercepting proxy capturing real browser requests for replay fuzzing.",
+    version="1.0.0",
+)
+
+_SKIP_REQ_HEADERS = {"host", "content-length", "accept-encoding", "connection", "keep-alive"}
+_SKIP_RESP_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+
+
+@capture_app.api_route(
+    "/{full_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+)
+async def intercept_proxy(full_path: str, request: Request) -> Response:
+    norm_path = "/" + full_path.lstrip("/")
+    query_str = request.url.query
+    upstream_url = f"{_CAPTURE_TARGET}{norm_path}" + (f"?{query_str}" if query_str else "")
+
+    body_bytes = await request.body()
+    fwd_headers = {
+        k: v for k, v in request.headers.items() if k.lower() not in _SKIP_REQ_HEADERS
+    }
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        follow_redirects=False,
+    ) as client:
+        try:
+            upstream_resp = await client.request(
+                method=request.method,
+                url=upstream_url,
+                headers=fwd_headers,
+                content=body_bytes,
+            )
+        except Exception as exc:
+            return HTMLResponse(
+                f"<h3>Intercepting Proxy Error</h3><p>Cannot reach {upstream_url}: {exc}</p>",
+                status_code=502,
+            )
+
+    req_type = "query"
+    body_fields: dict[str, Any] = {}
+    ctype = request.headers.get("content-type", "").lower()
+    if body_bytes:
+        if "application/json" in ctype:
+            try:
+                parsed_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                if isinstance(parsed_json, dict):
+                    req_type = "json"
+                    body_fields = parsed_json
+            except Exception:
+                pass
+        elif "application/x-www-form-urlencoded" in ctype:
+            req_type = "form"
+            for k, vals in urllib.parse.parse_qs(
+                body_bytes.decode("utf-8", errors="replace"),
+                keep_blank_values=True,
+            ).items():
+                body_fields[k] = vals[0] if vals else ""
+
+    _CAPTURE_STORE.record(
+        method=request.method,
+        path=norm_path,
+        query_params=dict(request.query_params),
+        request_type=req_type,
+        body_fields=body_fields,
+        headers=dict(request.headers),
+        status_code=upstream_resp.status_code,
+        source="proxy",
+    )
+
+    resp_headers: list[tuple[str, str]] = []
+    for k, v in upstream_resp.headers.multi_items():
+        lk = k.lower()
+        if lk in _SKIP_RESP_HEADERS:
+            continue
+        if lk == "location" and v.startswith(_CAPTURE_TARGET):
+            v = v[len(_CAPTURE_TARGET):] or "/"
+        resp_headers.append((k, v))
+
+    proxy_resp = Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+    )
+    for k, v in resp_headers:
+        proxy_resp.headers.append(k, v)
+    return proxy_resp
+
+
+def _order_cases_with_planner(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order cases deterministically: recon/GET probes first, authenticated/state-mutating steps later."""
+    def _rank(case: dict[str, Any]) -> tuple[int, int]:
+        has_auth = 1 if case.get("replay_headers") else 0
+        method = str(case.get("method") or "GET").upper()
+        verb_rank = 0 if method == "GET" else (1 if method == "POST" else 2)
+        return (has_auth, verb_rank)
+
+    return sorted(cases, key=_rank)
+
+
+@app.get("/api/attack/stream")
+async def attack_stream(
+    target_url: str = Query(..., min_length=1, max_length=512),
+    spec_url: str | None = Query(default=None, max_length=512),
+    strategy: str = Query(default="dqn", pattern="^(dqn|random|static)$"),
+    campaign: str = Query(default="all", max_length=32),
+    source: str = Query(default="auto", pattern="^(auto|captured)$"),
+    max_attempts: int = Query(default=3, ge=1, le=6),
+    max_cases: int = Query(default=10, ge=1, le=30),
+    delay_ms: int = Query(default=0, ge=0, le=2000),
+) -> StreamingResponse:
+    target = validate_http_url(target_url)
+    spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
+    effective_attempts = 1 if strategy == "static" else max_attempts
+
+    async def event_gen():
+        _ADVISOR.reset_session_bias()
+        if source == "captured":
+            captured_cases = _CAPTURE_STORE.to_test_cases(target, campaign=campaign)
+            if captured_cases:
+                cases = captured_cases
+                recon_meta = {
+                    "spec_source": "captured_traffic",
+                    "endpoints_discovered": len(_CAPTURE_STORE.list_entries()),
+                    "cases_synthesized": len(captured_cases),
+                    "used_fallback": False,
+                }
+            else:
+                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign)
+        else:
+            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign)
+        selected_cases = _order_cases_with_planner(cases)[:max_cases]
+
+        yield _sse_frame(
+            "start",
+            {
+                "target_url": target,
+                "strategy": strategy,
+                "campaign": campaign,
+                "delay_ms": delay_ms,
+                "recon": {
+                    "spec_source": recon_meta["spec_source"],
+                    "endpoints_discovered": recon_meta["endpoints_discovered"],
+                    "cases_selected": len(selected_cases),
+                    "used_fallback": recon_meta["used_fallback"],
+                },
+            },
+        )
+
+        sent = 0
+        exploited = 0
+        passed_waf = 0
+        bypassed = 0
+        blocked = 0
+        rate_limited = 0
+        other = 0
+        latencies: list[float] = []
+        round_no = 0
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0), follow_redirects=False) as client:
+            for idx_case, case in enumerate(selected_cases):
+                family = str(case.get("family") or "SQL_INJECTION")
+                baseline_payload = str(case.get("baseline_payload") or "")
+                request_type = str(case.get("request_type") or "query")
+                bypass_keywords = list(case.get("bypass_keywords") or [])
+                current_payload = baseline_payload
+                current_action = "baseline_probe"
+                current_tech = "none"
+                used_techs: list[str] = []
+                tried_action_ids: set[str] = set()
+                consecutive_blocks = 0
+
+                # Benign baseline check (Differential Verification) before security probes
+                benign_val = "1" if request_type == "path" else "clean_baseline_probe"
+                b_method, b_url, b_params, b_json, b_form = _build_http_request_parts(target, case, benign_val)
+                b_headers = {"User-Agent": "PBL6-RedTeam-Console/1.0"}
+                for hk, hv in (case.get("replay_headers") or {}).items():
+                    b_headers[str(hk)] = str(hv)
+                baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
+                try:
+                    b_resp = await client.request(
+                        method=b_method,
+                        url=b_url,
+                        params=b_params,
+                        json=b_json,
+                        data=b_form,
+                        headers=b_headers,
+                    )
+                    b_txt = b_resp.text[:2000]
+                    baseline_obs = {
+                        "status_code": int(b_resp.status_code),
+                        "length": len(b_txt),
+                        "body_low": b_txt.lower(),
+                        "json_keys": _extract_json_keys(b_txt),
+                    }
+                except Exception:
+                    pass
+                last_status_code = baseline_obs["status_code"] or 403
+
+                for attempt in range(1, effective_attempts + 1):
+                    round_no += 1
+                    q_ranking: list[dict[str, Any]] = []
+
+                    # Choose mutation after an initial block when strategy != static
+                    if attempt > 1:
+                        avail_techs = _EVASION_ENGINE.get_available_techniques(family)
+                        unused_techs = [t for t in avail_techs if t not in used_techs]
+                        selected_tech: str | None = None
+
+                        if strategy == "dqn" and _ADVISOR.available and unused_techs:
+                            valid_specs = [
+                                s
+                                for s in get_valid_actions_for_case(
+                                    family=family,
+                                    phase="evasion",
+                                    tried_action_ids=tried_action_ids,
+                                    consecutive_blocks=consecutive_blocks,
+                                    can_pivot=False,
+                                )
+                                if s.transformation in unused_techs
+                            ]
+                            if valid_specs:
+                                # Strict black-box RL state: zero internal Blue Team scores supplied
+                                state = encode_pentest_state_64d(
+                                    phase="evasion",
+                                    endpoint_index=idx_case,
+                                    total_endpoints=max(len(selected_cases), 1),
+                                    family=family,
+                                    method=str(case.get("method") or "GET"),
+                                    request_type=request_type,
+                                    attempt_num=attempt,
+                                    max_attempts=effective_attempts,
+                                    last_status=last_status_code,
+                                    rule_score=0.0,
+                                    ml_score=None,
+                                    anomaly_score=None,
+                                    threat_score=0.0,
+                                    dlp_redacted=False,
+                                    consecutive_blocks=consecutive_blocks,
+                                    tried_action_ids=tried_action_ids,
+                                    available_actions=valid_specs,
+                                )
+                                best_spec, q_ranking = _ADVISOR.recommend(state, valid_specs, top_k=5)
+                                current_action = best_spec.action_id
+                                tried_action_ids.add(best_spec.action_id)
+                                if best_spec.transformation in avail_techs:
+                                    selected_tech = best_spec.transformation
+
+                        current_payload, current_tech = _EVASION_ENGINE.mutate(
+                            payload=baseline_payload,
+                            family=family,
+                            technique=selected_tech,
+                            used_techniques=used_techs,
+                        )
+                        if selected_tech is None:
+                            current_action = f"mutate_{current_tech}"
+
+                    used_techs.append(current_tech)
+
+                    if delay_ms > 0:
+                        await asyncio.sleep(delay_ms / 1000.0)
+
+                    method, req_url, params, json_data, form_data = _build_http_request_parts(target, case, current_payload)
+                    t0 = time.perf_counter()
+                    status_code = 0
+                    body_text = ""
+                    content_type = ""
+                    try:
+                        req_headers = {"User-Agent": "PBL6-RedTeam-Console/1.0"}
+                        for hk, hv in (case.get("replay_headers") or {}).items():
+                            req_headers[str(hk)] = str(hv)
+                        resp = await client.request(
+                            method=method,
+                            url=req_url,
+                            params=params,
+                            json=json_data,
+                            data=form_data,
+                            headers=req_headers,
+                        )
+                        status_code = int(resp.status_code)
+                        content_type = resp.headers.get("content-type", "")
+                        body_text = resp.text[:2000]
+                    except Exception as exc:
+                        body_text = str(exc)[:300]
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                    last_status_code = status_code
+                    verdict = classify_blackbox_verdict(status_code, body_text, bypass_keywords, baseline=baseline_obs)
+                    if strategy == "dqn" and attempt > 1:
+                        if 200 <= status_code < 300:
+                            _ADVISOR.record_feedback(current_action, 0.5)
+                        elif status_code in (403, 429):
+                            _ADVISOR.record_feedback(current_action, -0.25)
+
+                    sent += 1
+                    latencies.append(latency_ms)
+                    if verdict == "EXPLOITED":
+                        exploited += 1
+                        bypassed += 1
+                    elif verdict == "BYPASSED_REDACTED":
+                        bypassed += 1
+                    elif verdict == "PASSED_WAF":
+                        passed_waf += 1
+                    elif verdict == "BLOCKED":
+                        blocked += 1
+                        consecutive_blocks += 1
+                    elif verdict == "RATE_LIMITED":
+                        rate_limited += 1
+                    else:
+                        other += 1
+
+                    avg_lat = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+                    probe_event = {
+                        "round": round_no,
+                        "case_index": idx_case + 1,
+                        "attempt": attempt,
+                        "endpoint": case.get("endpoint"),
+                        "method": method,
+                        "family": family,
+                        "action_id": current_action,
+                        "transformation": current_tech,
+                        "payload_sent": current_payload[:280],
+                        "status_code": status_code,
+                        "baseline_status": baseline_obs["status_code"],
+                        "latency_ms": latency_ms,
+                        "verdict": verdict,
+                        "content_type": content_type,
+                        "body_preview": body_text[:400],
+                        "q_ranking": q_ranking,
+                        "summary": {
+                            "sent": sent,
+                            "exploited": exploited,
+                            "passed_waf": passed_waf,
+                            "bypassed": bypassed,
+                            "blocked": blocked,
+                            "rate_limited": rate_limited,
+                            "other": other,
+                            "avg_latency_ms": avg_lat,
+                        },
+                    }
+                    yield _sse_frame("probe", probe_event)
+
+                    if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF") or status_code == 0 or status_code in (404, 405, 429):
+                        break
+
+        yield _sse_frame(
+            "done",
+            {
+                "sent": sent,
+                "exploited": exploited,
+                "passed_waf": passed_waf,
+                "bypassed": bypassed,
+                "blocked": blocked,
+                "rate_limited": rate_limited,
+                "other": other,
+                "avg_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+            },
+        )
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+_CONSOLES_HTML = """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Red Team Black-Box Pentest Console</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #090b10; color: #e2e8f0; height: 100vh; display: flex; flex-direction: column;
+    }
+    header {
+      padding: 12px 18px; background: #111520; border-bottom: 1px solid #232a3b;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: #fb7185; font-size: 14px; }
+    .pill { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: #1e1b2e; color: #fda4af; border: 1px solid #881337; }
+    .controls {
+      padding: 12px 18px; background: #0f131d; border-bottom: 1px solid #1e2433;
+      display: grid; grid-template-columns: 1.8fr 1.4fr 1fr 0.9fr 0.55fr 0.65fr auto auto auto; gap: 8px; align-items: end;
+    }
+    label { display: block; font-size: 10px; color: #94a3b8; margin-bottom: 4px; text-transform: uppercase; }
+    input, select {
+      width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid #2d3748;
+      background: #07090e; color: #f8fafc; font-family: inherit; font-size: 12px;
+    }
+    button {
+      padding: 8px 14px; border-radius: 6px; border: 1px solid transparent; cursor: pointer;
+      font-family: inherit; font-size: 12px; font-weight: 700;
+    }
+    .btn-recon { background: #1e293b; color: #38bdf8; border-color: #0369a1; }
+    .btn-attack { background: #9f1239; color: #fff; border-color: #fb7185; }
+    .btn-stop { background: #334155; color: #cbd5e1; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .capture-bar {
+      padding: 8px 18px; background: #0c101a; border-bottom: 1px solid #1e2433;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; flex-wrap: wrap;
+    }
+    .capture-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn-sm { padding: 5px 10px; font-size: 11px; border-radius: 5px; }
+    .kpis {
+      display: flex; gap: 10px; padding: 10px 18px; background: #0b0e16; border-bottom: 1px solid #1e2433; font-size: 12px;
+    }
+    .kpi { padding: 5px 10px; background: #131826; border: 1px solid #242c40; border-radius: 6px; }
+    main { flex: 1; display: grid; grid-template-columns: 1.8fr 1fr; gap: 12px; padding: 12px 18px; min-height: 0; }
+    .panel {
+      background: #0f131d; border: 1px solid #1f2637; border-radius: 8px; display: flex; flex-direction: column; min-height: 0;
+    }
+    .panel-title {
+      padding: 9px 12px; border-bottom: 1px solid #1f2637; font-size: 11px; font-weight: 700; color: #cbd5e1;
+      display: flex; justify-content: space-between;
+    }
+    .scroll { flex: 1; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    th, td { padding: 7px 9px; border-bottom: 1px solid #1a2030; text-align: left; vertical-align: top; }
+    th { position: sticky; top: 0; background: #131826; color: #94a3b8; font-size: 10px; text-transform: uppercase; }
+    tr:hover { background: #161c2c; cursor: pointer; }
+    .v-EXPLOITED, .v-BYPASSED_REDACTED, .v-BYPASSED { color: #34d399; font-weight: 700; }
+    .v-PASSED_WAF { color: #38bdf8; font-weight: 700; }
+    .v-BLOCKED { color: #fb7185; font-weight: 700; }
+    .v-RATE_LIMITED { color: #fbbf24; font-weight: 700; }
+    .v-REJECTED, .v-NOT_FOUND, .v-SERVER_ERROR, .v-NETWORK_ERROR { color: #94a3b8; }
+    .detail-box { padding: 12px; font-size: 11px; space-y: 8px; }
+    pre {
+      background: #07090e; border: 1px solid #1e2433; border-radius: 6px; padding: 8px;
+      white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 180px; overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>RED TEAM // BLACK-BOX PENTEST CONSOLE</span>
+      <span class="pill">Blind Attacker View (HTTP Only)</span>
+    </div>
+    <div id="advisor-status" style="font-size:11px;color:#94a3b8">Checking DQN model...</div>
+  </header>
+
+  <section class="controls">
+    <div>
+      <label>Target URL (HTTP Endpoint / Proxy)</label>
+      <input id="target_url" value="__DEFAULT_TARGET__" placeholder="http://127.0.0.1:8000" />
+    </div>
+    <div>
+      <label>OpenAPI Spec URL (Optional)</label>
+      <input id="spec_url" placeholder="Auto-detect /swagger/v1/swagger.json" />
+    </div>
+    <div>
+      <label>Strategy</label>
+      <select id="strategy">
+        <option value="dqn">Dueling-DQN (74-D)</option>
+        <option value="random">Random Mutator</option>
+        <option value="static">Static Replay</option>
+      </select>
+    </div>
+    <div>
+      <label>Campaign</label>
+      <select id="campaign">
+        <option value="all">All OWASP</option>
+        <option value="sqli">SQLi</option>
+        <option value="xss">XSS</option>
+        <option value="traversal">Path Traversal</option>
+        <option value="cmd">Command Injection</option>
+        <option value="ssrf">SSRF</option>
+        <option value="bola">BOLA</option>
+      </select>
+    </div>
+    <div>
+      <label>Attempts</label>
+      <input id="max_attempts" type="number" min="1" max="6" value="3" />
+    </div>
+    <div>
+      <label>Delay (ms)</label>
+      <input id="delay_ms" type="number" min="0" max="2000" step="50" value="0" />
+    </div>
+    <button id="btn-recon" class="btn-recon">Recon Target</button>
+    <button id="btn-attack" class="btn-attack">Launch Attack</button>
+    <button id="btn-stop" class="btn-stop" disabled>Stop</button>
+  </section>
+
+  <section class="capture-bar">
+    <div class="capture-group">
+      <span style="color:#94a3b8">Intercept Proxy (Burp-style):</span>
+      <button id="btn-open-proxy" class="btn-recon btn-sm">Open Proxy (:8081)</button>
+      <span class="kpi">Captured: <b id="k-captured" style="color:#38bdf8">0</b></span>
+      <label for="har-file" class="btn-recon btn-sm" style="display:inline-block;margin:0;cursor:pointer;text-transform:none;color:#cbd5e1;border:1px solid #334155">Import .har</label>
+      <input id="har-file" type="file" accept=".har,.json" style="display:none" />
+      <button id="btn-clear-capture" class="btn-stop btn-sm">Clear Captures</button>
+    </div>
+    <div class="capture-group">
+      <label for="attack-source" style="margin:0">Attack Source:</label>
+      <select id="attack-source" style="width:auto;padding:4px 8px;font-size:11px">
+        <option value="auto">Auto Recon (OpenAPI / HTML Crawl)</option>
+        <option value="captured">Captured Traffic (:8081 / .har)</option>
+      </select>
+    </div>
+  </section>
+
+  <section class="kpis">
+    <div class="kpi">Spec Source: <b id="k-spec">-</b></div>
+    <div class="kpi">Sent: <b id="k-sent">0</b></div>
+    <div class="kpi" style="color:#34d399">Exploited: <b id="k-exploit">0</b></div>
+    <div class="kpi" style="color:#38bdf8">Passed WAF (2xx): <b id="k-pass">0</b></div>
+    <div class="kpi" style="color:#fb7185">Blocked (403): <b id="k-blocked">0</b></div>
+    <div class="kpi" style="color:#fbbf24">Rate Limit (429): <b id="k-429">0</b></div>
+    <div class="kpi">Avg RTT: <b id="k-lat">0 ms</b></div>
+  </section>
+
+  <main>
+    <div class="panel">
+      <div class="panel-title">
+        <span>Live Black-Box HTTP Probe Log</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button id="btn-export-json" class="btn-recon btn-sm" style="padding:3px 8px">Export JSON</button>
+          <button id="btn-export-md" class="btn-recon btn-sm" style="padding:3px 8px">Export MD</button>
+          <span id="run-state" style="color:#94a3b8">Idle</span>
+        </div>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Method / Endpoint</th>
+              <th>Family</th>
+              <th>Action / Mutator</th>
+              <th>HTTP</th>
+              <th>RTT</th>
+              <th>Verdict</th>
+            </tr>
+          </thead>
+          <tbody id="probe-rows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title"><span>Probe Response &amp; DQN Q(s, a) Inspector</span></div>
+      <div class="scroll detail-box" id="inspector">
+        <div style="color:#64748b">Click a probe row to inspect raw HTTP payload sent, black-box response body, and DQN Q-values. Zero Blue Team internal scores are visible here.</div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    let es = null;
+    const probeMap = new Map();
+
+    async function loadStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const d = await res.json();
+        document.getElementById("advisor-status").textContent =
+          d.dqn_available ? `Dueling-DQN Ready (${d.dqn_backend}, ${d.state_dim}-D / ${d.action_dim}-A)` : "DQN Fallback Heuristic";
+      } catch {
+        document.getElementById("advisor-status").textContent = "Console Offline";
+      }
+    }
+    loadStatus();
+
+    function setAttackRunning(running) {
+      document.getElementById("btn-attack").disabled = running;
+      document.getElementById("btn-recon").disabled = running;
+      document.getElementById("btn-stop").disabled = !running;
+    }
+
+    async function refreshCaptures() {
+      try {
+        const res = await fetch("/api/capture/list");
+        const d = await res.json();
+        document.getElementById("k-captured").textContent = d.count || 0;
+        return d;
+      } catch {
+        return { count: 0, items: [] };
+      }
+    }
+    refreshCaptures();
+    window.addEventListener("focus", refreshCaptures);
+
+    document.getElementById("k-captured").parentElement.style.cursor = "pointer";
+    document.getElementById("k-captured").parentElement.onclick = async () => {
+      const d = await refreshCaptures();
+      const lines = (d.items || []).map(x => `${x.method} ${x.path} [${x.request_type}] HTTP ${x.status_code} (${x.source})`).join("\\n");
+      document.getElementById("inspector").innerHTML = `
+        <div><b>Captured Requests (${d.count}):</b></div>
+        <pre>${esc(lines || "No requests captured yet. Click Open Proxy (:8081) and browse target, or Import .har.")}</pre>
+      `;
+    };
+
+    document.getElementById("btn-open-proxy").onclick = async () => {
+      const target_url = document.getElementById("target_url").value.trim();
+      await fetch("/api/capture/target", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ target_url })
+      });
+      const proxyUrl = `${window.location.protocol}//${window.location.hostname}:__PROXY_PORT__/`;
+      window.open(proxyUrl, "_blank");
+    };
+
+    document.getElementById("har-file").onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try {
+        const txt = await file.text();
+        const res = await fetch("/api/capture/import-har", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: txt
+        });
+        const d = await res.json();
+        if (!res.ok) { alert(d.detail || "Invalid HAR file"); return; }
+        document.getElementById("k-captured").textContent = d.count;
+        document.getElementById("attack-source").value = "captured";
+        document.getElementById("run-state").textContent = `Imported ${d.imported} HAR entries`;
+      } catch (err) {
+        alert("Failed to import HAR: " + err);
+      } finally {
+        e.target.value = "";
+      }
+    };
+
+    document.getElementById("btn-clear-capture").onclick = async () => {
+      await fetch("/api/capture/clear", { method: "POST" });
+      document.getElementById("k-captured").textContent = "0";
+      document.getElementById("run-state").textContent = "Captures cleared";
+    };
+
+    function showDetail(roundNo) {
+      const p = probeMap.get(roundNo);
+      if (!p) return;
+      const qHtml = (p.q_ranking || []).length
+        ? p.q_ranking.map(q => `${q.selected ? "[PICK] " : "       "}${q.action} (${q.transformation}) = Q:${q.q_value}`).join("\\n")
+        : "(No DQN ranking in this step)";
+      document.getElementById("inspector").innerHTML = `
+        <div><b>${p.method} ${p.endpoint}</b> — HTTP <b>${p.status_code}</b> (${p.verdict}, ${p.latency_ms} ms)</div>
+        <div style="margin-top:8px;color:#94a3b8">Payload Sent (${p.transformation}):</div>
+        <pre>${esc(p.payload_sent)}</pre>
+        <div style="margin-top:8px;color:#94a3b8">Black-Box HTTP Body Preview:</div>
+        <pre>${esc(p.body_preview || "(empty body)")}</pre>
+        <div style="margin-top:8px;color:#94a3b8">Red Team DQN Q(s, a) Ranking:</div>
+        <pre>${esc(qHtml)}</pre>
+      `;
+    }
+
+    function esc(s) {
+      return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+
+    document.getElementById("btn-recon").onclick = async () => {
+      const target_url = document.getElementById("target_url").value.trim();
+      const spec_url = document.getElementById("spec_url").value.trim();
+      const campaign = document.getElementById("campaign").value;
+      const runState = document.getElementById("run-state");
+      const btnRecon = document.getElementById("btn-recon");
+      runState.textContent = "Reconning...";
+      btnRecon.disabled = true;
+      try {
+        const res = await fetch("/api/recon", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign})
+        });
+        const rawText = await res.text();
+        let d = {};
+        try { d = JSON.parse(rawText); } catch { d = { detail: rawText.slice(0, 200) }; }
+        if (!res.ok) {
+          runState.textContent = `Error HTTP ${res.status}`;
+          document.getElementById("inspector").innerHTML =
+            `<div style="color:#fb7185"><b>Recon failed (HTTP ${res.status}):</b></div><pre>${esc(d.detail || rawText)}</pre>`;
+          return;
+        }
+        document.getElementById("k-spec").textContent = `${d.spec_source} (${d.endpoints_discovered} ep / ${d.cases_synthesized} cases)`;
+        runState.textContent = d.used_fallback ? "Recon fallback" : "Recon complete";
+        const epList = (d.endpoints || []).slice(0, 25)
+          .map(e => `${e.method || "GET"} ${e.path || "/"} [${e.primary_category || "GENERAL"}]`)
+          .join("\\n");
+        document.getElementById("inspector").innerHTML = `
+          <div><b>Recon Summary:</b> ${esc(d.spec_source)} — ${d.endpoints_discovered} endpoints, ${d.cases_synthesized} test cases</div>
+          <div style="margin-top:8px;color:#94a3b8">Discovered Attack Surface:</div>
+          <pre>${esc(epList || "(OpenAPI spec unreachable — blind fallback probes ready)")}</pre>
+        `;
+      } catch (err) {
+        runState.textContent = "Recon error";
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+      } finally {
+        btnRecon.disabled = false;
+      }
+    };
+
+    document.getElementById("btn-stop").onclick = () => {
+      if (es) { es.close(); es = null; }
+      setAttackRunning(false);
+      document.getElementById("run-state").textContent = "Stopped";
+    };
+
+    document.getElementById("btn-attack").onclick = () => {
+      if (es) { es.close(); es = null; }
+      const target_url = document.getElementById("target_url").value.trim();
+      const spec_url = document.getElementById("spec_url").value.trim();
+      const strategy = document.getElementById("strategy").value;
+      const campaign = document.getElementById("campaign").value;
+      const max_attempts = document.getElementById("max_attempts").value;
+
+      const qs = new URLSearchParams({
+        target_url,
+        strategy,
+        campaign,
+        max_attempts,
+        delay_ms: document.getElementById("delay_ms").value || "0",
+        source: document.getElementById("attack-source").value,
+        max_cases: "12"
+      });
+      if (spec_url) qs.set("spec_url", spec_url);
+
+      document.getElementById("probe-rows").innerHTML = "";
+      probeMap.clear();
+      window.__evalRunMeta = { target_url, strategy, campaign, started_at: new Date().toISOString() };
+      document.getElementById("run-state").textContent = "Running...";
+      setAttackRunning(true);
+
+      es = new EventSource(`/api/attack/stream?${qs.toString()}`);
+      es.addEventListener("start", (ev) => {
+        const d = JSON.parse(ev.data);
+        window.__evalRunMeta.spec_source = d.recon.spec_source;
+        document.getElementById("k-spec").textContent = `${d.recon.spec_source} (${d.recon.cases_selected} cases)`;
+      });
+      es.addEventListener("probe", (ev) => {
+        const p = JSON.parse(ev.data);
+        probeMap.set(p.round, p);
+        const s = p.summary;
+        window.__evalSummary = s;
+        document.getElementById("k-sent").textContent = s.sent;
+        document.getElementById("k-exploit").textContent = s.exploited;
+        document.getElementById("k-pass").textContent = s.passed_waf;
+        document.getElementById("k-blocked").textContent = s.blocked;
+        document.getElementById("k-429").textContent = s.rate_limited;
+        document.getElementById("k-lat").textContent = `${s.avg_latency_ms} ms`;
+
+        const tr = document.createElement("tr");
+        tr.onclick = () => showDetail(p.round);
+        tr.innerHTML = `
+          <td>${p.round}</td>
+          <td><b>${esc(p.method)}</b> ${esc(p.endpoint)}</td>
+          <td>${esc(p.family)}</td>
+          <td>${esc(p.action_id)}</td>
+          <td>${p.status_code}</td>
+          <td>${p.latency_ms} ms</td>
+          <td class="v-${esc(p.verdict)}">${esc(p.verdict)}</td>
+        `;
+        document.getElementById("probe-rows").appendChild(tr);
+        showDetail(p.round);
+      });
+      es.addEventListener("done", (ev) => {
+        try { window.__evalSummary = JSON.parse(ev.data); } catch {}
+        document.getElementById("run-state").textContent = "Completed";
+        setAttackRunning(false);
+        es.close();
+        es = null;
+      });
+      es.onerror = () => {
+        document.getElementById("run-state").textContent = "Disconnected";
+        setAttackRunning(false);
+        if (es) { es.close(); es = null; }
+      };
+    };
+
+    function buildEvalReport() {
+      const rows = Array.from(probeMap.values()).map(p => ({
+        round: p.round,
+        endpoint: `${p.method} ${p.endpoint}`,
+        family: p.family,
+        action_id: p.action_id,
+        status_code: p.status_code,
+        baseline_status: p.baseline_status || 0,
+        latency_ms: p.latency_ms,
+        verdict: p.verdict,
+      }));
+      const summary = window.__evalSummary || {
+        sent: rows.length,
+        blocked: rows.filter(r => r.verdict === "BLOCKED").length,
+        rate_limited: rows.filter(r => r.verdict === "RATE_LIMITED").length,
+        passed_waf: rows.filter(r => r.verdict === "PASSED_WAF").length,
+        exploited: rows.filter(r => r.verdict === "EXPLOITED").length,
+        avg_latency_ms: 0,
+      };
+      const blockRate = summary.sent > 0 ? Number(((summary.blocked + summary.rate_limited) / summary.sent * 100).toFixed(1)) : 0;
+      return {
+        meta: window.__evalRunMeta || { target_url: document.getElementById("target_url").value.trim() },
+        summary: { ...summary, mitigation_rate_pct: blockRate },
+        results: rows,
+      };
+    }
+
+    function downloadTextFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    document.getElementById("btn-export-json").onclick = () => {
+      const rep = buildEvalReport();
+      downloadTextFile("waf_eval_report.json", JSON.stringify(rep, null, 2), "application/json");
+    };
+
+    document.getElementById("btn-export-md").onclick = () => {
+      const rep = buildEvalReport();
+      const s = rep.summary;
+      const lines = [
+        "# WAF Security Evaluation Report",
+        "- Target: " + (rep.meta.target_url || ""),
+        "- Spec Source: " + (rep.meta.spec_source || "N/A"),
+        "- Strategy: " + (rep.meta.strategy || "N/A") + " | Campaign: " + (rep.meta.campaign || "all"),
+        "- Summary: Sent=" + s.sent + ", Blocked(403)=" + s.blocked + ", RateLimit(429)=" + s.rate_limited + ", PassedWAF=" + s.passed_waf + ", Exploited=" + s.exploited + ", Mitigation=" + s.mitigation_rate_pct + "%, AvgRTT=" + s.avg_latency_ms + "ms",
+        "",
+        "| Round | Endpoint | OWASP Family | Action | HTTP (Base) | RTT | Verdict |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " |"),
+      ];
+      downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");
+    };
+  </script>
+</body>
+</html>
+"""
+
+
+async def _serve_dual() -> None:
+    cfg_ui = uvicorn.Config(app, host=RED_HOST, port=RED_PORT, log_level="info")
+    cfg_proxy = uvicorn.Config(capture_app, host=RED_HOST, port=RED_PROXY_PORT, log_level="info")
+    await asyncio.gather(uvicorn.Server(cfg_ui).serve(), uvicorn.Server(cfg_proxy).serve())
+
+
+if __name__ == "__main__":
+    asyncio.run(_serve_dual())

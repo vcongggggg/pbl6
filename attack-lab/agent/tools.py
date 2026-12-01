@@ -1,9 +1,3 @@
-"""Tool Registry and DAST Wrappers for the Offensive AI Red Team Agent.
-
-Task 10.3: Provides HTTP Dispatching, telemetry collection, and DAST
-(e.g., SQLMap REST API) integration for automated testing against WAF Gateway.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -52,6 +46,7 @@ class HttpDispatcher:
         self.base_url = base_url.rstrip("/")
         self.proxy_prefix = proxy_prefix
         self.timeout = timeout
+        # Đã loại bỏ tham số proxies cũ gây lỗi trên httpx >= 0.28.0
         self._client = client or httpx.Client(timeout=timeout)
 
     def dispatch(
@@ -113,37 +108,22 @@ class HttpDispatcher:
         body_text = resp.text
         status = resp.status_code
 
-        # Extract WAF headers
-        waf_action = resp_headers.get("x-waf-action")
-        waf_decision = resp_headers.get("x-waf-decision")
-        waf_ml_type = resp_headers.get("x-waf-ml-type")
+        waf_action = None
+        waf_decision = None
+        waf_ml_type = None
         request_id = resp_headers.get("x-request-id")
-
         threat_score: float | None = None
-        raw_score = resp_headers.get("x-waf-risk-score") or resp_headers.get("x-threat-score")
-        if raw_score:
-            try:
-                threat_score = float(raw_score)
-            except ValueError:
-                threat_score = None
 
         blocked_reason: str | None = None
-        is_blocked = (status in (403, 429)) or (waf_action in ("BLOCKED", "RATE_LIMIT"))
+        is_blocked = status in (403, 429)
 
-        # Try parsing JSON body for reason/attack_type
         if is_blocked:
             try:
                 data = resp.json()
                 blocked_reason = data.get("reason") or data.get("detail")
-                if threat_score is None and "threat_score" in data:
-                    threat_score = float(data["threat_score"])
-                if not waf_ml_type and "attack_type" in data:
-                    waf_ml_type = str(data["attack_type"])
             except Exception:
-                blocked_reason = body_text[:200] if body_text else "Forbidden by WAF"
+                blocked_reason = body_text[:200] if body_text else "Blocked by WAF"
 
-        # Evaluate confirmed bypass heuristics:
-        # Status must be 200/201 and not blocked by WAF.
         confirmed_bypass = False
         if 200 <= status < 300 and not is_blocked:
             if bypass_keywords:
@@ -262,4 +242,3 @@ class ToolRegistry:
     def has(self, name: str) -> bool:
         """Check if a tool is registered."""
         return name in self._tools
-

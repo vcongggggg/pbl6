@@ -128,26 +128,23 @@ def test_perf_001_waf_mode_cache_invalidated_on_toggle(client: TestClient):
 # ---------------------------------------------------------------------------
 
 
-def test_perf_002_audit_log_recorded_for_reset_and_seed_demo(client: TestClient):
-    """Admin mutating endpoints /reset-demo and /seed-demo persist AuditLog entries."""
+def test_perf_002_audit_log_recorded_for_reset_demo(client: TestClient):
+    """Admin mutating endpoint /reset-demo persists AuditLog entries."""
     with SessionLocal() as db:
         db.query(AuditLog).delete()
         db.commit()
 
     r_reset = client.post("/dashboard/reset-demo", headers=ADMIN_HEADERS)
     assert r_reset.status_code == 200
-    r_seed = client.post("/dashboard/seed-demo", headers=ADMIN_HEADERS)
-    assert r_seed.status_code == 200
 
     with SessionLocal() as db:
         actions = {row.action for row in db.query(AuditLog).all()}
         assert "RESET_DEMO" in actions
-        assert "SEED_DEMO" in actions
 
 
 @respx.mock
 def test_perf_002_api_protocol_column_indexed_and_grouped(client: TestClient):
-    """SecurityEvent.api_protocol is persisted on attack detection and aggregated in /dashboard/protocols."""
+    """SecurityEvent.api_protocol is persisted on attack detection."""
     prev_mode = _set_db_waf_mode("ACTIVE_BLOCKING")
     try:
         with SessionLocal() as db:
@@ -167,11 +164,6 @@ def test_perf_002_api_protocol_column_indexed_and_grouped(client: TestClient):
             ev = db.query(SecurityEvent).filter(SecurityEvent.request_id == req_id).first()
             assert ev is not None
             assert ev.api_protocol == "GRAPHQL"
-
-        proto_res = client.get("/dashboard/protocols", headers=ADMIN_HEADERS)
-        assert proto_res.status_code == 200
-        proto_map = {item["key"]: item["count"] for item in proto_res.json()}
-        assert proto_map["GRAPHQL"] >= 1
     finally:
         _set_db_waf_mode(prev_mode)
 

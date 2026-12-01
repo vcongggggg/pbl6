@@ -1,13 +1,12 @@
 import datetime
 import json
 import time
-import urllib.parse
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
@@ -21,20 +20,27 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
+# shortcut: process-local upstream probe cache; avoids probing upstream on every 2s poll, replace with shared store if horizontally scaled
+_UPSTREAM_HEALTH_CACHE: dict[str, tuple[float, str, float]] = {}
+_UPSTREAM_HEALTH_TTL_SEC = 5.0
 
-class SimulateRequest(BaseModel):
-    attack_type: str = Field(
-        ...,
-        description="Type of attack to simulate: SQLI, XSS, PATH, CMD, SSRF, NOSQLI, BOLA, MASS, DATA_EXPOSURE, SOAP, GRAPHQL, or BENIGN",
-    )
-    target_url: str | None = Field(
-        default=None,
-        description="Optional Cyber Range target base URL (loopback / RFC1918 LAN whitelist) for dynamic OpenAPI route discovery",
-    )
+
+def _utc_iso(ts: datetime.datetime | None) -> str:
+    """Serialize naive UTC timestamps explicitly with 'Z' so browser JS converts to local timezone."""
+    if ts is None:
+        return ""
+    raw = ts.isoformat()
+    return raw if raw.endswith("Z") or "+" in raw else f"{raw}Z"
 
 
 async def check_target_upstream(request: Request, target_url: str) -> tuple[str, float]:
-    """Helper to ping target upstream for latency and status."""
+    """Helper to ping target upstream for latency and status with short TTL caching."""
+    is_test = get_settings().app_env == "test"
+    if not is_test:
+        cached = _UPSTREAM_HEALTH_CACHE.get(target_url)
+        if cached is not None and (time.monotonic() - cached[0]) < _UPSTREAM_HEALTH_TTL_SEC:
+            return (cached[1], cached[2])
+
     client = getattr(request.app.state, "http_client", None)
     close_client = False
     if client is None:
@@ -44,15 +50,18 @@ async def check_target_upstream(request: Request, target_url: str) -> tuple[str,
     start_time = time.perf_counter()
     try:
         resp = await client.get(target_url, timeout=2.0)
-        latency = (time.perf_counter() - start_time) * 1000
-        if close_client:
-            await client.aclose()
-        return ("ok" if resp.status_code < 500 else "degraded", round(latency, 1))
+        latency = round((time.perf_counter() - start_time) * 1000, 1)
+        status_label = "ok" if resp.status_code < 500 else "degraded"
     except Exception:
-        latency = (time.perf_counter() - start_time) * 1000
+        latency = round((time.perf_counter() - start_time) * 1000, 1)
+        status_label = "unreachable"
+    finally:
         if close_client:
             await client.aclose()
-        return ("unreachable", round(latency, 1))
+
+    if not is_test:
+        _UPSTREAM_HEALTH_CACHE[target_url] = (time.monotonic(), status_label, latency)
+    return (status_label, latency)
 
 
 @router.get("/stats", summary="Get aggregated dashboard metrics")
@@ -63,7 +72,22 @@ async def get_dashboard_stats(
 ) -> dict[str, Any]:
     """Computes genuine real-time telemetry metrics and security KPIs directly from SQLite tables (NIST SP 800-137 & ISO/IEC 27004)."""
     total_requests = db.query(RequestLog).count()
-    attacks_detected = db.query(SecurityEvent).count()
+
+    event_agg = db.query(
+        func.count(SecurityEvent.id),
+        func.avg(SecurityEvent.rule_score),
+        func.avg(SecurityEvent.risk_score),
+        func.sum(case((SecurityEvent.action.in_(["BLOCK", "BLOCKED"]), 1), else_=0)),
+        func.sum(
+            case(
+                ((SecurityEvent.action == "RATE_LIMIT") | (SecurityEvent.attack_type == "RATE_LIMIT_EXCEEDED"), 1),
+                else_=0,
+            )
+        ),
+        func.sum(case((SecurityEvent.action.in_(["MONITOR", "DETECTED"]), 1), else_=0)),
+    ).one()
+
+    attacks_detected = int(event_agg[0] or 0)
     safe_requests = max(0, total_requests - attacks_detected)
 
     safe_request_rate = (
@@ -71,28 +95,13 @@ async def get_dashboard_stats(
     )
 
     # Threat scores: Deterministic Rule Engine score & Comprehensive Hybrid Risk score
-    avg_threat_score = (
-        db.query(func.avg(SecurityEvent.rule_score)).scalar() or 0.0
-    )
-    avg_risk_score = (
-        db.query(func.avg(SecurityEvent.risk_score)).scalar() or 0.0
-    )
+    avg_threat_score = float(event_agg[1] or 0.0)
+    avg_risk_score = float(event_agg[2] or 0.0)
 
     # Enforcement action counts (Decision Engine & Rate Limiter)
-    blocked_count = (
-        db.query(SecurityEvent).filter(SecurityEvent.action.in_(["BLOCK", "BLOCKED"])).count()
-    )
-    rate_limited_count = (
-        db.query(SecurityEvent)
-        .filter(
-            (SecurityEvent.action == "RATE_LIMIT")
-            | (SecurityEvent.attack_type == "RATE_LIMIT_EXCEEDED")
-        )
-        .count()
-    )
-    monitored_count = (
-        db.query(SecurityEvent).filter(SecurityEvent.action.in_(["MONITOR", "DETECTED"])).count()
-    )
+    blocked_count = int(event_agg[3] or 0)
+    rate_limited_count = int(event_agg[4] or 0)
+    monitored_count = int(event_agg[5] or 0)
 
     # Breakdown by attack family
     attack_counts = (
@@ -200,7 +209,7 @@ def get_dashboard_events(
         items.append({
             "event_id": ev.event_id,
             "request_id": ev.request_id,
-            "timestamp": ev.timestamp.isoformat() if ev.timestamp else "",
+            "timestamp": _utc_iso(ev.timestamp),
             "client_ip": ev.client_ip,
             "attack_type": ev.attack_type,
             "severity": ev.severity,
@@ -354,444 +363,6 @@ def get_dashboard_distribution(
     return result
 
 
-@router.get("/protocols", summary="Get multi-protocol traffic distribution")
-def get_dashboard_protocol_distribution(
-    db: Session = Depends(get_db),
-) -> list[dict[str, Any]]:
-    """Calculates percentage and count distribution across the 5 canonical API protocols using SQL GROUP BY."""
-    protocol_counts: dict[str, int] = {
-        "REST": 0,
-        "GRAPHQL": 0,
-        "SOAP_XML": 0,
-        "JSON_RPC": 0,
-        "GENERIC_WEB": 0,
-    }
-
-    # Fast indexed SQL aggregation for events with populated api_protocol column (PERF-PBL6-002)
-    grouped_rows = (
-        db.query(SecurityEvent.api_protocol, func.count(SecurityEvent.id))
-        .filter(SecurityEvent.api_protocol.isnot(None))
-        .group_by(SecurityEvent.api_protocol)
-        .all()
-    )
-    for proto_key, cnt in grouped_rows:
-        norm = str(proto_key).upper() if proto_key else "REST"
-        if norm in protocol_counts:
-            protocol_counts[norm] += int(cnt)
-        else:
-            protocol_counts["REST"] += int(cnt)
-
-    # Legacy fallback strictly for historical rows where api_protocol IS NULL
-    legacy_rows = (
-        db.query(SecurityEvent.details)
-        .filter(SecurityEvent.api_protocol.is_(None), SecurityEvent.details.isnot(None))
-        .all()
-    )
-    for (details_str,) in legacy_rows:
-        if details_str:
-            try:
-                data = json.loads(details_str)
-                proto = data.get("api_protocol") or data.get("protocol")
-                if proto and proto.upper() in protocol_counts:
-                    protocol_counts[proto.upper()] += 1
-                else:
-                    protocol_counts["REST"] += 1
-            except Exception:
-                protocol_counts["REST"] += 1
-
-    total = sum(protocol_counts.values())
-
-    meta = {
-        "REST": {"name": "RESTful API", "color": "#3b82f6", "description": "JSON / OpenAPI 3.0 endpoints"},
-        "GRAPHQL": {"name": "GraphQL API", "color": "#e10098", "description": "Queries, Mutations & AST Traversal"},
-        "SOAP_XML": {"name": "SOAP / XML", "color": "#f59e0b", "description": "XML Envelopes & WSDL Services"},
-        "JSON_RPC": {"name": "JSON-RPC 2.0", "color": "#10b981", "description": "Microservice Remote Procedure Calls"},
-        "GENERIC_WEB": {"name": "Generic Web", "color": "#8b5cf6", "description": "HTML / Form-encoded Endpoints"},
-    }
-
-    result = []
-    for key, info in meta.items():
-        cnt = protocol_counts.get(key, 0)
-        pct = round((cnt / total) * 100, 1) if total > 0 else 0.0
-        result.append({
-            "name": info["name"],
-            "key": key,
-            "count": cnt,
-            "percentage": pct,
-            "color": info["color"],
-            "description": info["description"],
-        })
-    return result
-
-
-@router.get("/topology", summary="Get distributed cyber range network topology and telemetry")
-async def get_cyber_range_topology(
-    request: Request,
-    db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-) -> dict[str, Any]:
-    """Returns real-time distributed Cyber Range network topology conforming to Ref 17 (Elsevier)."""
-    total_events = db.query(func.count(SecurityEvent.id)).scalar() or 0
-    blocked_events = db.query(func.count(SecurityEvent.id)).filter(SecurityEvent.action.in_(["BLOCK", "BLOCKED"])).scalar() or 0
-    total_requests = db.query(func.count(RequestLog.id)).scalar() or 0
-
-    active_waf_mode = settings.waf_mode
-    try:
-        cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
-        if cfg and cfg.value:
-            active_waf_mode = cfg.value
-    except Exception:
-        pass
-
-    target_status, target_latency_ms = await check_target_upstream(
-        request, settings.target_api_url.rstrip("/")
-    )
-
-    newest_event = db.query(SecurityEvent).order_by(SecurityEvent.id.desc()).first()
-    red_team_ip = newest_event.client_ip if (newest_event and newest_event.client_ip) else "No active attacker"
-    blue_team_ip = request.url.hostname or settings.app_host
-
-    def _derive_subnet(ip_addr: str) -> str:
-        parts = ip_addr.split(".")
-        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-            return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
-        return "Local / Loopback"
-
-    derived_subnet = (
-        _derive_subnet(red_team_ip)
-        if red_team_ip != "No active attacker" and "." in red_team_ip
-        else _derive_subnet(blue_team_ip)
-    )
-
-    packet_loss_pct = 0.0 if target_status != "unreachable" else 100.0
-    net_status = "optimal" if target_status == "ok" else target_status
-
-    try:
-        parsed_target = urllib.parse.urlparse(settings.target_api_url)
-        target_port = parsed_target.port or (443 if parsed_target.scheme == "https" else 80)
-    except Exception:
-        target_port = 5000
-
-    return {
-        "red_team": {
-            "name": "Red Team Host (Máy 2)",
-            "ip": red_team_ip,
-            "role": "Autonomous Offensive AI Agent",
-            "status": "active" if total_events > 0 else "idle",
-            "agent_model": "Autonomous Attack Suite",
-            "attacks_generated": total_events,
-        },
-        "network": {
-            "type": "Physical LAN Boundary (802.3 Ethernet / 802.11 Wi-Fi)",
-            "subnet": derived_subnet,
-            "rtt_latency_ms": target_latency_ms,
-            "jitter_ms": 0.0,
-            "packet_loss_pct": packet_loss_pct,
-            "status": net_status,
-        },
-        "blue_team": {
-            "name": "Blue Team Host (Máy 1)",
-            "ip": blue_team_ip,
-            "waf_port": settings.app_port,
-            "mode": active_waf_mode,
-            "pipeline": "Rule Engine + XGBoost v2.0 + Isolation Forest v2.0",
-            "inspected_count": total_requests,
-            "blocked_count": blocked_events,
-        },
-        "target_api": {
-            "name": "Bookie Bookstore (Target API)",
-            "port": target_port,
-            "url": settings.target_api_url,
-            "status": target_status,
-            "flaws_monitored": [
-                "SQLi",
-                "XSS",
-                "Path Traversal",
-                "Command Injection",
-                "SSRF",
-                "NoSQLi",
-                "Mass Assignment",
-                "BOLA/IDOR",
-                "Response DLP",
-            ],
-        },
-        "soc_monitoring": {
-            "name": "SOC Situational Awareness Dashboard",
-            "port": 3000,
-            "url": f"http://{request.url.hostname or settings.app_host}:3000",
-            "status": "live",
-        },
-    }
-
-
-def _validate_cyber_range_target_url(target_url: str, configured_target: str) -> str:
-    """Enforces CWE-918 anti-open-proxy whitelist on optional simulator target_url."""
-    import ipaddress
-
-    raw = target_url.strip().rstrip("/")
-    parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid target_url: must be an http/https URL within the Cyber Range.",
-        )
-    if parsed.username or parsed.password:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid target_url: embedded credentials are forbidden (CWE-918).",
-        )
-
-    host = parsed.hostname.lower()
-    cfg_host = (urllib.parse.urlparse(configured_target).hostname or "").lower()
-    allowed_named_hosts = {"localhost", "vulnerable-api"}
-    if cfg_host:
-        allowed_named_hosts.add(cfg_host)
-
-    if host in allowed_named_hosts:
-        return raw
-
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"target_url host '{host}' rejected by Cyber Range CWE-918 anti-open-proxy policy.",
-        ) from exc
-
-    if ip_obj.is_link_local or str(ip_obj).startswith("169.254."):
-        raise HTTPException(
-            status_code=400,
-            detail="Cloud link-local metadata addresses are strictly forbidden (CWE-918).",
-        )
-    if not (ip_obj.is_loopback or ip_obj.is_private):
-        raise HTTPException(
-            status_code=400,
-            detail=f"External public IP '{host}' is forbidden by Cyber Range anti-open-proxy policy.",
-        )
-    return raw
-
-
-def _resolve_openapi_sim_path(
-    keyword: str,
-    method: str,
-    fallback_path: str,
-    spec_paths: dict[str, Any] | None = None,
-) -> str:
-    """Dynamically resolves an active OpenAPI path matching `keyword` & `method`."""
-    from app.api.proxy import get_schema_validator
-
-    paths = spec_paths if spec_paths is not None else ((get_schema_validator()._spec or {}).get("paths", {}))
-    m_low = method.lower()
-    for raw_path, ops in paths.items():
-        if isinstance(ops, dict) and m_low in ops and keyword.lower() in raw_path.lower():
-            return raw_path
-    return fallback_path
-
-
-@router.post("/simulate", summary="Execute real test request through proxy", dependencies=[Depends(require_admin)])
-async def simulate_attack_request(
-    request: Request,
-    payload: SimulateRequest,
-    settings: Settings = Depends(get_settings),
-) -> dict[str, Any]:
-    """Fires a genuine HTTP request through the Gateway's proxy using OpenAPI-resolved routes."""
-    attack_upper = payload.attack_type.upper()
-
-    dynamic_spec_paths: dict[str, Any] | None = None
-    validated_target: str | None = None
-    if payload.target_url:
-        validated_target = _validate_cyber_range_target_url(payload.target_url, settings.target_api_url)
-        try:
-            async with httpx.AsyncClient(timeout=0.8) as probe_client:
-                for cand in ("/api/v1/vulnerable/openapi.json", "/openapi.json", "/api/schema/"):
-                    r_spec = await probe_client.get(f"{validated_target}{cand}")
-                    if r_spec.status_code == 200:
-                        data = r_spec.json()
-                        if isinstance(data, dict) and isinstance(data.get("paths"), dict):
-                            dynamic_spec_paths = data["paths"]
-                            break
-        except Exception:
-            dynamic_spec_paths = None
-
-    search_p = _resolve_openapi_sim_path("search", "get", "/api/v1/vulnerable/books/search/", dynamic_spec_paths)
-    review_p = _resolve_openapi_sim_path("review", "post", "/api/v1/vulnerable/reviews/", dynamic_spec_paths)
-    download_p = _resolve_openapi_sim_path("download", "get", "/api/v1/vulnerable/files/download/", dynamic_spec_paths)
-    ping_p = _resolve_openapi_sim_path("ping", "post", "/api/v1/vulnerable/admin/ping/", dynamic_spec_paths)
-    ssrf_p = _resolve_openapi_sim_path("fetch", "get", "/api/v1/vulnerable/books/fetch-cover/", dynamic_spec_paths)
-    order_tpl = _resolve_openapi_sim_path("order", "get", "/api/v1/vulnerable/orders/{order_id}/", dynamic_spec_paths)
-    profile_p = _resolve_openapi_sim_path("profile", "post", "/api/v1/vulnerable/users/profile/update/", dynamic_spec_paths)
-    users_p = _resolve_openapi_sim_path("list", "get", "/api/v1/vulnerable/users/list/", dynamic_spec_paths)
-
-    transport = httpx.ASGITransport(app=request.app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://local-gateway") as client:
-        if attack_upper == "SQLI":
-            res = await client.get(
-                f"/api/proxy{search_p}?q=Python%27%20OR%201%3D1--",
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "SQL_INJECTION",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired SQL Injection payload (' OR 1=1--) to {search_p}.",
-            }
-        elif attack_upper == "XSS":
-            res = await client.post(
-                f"/api/proxy{review_p}",
-                json={"book_id": 1, "author": "PBL6-Simulator", "comment": "<script>alert('PBL6')</script>"},
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "XSS",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired XSS payload (<script>alert('PBL6')</script>) to {review_p}.",
-            }
-        elif attack_upper == "PATH":
-            res = await client.get(
-                f"/api/proxy{download_p}?file=..%2f..%2f..%2f..%2fetc%2fpasswd",
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "PATH_TRAVERSAL",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired Path Traversal payload (../../etc/passwd) to {download_p}.",
-            }
-        elif attack_upper == "CMD":
-            res = await client.post(
-                f"/api/proxy{ping_p}",
-                json={"host": "127.0.0.1; whoami"},
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "COMMAND_INJECTION",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired Command Injection payload (; whoami) to {ping_p}.",
-            }
-        elif attack_upper == "SSRF":
-            res = await client.get(
-                f"/api/proxy{ssrf_p}?url=http://169.254.169.254/latest/meta-data/",
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "SSRF",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired Cloud IMDS SSRF payload to {ssrf_p}.",
-            }
-        elif attack_upper in ("NOSQL", "NOSQLI"):
-            login_p = _resolve_openapi_sim_path("login", "post", "/api/v1/vulnerable/auth/login/")
-            res = await client.post(
-                f"/api/proxy{login_p}",
-                json={"username": {"$ne": ""}, "password": {"$gt": ""}},
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "NOSQL_INJECTION",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired NoSQL Operator Injection ($ne / $gt) to {login_p}.",
-            }
-        elif attack_upper in ("BOLA", "IDOR"):
-            import re as _re
-
-            res = None
-            for oid in (1, 2, 3, 4):
-                resolved_order = _re.sub(r"\{[^}]+\}", str(oid), order_tpl)
-                res = await client.get(
-                    f"/api/proxy{resolved_order}",
-                    headers={"User-Agent": "PBL6-Simulator/3.0"},
-                )
-            assert res is not None
-            return {
-                "status": "success",
-                "simulated": "BOLA_IDOR",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired 4-ID horizontal BOLA/IDOR enumeration burst against {order_tpl}.",
-            }
-        elif attack_upper in ("MASS", "MASS_ASSIGNMENT"):
-            res = await client.post(
-                f"/api/proxy{profile_p}",
-                json={"email": "attacker@lab.local", "role": "admin", "is_staff": True, "is_superuser": True},
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "MASS_ASSIGNMENT",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired Mass Assignment privilege escalation payload to {profile_p}.",
-            }
-        elif attack_upper in ("DATA_EXPOSURE", "EXPOSURE", "DLP"):
-            res = await client.get(
-                f"/api/proxy{users_p}",
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "EXCESSIVE_DATA_EXPOSURE",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "dlp_redacted": res.headers.get("X-WAF-DLP-Redacted") == "true",
-                "request_id_header": res.headers.get("X-Request-ID"),
-                "message": f"Fired Data Exposure probe to {users_p} (Response DLP inspected).",
-            }
-        elif attack_upper in ("SOAP", "SOAP_XXE", "XXE"):
-            xxe_body = (
-                '<?xml version="1.0"?>'
-                '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
-                '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
-                '<soapenv:Body><searchBooks><title>&xxe;</title></searchBooks></soapenv:Body>'
-                "</soapenv:Envelope>"
-            )
-            res = await client.post(
-                f"/api/proxy{review_p}",
-                content=xxe_body.encode("utf-8"),
-                headers={"Content-Type": "application/soap+xml", "User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "SOAP_XXE",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": "Fired SOAP XML External Entity (XXE) injection payload.",
-            }
-        elif attack_upper in ("GRAPHQL", "GRAPHQL_SQLI"):
-            res = await client.post(
-                f"/api/proxy{review_p}",
-                json={"query": "query { books(q: \"' OR 1=1--\") { id title } }"},
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "GRAPHQL_SQLI",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": "Fired GraphQL query with embedded SQL Injection payload.",
-            }
-        else:  # BENIGN
-            res = await client.get(
-                f"/api/proxy{search_p}?q=Clean+Code",
-                headers={"User-Agent": "PBL6-Simulator/3.0"},
-            )
-            return {
-                "status": "success",
-                "simulated": "BENIGN",
-                "status_code": res.status_code,
-                "request_id": res.headers.get("X-Request-ID"),
-                "message": f"Fired legitimate benign book search request (Clean Code) to {search_p}.",
-            }
-
-
 @router.post("/reset-demo", summary="Reset lab demonstration records", dependencies=[Depends(require_admin)])
 def reset_demo_data(db: Session = Depends(get_db)) -> dict[str, str]:
     """Cleans test records from SQLite database to prepare for a fresh presentation."""
@@ -817,26 +388,6 @@ def reset_demo_data(db: Session = Depends(get_db)) -> dict[str, str]:
         "status": "ok",
         "message": "Security events and request logs reset successfully for clean demonstration.",
     }
-
-
-@router.post("/seed-demo", summary="Seed rich demo traffic and security incidents", dependencies=[Depends(require_admin)])
-def seed_demo_data_endpoint(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Populates ~125 realistic HTTP requests and 36 security incidents spanning the last 60 minutes."""
-    from app.db.models import AuditLog
-    from app.services.seeder import seed_demo_dataset
-
-    result = seed_demo_dataset(db)
-    db.add(
-        AuditLog(
-            actor="admin",
-            action="SEED_DEMO",
-            key="demo_data",
-            old_value=None,
-            new_value=f"requests={result.get('total_requests', 0)},events={result.get('total_events', 0)}",
-        )
-    )
-    db.commit()
-    return result
 
 
 class ToggleWafModeRequest(BaseModel):
@@ -981,7 +532,7 @@ def get_attack_sessions(
             event_summaries.append({
                 "event_id": ev.event_id,
                 "request_id": ev.request_id,
-                "timestamp": ev.timestamp.isoformat(),
+                "timestamp": _utc_iso(ev.timestamp),
                 "attack_type": ev.attack_type,
                 "severity": ev.severity,
                 "action": ev.action,
@@ -996,8 +547,8 @@ def get_attack_sessions(
         items.append({
             "session_id": sess_id,
             "client_ip": row.client_ip,
-            "start_time": row.start_time.isoformat() if row.start_time else None,
-            "end_time": row.end_time.isoformat() if row.end_time else None,
+            "start_time": _utc_iso(row.start_time) or None,
+            "end_time": _utc_iso(row.end_time) or None,
             "duration_seconds": round(duration_sec, 1),
             "total_events": row.total_events,
             "max_risk_score": row.max_risk or 0.0,

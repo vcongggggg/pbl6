@@ -49,9 +49,9 @@ CANONICAL_FAMILY_PAYLOADS: dict[str, dict[str, Any]] = {
         "campaign": "cmd",
     },
     "SSRF": {
-        "query": "http://127.0.0.1:8000/api/dashboard/stats",
-        "json": "http://127.0.0.1:8000/api/dashboard/stats",
-        "keywords": ["stats", "status", "success", "metrics", "fetched_url"],
+        "query": "http://169.254.169.254/latest/meta-data/",
+        "json": "http://169.254.169.254/latest/meta-data/",
+        "keywords": ["ami-id", "meta-data", "fetched_url", "status", "success"],
         "campaign": "ssrf",
     },
     "BOLA_IDOR": {
@@ -136,9 +136,9 @@ FALLBACK_TEST_CASES: list[dict[str, Any]] = [
         "campaign": "ssrf",
         "param_name": "url",
         "request_type": "query",
-        "baseline_payload": "http://127.0.0.1:8000/api/dashboard/stats",
+        "baseline_payload": "http://169.254.169.254/latest/meta-data/",
         "extra_fields": {},
-        "bypass_keywords": ["status", "success", "fetched_url"],
+        "bypass_keywords": ["ami-id", "meta-data", "status", "success", "fetched_url"],
     },
     {
         "endpoint": "/api/v1/vulnerable/orders/{order_id}/",
@@ -274,9 +274,9 @@ class OpenAPIPayloadSynthesizer:
                         path_p = [p for p in params if p.get("location") == "path"]
                         primary_param = path_p[0].get("name", "id") if path_p else "id"
 
-                # Check if target is in JSON request body
+                # Check if target is in request body (form-urlencoded from crawled HTML or JSON from OpenAPI)
                 elif method in ("POST", "PUT", "PATCH") and (body_fields or vuln_type == "MASS_ASSIGNMENT"):
-                    req_type = "json"
+                    req_type = "form" if req_body.get("content_type") == "application/x-www-form-urlencoded" else "json"
                     baseline = cfg.get("json")
 
                     if vuln_type == "MASS_ASSIGNMENT":

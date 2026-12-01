@@ -2,9 +2,8 @@ import tempfile
 import time
 from pathlib import Path
 
-import joblib
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+import xgboost as xgb
 
 from app.security.ml_detector import (
     FEATURE_NAMES,
@@ -15,14 +14,29 @@ from app.security.ml_detector import (
 )
 
 
-def test_ml_detector_graceful_fallback_when_model_absent():
-    """Verifies that MLDetector does not crash when model is absent,
+def _write_dummy_ubj(path: Path) -> None:
+    rng = np.random.RandomState(42)
+    X_train = rng.rand(25, 26).astype(np.float32)
+    y_train = np.array([0, 1, 2, 3, 4] * 5, dtype=np.int32)
+    booster = xgb.train(
+        {"max_depth": 2, "objective": "multi:softprob", "num_class": 5, "nthread": 1},
+        xgb.DMatrix(X_train, label=y_train),
+        num_boost_round=3,
+    )
+    booster.save_model(str(path))
 
-    returning model_loaded=False and risk_score=None (NIST SP 800-115).
-    """
-    detector = MLDetector(model_path="/nonexistent/model.joblib")
+
+def test_ml_detector_graceful_fallback_when_model_absent():
+    """Verifies that MLDetector fails closed on missing or unsafe .joblib model paths (NIST SP 800-115)."""
+    detector = MLDetector(model_path="/nonexistent/model.ubj")
     assert detector.is_loaded is False
     assert detector.model_path is None
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        unsafe_path = Path(tmp_dir) / "unsafe.joblib"
+        unsafe_path.write_bytes(b"pickle-stub")
+        assert detector.load_model(unsafe_path, allow_unverified=True) is False
+        assert detector.is_loaded is False
 
     result = detector.predict("SELECT * FROM users WHERE id = 1")
     assert isinstance(result, MLPredictionResult)
@@ -65,24 +79,15 @@ def test_ml_detector_shannon_entropy():
 
 def test_ml_detector_sub_15ms_latency_with_active_model():
     """Verifies that inference execution complies with the sub-15ms budget (MDPI 2025)."""
-    # 1. Train a lightweight mock RandomForestClassifier with 17 features
-    rng = np.random.RandomState(42)
-    X_train = rng.rand(50, 17)
-    y_train = ["BENIGN"] * 25 + ["SQLI"] * 25
-
-    clf = RandomForestClassifier(n_estimators=10, max_depth=4, random_state=42)
-    clf.fit(X_train, y_train)
-
-    # 2. Serialize to temporary joblib file
     with tempfile.TemporaryDirectory() as tmp_dir:
-        model_file = Path(tmp_dir) / "test_rf_model.joblib"
-        joblib.dump(clf, model_file)
+        model_file = Path(tmp_dir) / "test_xgb_model.ubj"
+        _write_dummy_ubj(model_file)
 
-        # 3. Load model into MLDetector
+        # Load model into MLDetector
         detector = MLDetector(model_path=model_file, allow_unverified=True)
         assert detector.is_loaded is True
 
-        # 4. Warm up sklearn runtime before measuring steady-state latency across 10 predictions
+        # Warm up runtime before measuring steady-state latency across 10 predictions
         for _ in range(3):
             detector.predict("UNION SELECT password FROM accounts")
 
@@ -106,13 +111,9 @@ def test_ml_detector_hot_reload_and_unload():
     detector = MLDetector(model_path="/dummy/path")
     assert detector.is_loaded is False
 
-    # Create dummy trained classifier
-    clf = RandomForestClassifier(n_estimators=5, random_state=42)
-    clf.fit([[0.0] * 17, [1.0] * 17], ["BENIGN", "SQLI"])
-
     with tempfile.TemporaryDirectory() as tmp_dir:
-        model_file = Path(tmp_dir) / "hot_reload_rf.joblib"
-        joblib.dump(clf, model_file)
+        model_file = Path(tmp_dir) / "hot_reload_xgb.ubj"
+        _write_dummy_ubj(model_file)
 
         # Hot load
         loaded = detector.load_model(model_file, allow_unverified=True)
@@ -128,15 +129,12 @@ def test_ml_detector_hot_reload_and_unload():
 
 def test_sec_pbl6_005_fail_closed_on_hash_mismatch():
     """SEC-PBL6-005: Verifies that MLDetector strictly refuses to load models with tampered or mismatched hashes."""
-    clf = RandomForestClassifier(n_estimators=3, random_state=42)
-    clf.fit([[0.0] * 17, [1.0] * 17], ["BENIGN", "SQLI"])
-
     with tempfile.TemporaryDirectory() as tmp_dir:
-        model_file = Path(tmp_dir) / "tampered_rf.joblib"
-        joblib.dump(clf, model_file)
+        model_file = Path(tmp_dir) / "tampered_xgb.ubj"
+        _write_dummy_ubj(model_file)
 
         # Write metadata with an incorrect (mismatched) hash
-        meta_file = Path(tmp_dir) / "tampered_rf_metadata.json"
+        meta_file = Path(tmp_dir) / "tampered_xgb_metadata.json"
         meta_file.write_text('{"sha256_hash": "0000000000000000000000000000000000000000000000000000000000000000"}')
 
         detector = MLDetector(model_path="/nonexistent")

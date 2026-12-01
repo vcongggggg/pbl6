@@ -41,6 +41,7 @@ class Settings(BaseSettings):
 
     # WAF Controls (Baseline flags for future phases)
     waf_mode: Literal["OFF", "MONITOR_ONLY", "ACTIVE_BLOCKING", "HYBRID"] = "MONITOR_ONLY"
+    expose_debug_headers: bool = False
     ml_enabled: bool = True
     anomaly_enabled: bool = True
     rate_limit_enabled: bool = True

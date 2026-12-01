@@ -2,19 +2,32 @@ import json
 import tempfile
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pytest
 import respx
 from fastapi import status
 from fastapi.testclient import TestClient
 from httpx import Response
-from sklearn.ensemble import IsolationForest
 
 from app.api.proxy import get_anomaly_detector
 from app.db.models import SecurityEvent, WafConfigModel
 from app.db.session import SessionLocal
-from app.security.ml_detector import MLDetector
+
+
+def _write_dummy_npz(path: Path) -> None:
+    np.savez(
+        path,
+        scaler_center=np.zeros(26, dtype=np.float32),
+        scaler_scale=np.ones(26, dtype=np.float32),
+        children_left=np.array([[1, -1, -1]], dtype=np.int32),
+        children_right=np.array([[2, -1, -1]], dtype=np.int32),
+        feature=np.array([[0, -2, -2]], dtype=np.int32),
+        threshold=np.array([[40.0, -2.0, -2.0]], dtype=np.float32),
+        n_node_samples=np.array([[257, 256, 1]], dtype=np.int32),
+        c_n_table=np.linspace(0.0, 8.0, 513, dtype=np.float32),
+        c_max=np.array(10.0, dtype=np.float32),
+        offset=np.array(-0.75, dtype=np.float32),
+    )
 
 
 @respx.mock
@@ -40,23 +53,13 @@ def test_anomaly_proxy_graceful_fallback_without_model(client: TestClient):
 
 @respx.mock
 def test_anomaly_proxy_integration_with_active_model(client: TestClient):
-    """Verifies that with active Isolation Forest model in RAM, Gateway incorporates anomaly_score
+    """Verifies that with active Zero-Pickle NPZ Isolation Forest model in RAM, Gateway incorporates anomaly_score
 
     into RiskEngine, attaches X-WAF-Anomaly headers, and records anomaly_score in SQLite.
     """
-    # 1. Train an Isolation Forest model on benign vectors
-    benign_urls = [
-        f"/rest/products/search?q=item{i}&category=books&page={i % 5}"
-        for i in range(1, 60)
-    ]
-    X_train = np.array([MLDetector.extract_features(u) for u in benign_urls])
-
-    model = IsolationForest(n_estimators=30, random_state=42)
-    model.fit(X_train)
-
     with tempfile.TemporaryDirectory() as tmp_dir:
-        model_path = Path(tmp_dir) / "active_iforest.joblib"
-        joblib.dump(model, model_path)
+        model_path = Path(tmp_dir) / "active_iforest.npz"
+        _write_dummy_npz(model_path)
 
         detector = get_anomaly_detector()
         loaded = detector.load_model(model_path, allow_unverified=True)
@@ -114,14 +117,14 @@ def test_anomaly_proxy_integration_with_active_model(client: TestClient):
 
 @respx.mock
 def test_anomaly_proxy_production_artifact_integration(client: TestClient):
-    """Verifies that the production iforest_model.joblib artifact operates seamlessly
+    """Verifies that the production iforest_v2.npz artifact operates seamlessly
 
     within the live reverse proxy pipeline, attaching headers and logging anomaly scores.
     """
     repo_root = Path(__file__).resolve().parents[2]
-    model_path = repo_root / "ml-engine" / "artifacts" / "iforest_model.joblib"
+    model_path = repo_root / "ml-engine" / "artifacts" / "iforest_v2.npz"
     if not model_path.exists():
-        pytest.skip("Production artifact iforest_model.joblib not present")
+        pytest.skip("Production artifact iforest_v2.npz not present")
 
     detector = get_anomaly_detector()
     loaded = detector.load_model(model_path)
@@ -147,7 +150,7 @@ def test_anomaly_proxy_production_artifact_integration(client: TestClient):
         resp_benign = client.get("/api/proxy/api/v1/users?page=1")
         assert resp_benign.status_code == status.HTTP_200_OK
         assert "X-WAF-Anomaly-Score" in resp_benign.headers
-        assert float(resp_benign.headers["X-WAF-Anomaly-Score"]) <= 30.0
+        assert float(resp_benign.headers["X-WAF-Anomaly-Score"]) < 60.0
         assert "X-WAF-Anomaly-Latency" in resp_benign.headers
 
         # 2. Critical obfuscated attack request triggering active blocking

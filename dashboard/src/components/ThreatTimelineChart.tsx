@@ -102,7 +102,7 @@ export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data, 
             <Activity className="w-8 h-8 text-slate-600 mb-2 animate-pulse" />
             <p className="text-xs text-slate-400 font-mono">No traffic records in the current time window.</p>
             <p className="text-[11px] text-slate-500 mt-1">
-              Click buttons on <span className="text-purple-400 font-semibold">Quick Simulator</span> to generate live traffic.
+              Traffic routed through WAF Gateway (:8000) will appear here in real time.
             </p>
           </div>
         )}

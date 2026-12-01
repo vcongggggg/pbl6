@@ -1,9 +1,7 @@
 import datetime
 import json
 
-import respx
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from app.db.models import RequestLog, SecurityEvent
 from app.db.session import SessionLocal
@@ -133,68 +131,18 @@ def test_dashboard_distribution(client: TestClient):
     assert "COMMAND_INJECTION" in keys
 
 
-@respx.mock
-def test_dashboard_simulate_and_reset(client: TestClient):
-    """Verifies simulator fires requests and reset-demo clears test data."""
-    # Mock proxy target upstream for simulate
-    respx.get(
-        "http://vulnerable-api:5000/api/v1/vulnerable/books/search/?q=Python%27%20OR%201%3D1--"
-    ).mock(return_value=Response(200, json={"status": "success"}))
-    respx.post("http://vulnerable-api:5000/api/v1/vulnerable/reviews/").mock(
-        return_value=Response(200, json={"status": "created"})
-    )
-    respx.get(
-        "http://vulnerable-api:5000/api/v1/vulnerable/books/search/?q=Clean+Code"
-    ).mock(return_value=Response(200, json={"status": "success"}))
-
-    # Test simulate SQLI
-    res_sqli = client.post("/dashboard/simulate", json={"attack_type": "SQLI"}, headers=ADMIN_HEADERS)
-    assert res_sqli.status_code == 200
-    assert res_sqli.json()["simulated"] == "SQL_INJECTION"
-
-    # Test simulate XSS
-    res_xss = client.post("/dashboard/simulate", json={"attack_type": "XSS"}, headers=ADMIN_HEADERS)
-    assert res_xss.status_code == 200
-    assert res_xss.json()["simulated"] == "XSS"
-
-    # Test simulate BENIGN
-    res_benign = client.post("/dashboard/simulate", json={"attack_type": "BENIGN"}, headers=ADMIN_HEADERS)
-    assert res_benign.status_code == 200
-    assert res_benign.json()["simulated"] == "BENIGN"
-
-    # Verify reset-demo
+def test_dashboard_reset_demo(client: TestClient):
+    """Verifies reset-demo clears security events and request logs."""
     res_reset = client.post("/dashboard/reset-demo", headers=ADMIN_HEADERS)
     assert res_reset.status_code == 200
     assert res_reset.json()["status"] == "ok"
 
-    # Verify database is cleared
     db = SessionLocal()
     try:
         assert db.query(SecurityEvent).count() == 0
         assert db.query(RequestLog).count() == 0
     finally:
         db.close()
-
-
-def test_dashboard_seed_demo(client: TestClient):
-    """Verifies seed-demo populates realistic records and can be queried."""
-    res = client.post("/dashboard/seed-demo", headers=ADMIN_HEADERS)
-    assert res.status_code == 200
-    data = res.json()
-    assert data["status"] == "success"
-    assert data["total_requests"] > 50
-    assert data["total_events"] == 36
-    assert data["family_breakdown"]["SQL_INJECTION"] > 0
-    assert data["family_breakdown"]["XSS"] > 0
-    assert data["family_breakdown"]["PATH_TRAVERSAL"] > 0
-    assert data["family_breakdown"]["COMMAND_INJECTION"] > 0
-
-    # Verify stats reflect seeded data
-    res_stats = client.get("/dashboard/stats", headers=ADMIN_HEADERS)
-    assert res_stats.status_code == 200
-    stats = res_stats.json()
-    assert stats["attacks_detected"] == 36
-    assert stats["total_requests"] > 50
 
 
 def test_dashboard_toggle_waf_mode(client: TestClient):
@@ -217,37 +165,6 @@ def test_dashboard_toggle_waf_mode(client: TestClient):
     assert mode2 in ("ACTIVE_BLOCKING", "MONITOR_ONLY")
 
 
-def test_dashboard_protocols_distribution(client: TestClient):
-    """Verifies protocols endpoint returns all 5 canonical API protocols."""
-    res = client.get("/dashboard/protocols", headers=ADMIN_HEADERS)
-    assert res.status_code == 200
-    data = res.json()
-    assert isinstance(data, list)
-    assert len(data) == 5
-    keys = {d["key"] for d in data}
-    assert "REST" in keys
-    assert "GRAPHQL" in keys
-    assert "SOAP_XML" in keys
-    assert "JSON_RPC" in keys
-    assert "GENERIC_WEB" in keys
-
-
-def test_dashboard_cyber_range_topology(client: TestClient):
-    """Verifies cyber range topology endpoint returns real dynamic Ref 17 node telemetry."""
-    res = client.get("/dashboard/topology", headers=ADMIN_HEADERS)
-    assert res.status_code == 200
-    data = res.json()
-    assert "red_team" in data
-    assert "network" in data
-    assert "blue_team" in data
-    assert "target_api" in data
-    assert data["network"]["rtt_latency_ms"] >= 0.0
-    assert isinstance(data["red_team"]["ip"], str) and len(data["red_team"]["ip"]) > 0
-    assert isinstance(data["blue_team"]["ip"], str) and len(data["blue_team"]["ip"]) > 0
-    assert data["blue_team"]["waf_port"] > 0
-    assert data["target_api"]["status"] in ("ok", "degraded", "unreachable")
-
-
 def test_dashboard_unauthenticated_requests_return_401(client: TestClient):
     """Verifies all GET dashboard endpoints require admin authentication (SEC-PBL6-004)."""
     endpoints = [
@@ -255,8 +172,6 @@ def test_dashboard_unauthenticated_requests_return_401(client: TestClient):
         "/dashboard/events",
         "/dashboard/timeline?minutes=60",
         "/dashboard/distribution",
-        "/dashboard/protocols",
-        "/dashboard/topology",
         "/dashboard/sessions",
     ]
     for ep in endpoints:

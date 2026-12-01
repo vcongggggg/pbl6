@@ -18,11 +18,6 @@ from .normalizer import InputNormalizer
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 try:
-    import joblib
-except ImportError:
-    joblib = None
-
-try:
     import numpy as np
 except ImportError:
     np = None
@@ -235,18 +230,6 @@ class MLDetector:
         "ml-engine/artifacts/xgb_v2.ubj",
         "../ml-engine/artifacts/xgb_v2.ubj",
         "gateway/models/xgb_v2.ubj",
-        # Champion Supervised Models (Model-Agnostic: XGBoost / RF / LightGBM)
-        "ml-engine/artifacts/rf_model.joblib",
-        "ml-engine/artifacts/best_model.joblib",
-        "ml-engine/artifacts/xgb_model.joblib",
-        "ml-engine/models/rf_model.joblib",
-        "ml-engine/models/best_model.joblib",
-        "ml-engine/models/xgb_model.joblib",
-        "gateway/models/rf_model.joblib",
-        "gateway/models/best_model.joblib",
-        "../ml-engine/artifacts/rf_model.joblib",
-        "../ml-engine/artifacts/best_model.joblib",
-        "../ml-engine/artifacts/xgb_model.joblib",
     ]
 
     def __init__(
@@ -318,14 +301,11 @@ class MLDetector:
         return extract_26_vector(payload, normalize=False).tolist()
 
     def _attempt_auto_load(self) -> None:
-        """Searches default locations for a serialized model."""
+        """Searches default locations for a serialized UBJSON model."""
         repo_root = Path(__file__).resolve().parents[3]
         extended_candidates = [
             repo_root / "ml-engine" / "artifacts" / "xgb_v2.ubj",
             repo_root / "gateway" / "models" / "xgb_v2.ubj",
-            repo_root / "ml-engine" / "artifacts" / "rf_model.joblib",
-            repo_root / "ml-engine" / "artifacts" / "best_model.joblib",
-            repo_root / "ml-engine" / "artifacts" / "xgb_model.joblib",
         ] + [Path(c) for c in self.DEFAULT_MODEL_PATHS]
 
         for p in extended_candidates:
@@ -335,10 +315,18 @@ class MLDetector:
         logger.info("No pre-trained ML model found on startup. Operating in Graceful Fallback mode.")
 
     def load_model(self, path: str | Path, allow_unverified: bool = False) -> bool:
-        """Loads model (XGBoost UBJSON or joblib) with fail-closed SHA-256 verification."""
+        """Loads XGBoost UBJSON/JSON model with fail-closed SHA-256 verification (Zero-Pickle CWE-502)."""
         resolved = Path(path).resolve()
         if not resolved.exists():
             logger.warning(f"Model file not found at: {resolved}")
+            self._is_loaded = False
+            return False
+
+        if resolved.suffix.lower() not in (".ubj", ".json"):
+            logger.critical(
+                f"SEC-PBL6-005 Fail-Closed: Unsupported/unsafe model format '{resolved.suffix}' for {resolved}. "
+                "Only Zero-Pickle .ubj/.json artifacts are permitted."
+            )
             self._is_loaded = False
             return False
 
@@ -349,12 +337,7 @@ class MLDetector:
             resolved.parent / f"{stem}_metadata.json",
             resolved.parent / "artifacts" / f"{stem}_metadata.json",
         ]
-        if stem in ("rf_model", "best_model"):
-            meta_candidates.extend([
-                resolved.with_name("rf_metadata.json"),
-                resolved.parent / "artifacts" / "rf_metadata.json",
-            ])
-        elif stem == "xgb_v2":
+        if stem == "xgb_v2":
             meta_candidates.extend([
                 resolved.with_name("xgb_v2_metadata.json"),
                 resolved.parent / "artifacts" / "xgb_v2_metadata.json",
@@ -392,50 +375,26 @@ class MLDetector:
             self._is_loaded = False
             return False
 
-        is_ubj = resolved.suffix.lower() in (".ubj", ".json")
         try:
-            if is_ubj:
-                if xgb is None:
-                    logger.error("xgboost library is required to load UBJSON model.")
-                    self._is_loaded = False
-                    return False
-                booster = xgb.Booster({"nthread": 1})
-                booster.set_param({"nthread": 1})
-                booster.load_model(str(resolved))
-                booster.set_param({"nthread": 1})
-                self._model = booster
-                self._thread_local = threading.local()
-                self._is_ubj = True
-                self._feature_dim = meta_info.get("feature_count", 26)
-                self._classes = meta_info.get(
-                    "classes",
-                    ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS"],
-                )
-                self._compiled_lut = self._compile_ubj_branchless_lut(booster)
-            else:
-                if joblib is None:
-                    logger.warning("joblib is not installed in the current environment. Unable to load model.")
-                    self._is_loaded = False
-                    return False
-                model = joblib.load(resolved)
-                if not hasattr(model, "predict_proba"):
-                    logger.error(f"Loaded object from {resolved} does not implement predict_proba.")
-                    self._is_loaded = False
-                    return False
+            if xgb is None:
+                logger.error("xgboost library is required to load UBJSON model.")
+                self._is_loaded = False
+                return False
+            booster = xgb.Booster({"nthread": 1})
+            booster.set_param({"nthread": 1})
+            booster.load_model(str(resolved))
+            booster.set_param({"nthread": 1})
+            self._model = booster
+            self._thread_local = threading.local()
+            self._is_ubj = True
+            self._feature_dim = meta_info.get("feature_count", 26)
+            self._classes = meta_info.get(
+                "classes",
+                ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS"],
+            )
+            self._compiled_lut = self._compile_ubj_branchless_lut(booster)
 
-                # Enforce single-thread execution for real-time per-request WAF latency
-                if hasattr(model, "n_jobs") and getattr(model, "n_jobs", None) != 1:
-                    try:
-                        model.n_jobs = 1
-                    except Exception:
-                        pass
-
-                self._model = model
-                self._is_ubj = False
-                self._feature_dim = 17
-                self._classes = [str(c) for c in getattr(model, "classes_", ["BENIGN", "ATTACK"])]
-
-            self._model_name = meta_info.get("model_name", "RandomForestClassifier" if not is_ubj else "XGBClassifier")
+            self._model_name = meta_info.get("model_name", "XGBClassifier")
             self._model_version = meta_info.get("model_version", "1.0.0")
             self._feature_names = meta_info.get("feature_names", FEATURE_NAMES[:self._feature_dim])
             self._attack_threshold = float(meta_info.get("attack_threshold", 0.5))

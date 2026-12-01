@@ -7,17 +7,10 @@ const ALLOWED_DASHBOARD_ENDPOINTS = new Set([
   "events",
   "timeline",
   "distribution",
-  "protocols",
-  "topology",
   "sessions",
-  "simulate",
   "reset-demo",
-  "seed-demo",
   "toggle-waf-mode",
-  "arena",
 ]);
-
-const ALLOWED_ARENA_SUBPATHS = new Set(["battle", "live", "history", "pentest"]);
 
 /**
  * Next.js Server-Side BFF (Backend-For-Frontend) Proxy Route (SEC-PBL6-004)
@@ -55,7 +48,7 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
     );
   }
 
-  // (b) Whitelist check on dashboard endpoint (and strict Arena subpaths)
+  // (b) Whitelist check on dashboard endpoint
   const targetEndpoint = segments[1];
   if (!ALLOWED_DASHBOARD_ENDPOINTS.has(targetEndpoint)) {
     return NextResponse.json(
@@ -63,19 +56,7 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
       { status: 403 }
     );
   }
-  if (targetEndpoint === "arena") {
-    const isStandardSubpath = segments.length === 3 && ALLOWED_ARENA_SUBPATHS.has(segments[2]);
-    const isPentestSubpath =
-      segments.length === 4 &&
-      segments[2] === "pentest" &&
-      ["run", "stream", "catalog", "replay", "replay-benchmark", "export"].includes(segments[3]);
-    if (!isStandardSubpath && !isPentestSubpath) {
-      return NextResponse.json(
-        { error: "Forbidden: Invalid Arena endpoint path." },
-        { status: 403 }
-      );
-    }
-  } else if (segments.length !== 2) {
+  if (segments.length !== 2) {
     return NextResponse.json(
       { error: "Forbidden: Unexpected extra dashboard path segments." },
       { status: 403 }

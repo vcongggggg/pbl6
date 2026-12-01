@@ -268,9 +268,10 @@ class TestHttpDispatcher:
 
         assert result.status_code == 403
         assert result.is_blocked is True
-        assert result.waf_action == "BLOCKED"
-        assert result.waf_threat_score == 88.5
-        assert result.waf_ml_type == "SQLI"
+        assert result.waf_action is None
+        assert result.waf_decision is None
+        assert result.waf_threat_score is None
+        assert result.waf_ml_type is None
         assert result.request_id == "req-test-123"
         assert result.blocked_reason == "SQL Injection Pattern Detected"
         assert result.confirmed_bypass is False

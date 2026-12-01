@@ -6,9 +6,7 @@ from app.core.config import get_settings
 def test_admin_endpoints_require_auth(client: TestClient):
     endpoints = [
         ('/dashboard/reset-demo', None),
-        ('/dashboard/seed-demo', None),
         ('/dashboard/toggle-waf-mode', None),
-        ('/dashboard/simulate', {'attack_type': 'SQLI'}),
     ]
 
     # 1. Missing header -> 401

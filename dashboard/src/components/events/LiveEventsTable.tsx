@@ -14,7 +14,6 @@ import {
   RotateCcw,
   Network,
   Laptop,
-  Brain,
 } from "lucide-react";
 import { SecurityEventItem } from "@/types/dashboard";
 
@@ -31,7 +30,6 @@ interface LiveEventsTableProps {
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   onSelectEvent: (event: SecurityEventItem) => void;
-  onExplainEvent?: (event: SecurityEventItem) => void;
   selectedEventId: string | null;
   className?: string;
 }
@@ -49,7 +47,6 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
   searchQuery,
   setSearchQuery,
   onSelectEvent,
-  onExplainEvent,
   selectedEventId,
   className = "",
 }) => {
@@ -194,6 +191,13 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
               <option value="XSS" className="bg-slate-900">XSS</option>
               <option value="PATH_TRAVERSAL" className="bg-slate-900">Path Traversal</option>
               <option value="COMMAND_INJECTION" className="bg-slate-900">Cmd Injection</option>
+              <option value="SSRF" className="bg-slate-900">SSRF</option>
+              <option value="BOLA" className="bg-slate-900">BOLA / IDOR</option>
+              <option value="MASS_ASSIGNMENT" className="bg-slate-900">Mass Assignment</option>
+              <option value="SENSITIVE_DATA_EXPOSURE" className="bg-slate-900">Data Exposure</option>
+              <option value="RATE_LIMIT_EXCEEDED" className="bg-slate-900">Rate Limit (429)</option>
+              <option value="ML_PREDICTED_ATTACK" className="bg-slate-900">ML Predicted</option>
+              <option value="SUSPICIOUS_ANOMALY" className="bg-slate-900">Anomaly</option>
             </select>
           </div>
 
@@ -369,19 +373,6 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                             THROTTLED 429
                           </span>
                         )}
-                        {onExplainEvent && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onExplainEvent(ev);
-                            }}
-                            aria-label={`Explain detection decision for ${ev.event_id}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] border bg-purple-950/60 hover:bg-purple-900/80 text-purple-200 border-purple-800/80 hover:border-purple-600 transition cursor-pointer shadow-sm hover:shadow-[0_0_10px_rgba(168,85,247,0.3)]"
-                          >
-                            <Brain className="w-3 h-3 text-purple-400" />
-                            <span>Explain</span>
-                          </button>
-                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -409,7 +400,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     <ShieldAlert className="w-8 h-8 text-slate-700 mb-2" />
                     <p className="text-xs">No security events match the current filter.</p>
                     <p className="text-[11px] text-slate-600 mt-1">
-                      Click buttons on <span className="text-purple-400 font-semibold">Quick Simulator</span> to fire real attack requests!
+                      Lưu lượng tấn công đi qua WAF Gateway (:8000) sẽ tự động hiển thị tại đây.
                     </p>
                   </div>
                 </td>
