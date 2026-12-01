@@ -1,13 +1,123 @@
 from __future__ import annotations
 
+import html
 import logging
+import random
+import re
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
 logger = logging.getLogger("attack_lab.agent.tools")
+
+# User-Agent cố định của lab (dùng khi không xoay UA — hành vi mặc định cũ).
+LAB_USER_AGENT = "PBL6-AttackLab-RedTeamAgent/1.0"
+
+# Pool User-Agent trình duyệt thật — chỉ dùng khi bật xoay UA (stealth).
+# Mục đích lab: đo xem WAF có luật nào dựa vào UA / fingerprint hay không.
+DEFAULT_USER_AGENTS: tuple[str, ...] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edge/131.0.0.0 Safari/537.36",
+)
+
+
+def pick_user_agent(rng: random.Random, pool: Sequence[str] | None = None) -> str:
+    """Chọn một User-Agent ngẫu nhiên từ pool (seed được để test lặp lại được)."""
+    candidates = list(pool) if pool else list(DEFAULT_USER_AGENTS)
+    return rng.choice(candidates)
+
+
+def random_xff_ip(rng: random.Random) -> str:
+    """Sinh IP riêng (RFC1918) ngẫu nhiên cho header X-Forwarded-For (chỉ dùng trong lab).
+
+    Mục đích: kiểm thử luật WAF dựa trên IP nguồn. Không bao giờ dùng IP thật
+    của người khác; chỉ sinh IP trong dải 10/8 và 192.168/16.
+    """
+    if rng.random() < 0.5:
+        return f"10.{rng.randint(0, 255)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+    return f"192.168.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+
+
+# Dấu hiệu nội dung file khi khai thác path traversal thành công (vd: đọc
+# được /etc/passwd hoặc settings/base.py của Django).
+_TRAVERSAL_CONTENT_SIGNS: tuple[str, ...] = (
+    r"root:x:0:0",
+    r"root:.*:0:0:",
+    r"SECRET_KEY\s*=",
+    r"INSTALLED_APPS\s*=",
+    r"DATABASES\s*=",
+    r"\[extensions\]",
+)
+
+# Dấu hiệu output lệnh khi command injection thành công (vd: `id`, `whoami`,
+# `ping` — output thật của lệnh, không phải echo lại payload).
+_CMD_OUTPUT_SIGNS: tuple[str, ...] = (
+    r"uid=\d+\(",
+    r"gid=\d+\(",
+    r"bytes from \d",
+    r"ttl=\d+",
+    r"(?m)^root$",
+)
+
+
+def needs_exploitation_confirmation(family: str) -> bool:
+    """True khi verdict EXPLOITED của họ này phải có bằng chứng xác nhận
+    (confirm_exploitation) mới được giữ — áp dụng cho XSS, traversal và
+    command injection, nơi keyword heuristic rất dễ false positive. SQLi
+    giữ nguyên vì đã có blind/OOB; SSRF có OOB; auth bypass / BOLA / mass
+    assignment có tín hiệu riêng (token, dữ liệu đối tượng) đủ mạnh.
+    """
+    fam = (family or "").upper()
+    return (
+        "XSS" in fam
+        or "TRAVERSAL" in fam
+        or "PATH" in fam
+        or "LFI" in fam
+        or "CMD" in fam
+        or "COMMAND" in fam
+    )
+
+
+def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
+    """Xác nhận khai thác thành công bằng bằng chứng trong response, thay vì
+    chỉ tin keyword heuristic (verdict EXPLOITED cũ).
+
+    - XSS: canary `PBL6_XSS` trong payload xuất hiện nguyên văn trong
+      response (giải mã HTML entity + không phân biệt hoa thường) — tức là
+      payload bị phản chiếu ra trang. Chỉ canary mới được tính: kiểm tra
+      thẻ `<script` chung chung sẽ false positive vì trang bình thường
+      cũng chứa thẻ script. Mọi payload XSS do tool sinh ra đều mang
+      canary này (baseline + mọi tamper đều giữ nguyên nó).
+    - Traversal: response chứa nội dung thật của file đích (dòng `root:x:0:0`
+      của /etc/passwd, `SECRET_KEY`/`INSTALLED_APPS` của settings/base.py...).
+    - Command injection: response chứa output thật của lệnh (`uid=...`,
+      `gid=...`, `bytes from ...`, `ttl=...`, dòng `root` của `whoami`).
+    - SQLi và họ khác: False — SQLi đã có xác nhận riêng bằng time-based
+      blind (BlindVerifier) và OOB; các họ còn lại chưa có cơ chế xác nhận.
+
+    Trả False khi body trống hoặc không khớp dấu hiệu nào. Đây là tín hiệu
+    xác nhận (confirmation), không phải chẩn đoán tuyệt đối: phản chiếu vẫn
+    có thể chưa đủ để thực thi (vd: XSS bị CSP chặn), nhưng đã mạnh hơn
+    nhiều so với việc chỉ thấy keyword trong response.
+    """
+    if not body_text or not payload:
+        return False
+    fam = (family or "").upper()
+    if "XSS" in fam:
+        decoded = html.unescape(body_text).lower()
+        sent = payload.lower()
+        return "pbl6_xss" in sent and "pbl6_xss" in decoded
+    if "TRAVERSAL" in fam or "PATH" in fam or "LFI" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
+    if "CMD" in fam or "COMMAND" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _CMD_OUTPUT_SIGNS)
+    return False
 
 
 @dataclass
@@ -27,6 +137,8 @@ class DispatchResult:
     confirmed_bypass: bool = False
     headers: dict[str, str] = field(default_factory=dict)
     error_message: str | None = None
+    # User-Agent thực tế đã gửi đi trong request này (để báo cáo stealth kiểm chứng được).
+    user_agent: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize dispatch result to dictionary format."""
@@ -42,12 +154,29 @@ class HttpDispatcher:
         proxy_prefix: str = "/api/proxy",
         timeout: float = 5.0,
         client: httpx.Client | None = None,
+        rotate_ua: bool = False,
+        user_agents: Sequence[str] | None = None,
+        jitter: tuple[float, float] | None = None,
+        xff_rotate: bool = False,
+        seed: int | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.proxy_prefix = proxy_prefix
         self.timeout = timeout
         # Đã loại bỏ tham số proxies cũ gây lỗi trên httpx >= 0.28.0
         self._client = client or httpx.Client(timeout=timeout)
+        # Stealth (mặc định TẮT để giữ hành vi cũ): xoay UA + jitter + XFF.
+        self.rotate_ua = rotate_ua
+        self.user_agents = list(user_agents) if user_agents else list(DEFAULT_USER_AGENTS)
+        self.jitter = jitter
+        self.xff_rotate = xff_rotate
+        self._rng = random.Random(seed)
+        self.last_user_agent: str | None = None
+
+    def _next_user_agent(self) -> str:
+        if not self.rotate_ua:
+            return LAB_USER_AGENT
+        return pick_user_agent(self._rng, self.user_agents)
 
     def dispatch(
         self,
@@ -66,9 +195,19 @@ class HttpDispatcher:
         else:
             target_url = f"{self.base_url}/{normalized_path}"
 
-        req_headers = {"User-Agent": "PBL6-AttackLab-RedTeamAgent/1.0"}
+        req_headers = {"User-Agent": self._next_user_agent()}
         if headers:
             req_headers.update(headers)
+        if self.xff_rotate and "X-Forwarded-For" not in req_headers:
+            req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
+        self.last_user_agent = req_headers["User-Agent"]
+
+        # Jitter: trễ ngẫu nhiên trước mỗi request để phá nhịp đều đặn (chỉ khi bật).
+        if self.jitter:
+            lo, hi = self.jitter
+            delay = self._rng.uniform(min(lo, hi), max(lo, hi))
+            if delay > 0:
+                time.sleep(delay)
 
         start_time = time.perf_counter()
         try:
@@ -85,6 +224,7 @@ class HttpDispatcher:
                 resp=resp,
                 latency_ms=latency_ms,
                 bypass_keywords=bypass_detection_keywords,
+                user_agent=req_headers["User-Agent"],
             )
         except Exception as exc:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
@@ -95,6 +235,7 @@ class HttpDispatcher:
                 latency_ms=latency_ms,
                 is_blocked=False,
                 error_message=str(exc),
+                user_agent=req_headers["User-Agent"],
             )
 
     def _parse_response(
@@ -102,6 +243,7 @@ class HttpDispatcher:
         resp: httpx.Response,
         latency_ms: float,
         bypass_keywords: list[str] | None = None,
+        user_agent: str | None = None,
     ) -> DispatchResult:
         """Parse WAF Gateway telemetry headers and payload body."""
         resp_headers = dict(resp.headers)
@@ -144,6 +286,7 @@ class HttpDispatcher:
             request_id=request_id,
             confirmed_bypass=confirmed_bypass,
             headers=resp_headers,
+            user_agent=user_agent,
         )
 
     def close(self) -> None:

@@ -51,9 +51,15 @@ def test_chain_mutations_applies_sequence_and_skips_unknown() -> None:
     assert mutated2 == "hello/**/world"
 
 
-def test_logic_exploit_engine_allowlist_and_mocked_race() -> None:
-    with pytest.raises(ValueError, match="outside the authorized lab scope"):
-        LogicExploitEngine(base_url="https://example.com")
+def test_logic_exploit_engine_accepts_any_host_and_mocked_race() -> None:
+    # Giới hạn lab cũ đã gỡ (01/12/2026): engine chấp nhận mọi host, chỉ còn
+    # chặn URL sai định dạng (scheme khác http/https, thiếu hostname).
+    engine_any = LogicExploitEngine(base_url="https://example.com", timeout=2.0)
+    assert engine_any.base_url == "https://example.com"
+    with pytest.raises(ValueError, match="Invalid base_url"):
+        LogicExploitEngine(base_url="ftp://example.com")
+    with pytest.raises(ValueError, match="Invalid base_url"):
+        LogicExploitEngine(base_url="http://")
 
     engine = LogicExploitEngine(base_url="http://127.0.0.1:8000", timeout=2.0)
 
