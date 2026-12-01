@@ -8,8 +8,11 @@ attack-lab/
 ├── agent/
 │   ├── recon.py                 # Task 10.1: OpenAPI reconnaissance
 │   ├── planner.py               # Task 10.2: offline planner
-│   ├── tools.py                 # Task 10.3: HttpDispatcher & SqlmapApiWrapper
-│   └── evasion.py               # Task 10.3: Semantic tamper & EvasionEngine
+│   ├── tools.py                 # Task 10.3: HttpDispatcher, AuthSession & SqlmapApiWrapper
+│   ├── evasion.py               # Task 10.3: Semantic tamper & EvasionEngine
+│   ├── oob.py                   # Blind / OOB HTTP + DNS callback server
+│   ├── crawler.py               # Crawler da trang (link/form/JS, cùng host)
+│   └── store.py                 # RunStore: lưu trữ campaign (SQLite) + resume
 ├── environment/
 │   ├── actions.py               # Stable discrete action vocabulary
 │   ├── attack_graph.py          # Graph from attack_surface.json
@@ -23,7 +26,9 @@ attack-lab/
 │   ├── api_abuse.json          # Kịch bản gửi request tần suất cao
 │   └── obfuscated.json         # Kịch bản payload biến đổi / mã hóa
 ├── campaigns/                  # Kịch bản chuỗi tấn công tổng hợp
-└── runner.py                   # CLI tool thực thi gửi request tự động
+├── tests/                      # Unit test (pytest attack-lab/tests/ tests/unit/)
+├── runner.py                   # CLI tool thực thi gửi request tự động
+└── web_ui.py                   # Console web (FastAPI + SSE stream)
 ```
 
 ## Task 10.2 — Attack Graph Environment
@@ -115,7 +120,7 @@ print(f"Payload cuối: {result.final_payload}")
 | Cờ lệnh (Flag) | Viết tắt | Mặc định | Mô tả chi tiết |
 | :--- | :---: | :---: | :--- |
 | `--mode` | `-m` | `ai_agent` | Chế độ thực thi: `ai_agent` (né tránh thích ứng đa vòng bằng DQN/Tamper), `replay` (chạy lại 1 vòng với payload gốc), `live` (bắn trực tiếp vào Gateway). |
-| `--campaign` | `-c` | `all` | Phân loại tấn công: `sqli`, `xss`, `traversal`, `cmd`, hoặc `all`. |
+| `--campaign` | `-c` | `all` | Phân loại tấn công: `sqli`, `xss`, `traversal`, `cmd`, `ssrf`, `bola`, `mass_assignment`, `data_exposure`, `ssti`, `xxe`, `upload`, `brute`, hoặc `all`. |
 | `--target` | `-t` | `http://localhost:8000` | URL Gateway WAF (đường dẫn proxy an toàn). |
 | `--max-rounds` | `-r` | `4` | Số vòng thử đột biến tối đa cho mỗi endpoint khi bị chặn 403. |
 | `--output` | `-o` | `attack-lab/artifacts/campaign_report.json` | Đường dẫn file JSON xuất kết quả đo lường chi tiết. |
@@ -123,6 +128,20 @@ print(f"Payload cuối: {result.final_payload}")
 | `--quiet` | `-q` | `False` | Tắt bảng hiển thị terminal đẹp mắt (chỉ xuất JSON report). |
 | `--surface` | `-s` | `attack-lab/scenarios/attack_surface.json` | Đường dẫn file đặc tả bề mặt tấn công sau trinh sát. |
 | `--model` | | `attack-lab/models/evasion_agent.pt` | Đường dẫn checkpoint mô hình DQN In-house PyTorch. |
+| `--auth-login` | | `None` | Đường dẫn endpoint login (vd `/api/v1/vulnerable/auth/login/`); kèm `--auth-user`/`--auth-pass` để login trước campaign. |
+| `--auth-user` / `--auth-pass` | | `None` | Tài khoản / mật khẩu login trước campaign. |
+| `--auth-token` | | `None` | Token tĩnh (Bearer) dùng cho mọi request, không cần login. |
+| `--payload-variants` | | `1` | Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline). |
+| `--sqlmap` | | `False` | Quét sâu các case SQLi bằng sqlmapapi daemon (cần chạy `sqlmapapi -s` trước; daemon không chạy thì chỉ cảnh báo). |
+| `--sqlmap-url` / `--sqlmap-max-cases` / `--sqlmap-timeout` | | `http://127.0.0.1:8775` / `3` / `60` | URL daemon, số case SQLi tối đa, timeout mỗi scan (giây). |
+| `--crawl` | | `False` | Bổ sung trinh sát bằng crawler (link/form/JS cùng host). |
+| `--crawl-max-pages` / `--crawl-max-depth` | | `20` / `2` | Số trang tối đa / độ sâu tối đa của crawler. |
+| `--concurrency` | | `1` | Số case chạy song song (thread pool, tối đa 10; 1 = tuần tự). |
+| `--retries` / `--retry-backoff` | | `0` / `0.5` | Số lần gửi lại mỗi request khi lỗi mạng hoặc 429/5xx; độ trễ cơ sở backoff (giây, tối đa 5s/lần). |
+| `--resume` | | `None` | Resume run cũ: chạy tiếp chỉ các case chưa có kết quả (vd `--resume a1b2c3d4e5f6`). |
+| `--list-runs` | | `False` | Liệt kê các run đã lưu trong store rồi thoát. |
+| `--oob-dns-domain` | | `None` | Bật DNS OOB: domain dùng cho probe (vd `oob.example.com`) — cần NS record trỏ về máy chạy listener. |
+| `--oob-dns-port` / `--oob-dns-host` | | `53` / `0.0.0.0` | Cổng UDP / địa chỉ bind của DNS OOB listener (53 cần quyền root/admin; test dùng cổng cao). |
 
 ### 2. Các ví dụ chạy phổ biến
 
@@ -190,6 +209,34 @@ print(f"Threat Score trung bình: {summary['avg_threat_score']} / 100")
 
 - **Xác nhận khai thác (Exploitation confirmation):** `agent/tools.py:confirm_exploitation()` + `needs_exploitation_confirmation()`. Với XSS/traversal/cmd, verdict không còn quyết định bằng keyword heuristic nữa: verdict = `EXPLOITED` khi và chỉ khi có bằng chứng trong response — XSS: canary `PBL6_XSS` trong payload bị phản chiếu nguyên văn (giải mã HTML entity, không phân biệt hoa/thường); traversal: nội dung thật của file đích (`root:x:0:0`, `SECRET_KEY`, `INSTALLED_APPS`...); cmd: output thật của lệnh (`uid=...`, `gid=...`, `bytes from ...`, `ttl=...`, dòng `root` của `whoami`). Không có bằng chứng thì verdict là `PASSED_WAF` (vượt WAF nhưng chưa chứng minh khai thác được). SQLi giữ nguyên (đã có blind/OOB riêng); SSRF có OOB. Runner ghi `exploitation_confirmed` từng round + cả case (`result["exploitation_confirmed"]`, `bypassed` vẫn giữ nghĩa cũ là vượt WAF); console ghi `confirmed` vào event SSE `probe`, hiện dấu ✓ ở cột Verdict + inspector, xuất kèm cột Confirmed trong JSON/Markdown.
 - **Phạm vi target (gỡ giới hạn URL 01/12/2026):** không còn allowlist host — `validate_http_url()` (web_ui) và `LogicExploitEngine` (exploits) chấp nhận mọi URL http/https, chỉ còn chặn URL sai định dạng hoặc nhúng credentials. Người vận hành chịu trách nhiệm chỉ kiểm thử hệ thống mình có quyền (xem mục Nguyên tắc an toàn bên dưới).
+
+## Nâng cấp red team — đợt 2 (01–02/12/2026)
+
+Năm mục còn thiếu trong đánh giá 23:19 01/12 đã triển khai xong (test: `pytest attack-lab/tests/ tests/unit/` — 218 pass + 1 skip, ruff 11 lỗi baseline):
+
+- **Phiên đăng nhập (Session handling):** `AuthSession` (`agent/tools.py`) — login sync/async (token trích từ JSON: `access_token`/`access`/`token`/`jwt`/`auth_token`, kể cả lồng trong `data`), cookie phiên do `httpx.Client` giữ tự động, token tĩnh thì login là no-op thành công, login thất bại trả `False`. `HttpDispatcher` nhận `auth=`, tự login lại 1 lần khi gặp 401 rồi gửi lại đúng request; header `Authorization` do người dùng đặt sẵn không bao giờ bị ghi đè. CLI: `--auth-login/--auth-user/--auth-pass/--auth-token` (login trước campaign; token phiên tự dùng cho logic suite nếu `--logic-token` không đặt; login thất bại thì cảnh báo và chạy tiếp không xác thực). Console: param `auth_login/auth_user/auth_pass/auth_token` trên stream + event SSE `auth` sau login + `done.auth`. Lưu ý: console chưa có ô nhập auth trên form HTML (chỉ dùng qua query param/API).
+- **Họ tấn công mới + thư viện payload + sqlmap:** thêm `SSTI` / `XXE` / `FILE_UPLOAD` / `BRUTE_FORCE` vào `CANONICAL_FAMILY_PAYLOADS` + fallback + recon indicators (SSTI: param template/render/name/greeting/page; XXE: content-type xml hoặc param xml/data/payload; BRUTE_FORCE: cùng route auth như AUTH_BYPASS, target param `password`) và tamper catalog (đổi delimiter, viết lại biểu thức, entity param, double extension, null-byte, IP decimal/hex...). `FILE_UPLOAD` trước đây chỉ có trong recon mà synthesizer bỏ sót — nay hoạt động: request_type `multipart`, payload = tên file, `upload_content` = canary `<?php echo "PBL6_UPLOAD";?>`. Thư viện payload: `PAYLOAD_LIBRARY` (2–4 biến thể/họ) + `get_payload_variants()`; `synthesize_test_cases(..., payload_variants=N)`; CLI `--payload-variants`, console `?payload_variants=` + `ReconRequest.payload_variants`. Không gian action DQN cố tình giữ 36 chiều (đổi sẽ phá weights đã train); họ mới đột biến qua catalog, DQN chỉ xếp hạng khi có action khớp, còn không thì fallback theo thứ tự catalog — an toàn, không crash. Xác nhận khai thác mở rộng: SSTI = `"49"` trong body VÀ payload gốc không bị echo nguyên văn; XXE = dấu hiệu nội dung file như traversal; UPLOAD = `PBL6_UPLOAD` trong body; BRUTE_FORCE dùng keyword như AUTH_BYPASS (không cần xác nhận riêng). sqlmap: `SqlmapApiWrapper` (trước đây là dead code) đã nối qua `run_sqlmap_scans()` — CLI `--sqlmap/--sqlmap-url/--sqlmap-max-cases/--sqlmap-timeout`, poll tới `terminated`/timeout, findings vào `report["sqlmap"]`; daemon không chạy thì chỉ cảnh báo, campaign không fail. Campaign mới: `ssrf`, `bola`, `mass_assignment`, `data_exposure`, `ssti`, `xxe`, `upload`, `brute` (CLI `--campaign` + select trên console).
+- **Crawler da trang:** `agent/crawler.py` — BFS cùng host (`max_pages` 20, `max_depth` 2), thu thập form/link/route JS, đọc `robots.txt` + `sitemap.xml`, bỏ qua file tĩnh và host ngoài; dùng chung `_HTMLSurfaceParser` + bộ đánh giá indicator của `APIReconAgent` nên endpoint ra cùng định dạng với OpenAPI recon. Dùng chung `httpx.Client` của dispatcher (giữ cookie phiên + token auth). CLI `--crawl/--crawl-max-pages/--crawl-max-depth`; case từ crawl được gộp vào test_cases (dedupe theo endpoint/method/family/param/payload), kết quả vào `report["crawl"]`. Console: `?crawl=` + `ReconRequest.crawl`; **lưu ý: crawl trên console chạy không xác thực** (phiên auth được dựng sau bước recon).
+- **Concurrency + retry + lưu trữ run:** retry trong `HttpDispatcher` (`max_retries`/`retry_backoff_s` — gửi lại khi lỗi mạng hoặc 429/5xx, backoff hàm mũ 0.5s→5s; mặc định 0 = hành vi cũ) và trong console `_request_with_auth_retry` (`?retries=`, mặc định 1). Concurrency CLI `--concurrency N` (thread pool tối đa 10 worker, kết quả giữ đúng thứ tự case nhờ `executor.map`; DQN advisor được khóa quanh `recommend` để tránh race trên `_session_bias`); **console giữ stream tuần tự** (SSE theo từng case — chưa hỗ trợ song song). Lưu trữ: `agent/store.py` (`RunStore`, SQLite stdlib, `artifacts/runs.db`) — mỗi run lưu metadata + danh sách case + kết quả từng case, report có `run_id`; `--resume <run_id>` chạy tiếp chỉ các case chưa có kết quả (bị ngắt giữa chừng), gộp kết quả cũ + mới theo đúng thứ tự case gốc và tính lại summary; `--list-runs` liệt kê.
+- **DNS OOB:** `DNSCallbackServer` (`agent/oob.py`) — UDP listener ghi lại query cho `<token>.<domain>`, token hex an toàn cho DNS label, trả lời A record `127.0.0.1`; `build_dns_oob_payload()` gói tên miền theo họ (SSRF: `http://<name>/`, XXE: ENTITY SYSTEM). CLI `--oob-dns-domain/--oob-dns-port/--oob-dns-host`; probe DNS chạy cho case SSRF/XXE chưa bypass (sau probe HTTP OOB), hit → `bypassed`, technique `dns_oob_hit`; report có `oob_dns` + từng result có `dns_oob`. Console: `?oob_dns_domain=/?oob_dns_port=` + event SSE `dns_oob`. **Giới hạn hạ tầng (quan trọng):** DNS OOB thật cần một domain công khai có NS record trỏ về máy chạy listener (hoặc lab resolver forward zone đó về listener). Trên localhost thuần hoặc mạng không có NS delegation, query không bao giờ tới được listener — code chỉ cung cấp listener + builder, hạ tầng do người vận hành chuẩn bị. Port 53 cần quyền root/admin; test dùng cổng cao (vd 15353).
+
+### Ví dụ chạy đợt 2
+
+```bash
+# Login trước, chạy SSRF + XXE với crawl + DNS OOB (cần domain có NS trỏ về máy này)
+python attack-lab/runner.py --campaign ssrf --auth-login /api/v1/vulnerable/auth/login/ \
+  --auth-user admin --auth-pass admin123 --crawl --oob-dns-domain oob.example.com
+
+# Chạy song song 4 case/lượt, retry 2 lần, nhiều biến thể payload
+python attack-lab/runner.py --campaign all --concurrency 4 --retries 2 --payload-variants 3
+
+# Quét sâu SQLi bằng sqlmap (cần chạy `sqlmapapi -s` trước)
+python attack-lab/runner.py --campaign sqli --sqlmap --sqlmap-max-cases 3
+
+# Campaign bị ngắt giữa chừng → chạy tiếp từ run đã lưu
+python attack-lab/runner.py --list-runs
+python attack-lab/runner.py --resume a1b2c3d4e5f6
+```
 
 ---
 
