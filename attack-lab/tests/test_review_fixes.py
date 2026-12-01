@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -402,3 +402,69 @@ def test_poc_generator_unknown_request_type_falls_back_to_query() -> None:
     cmd = PoCGenerator.generate_curl_command(
         "GET", "http://127.0.0.1:8000/api/proxy/search", "1' OR '1'='1", "q", "bogus-type")
     assert "-G" in cmd and "--data-urlencode" in cmd
+
+
+# =============================================================================
+# Review vòng 2 (commit 54573d8): DQN đốt action, proxy_prefix UI, blind/oob
+# trong export, MagicMock thừa (đã sửa ở review vòng 1)
+# =============================================================================
+
+def test_dqn_recommend_skipped_when_chain_triggers() -> None:
+    """Guard hồi quy: should_chain phải tính TRƯỚC _ADVISOR.recommend và khối
+    DQN phải bỏ qua vòng đó, nếu không action DQN bị đốt (add vào
+    tried_action_ids nhưng payload bị mutate_chained ghi đè)."""
+    source = Path(web_ui.__file__).read_text(encoding="utf-8")
+    stream = source[source.index("async def attack_stream"):]
+    pos_chain = stream.index("should_chain = bool(")
+    pos_recommend = stream.index("_ADVISOR.recommend(")
+    assert pos_chain < pos_recommend, "should_chain phải tính trước recommend()"
+    assert "and not should_chain" in stream, "khối DQN phải có điều kiện not should_chain"
+
+
+def test_console_has_logic_proxy_prefix_input() -> None:
+    assert '<input id="logic_proxy_prefix"' in web_ui._CONSOLES_HTML
+    script = _extract_console_script()
+    assert "proxy_prefix" in script  # fetch body của Run Logic gửi proxy_prefix
+
+
+def test_logic_endpoint_honors_proxy_prefix_field() -> None:
+    client = TestClient(web_ui.app)
+    seen: dict = {}
+
+    class _FakeEngine:
+        def __init__(self, base_url, timeout=6.0, proxy_prefix=""):
+            seen["proxy_prefix"] = proxy_prefix
+
+        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10):
+            return {"target_url": "http://127.0.0.1:8000", "tests_requested": [],
+                    "results": [], "findings": []}
+
+    with patch.object(web_ui, "LogicExploitEngine", _FakeEngine):
+        resp = client.post("/api/logic/run", json={
+            "target_url": "http://127.0.0.1:18080/api/proxy",
+            "endpoint": "/api/v1/vulnerable/users/list/",
+            "method": "GET",
+            "proxy_prefix": "",
+        })
+        assert resp.status_code == 200
+        assert seen["proxy_prefix"] == ""
+        # Không gửi field -> server giữ mặc định /api/proxy (qua Gateway).
+        resp = client.post("/api/logic/run", json={
+            "target_url": "http://127.0.0.1:8000",
+            "endpoint": "/api/v1/vulnerable/users/list/",
+            "method": "GET",
+        })
+        assert resp.status_code == 200
+        assert seen["proxy_prefix"] == "/api/proxy"
+
+
+def test_blind_oob_results_persist_into_export() -> None:
+    script = _extract_console_script()
+    assert "const blindOobResults = []" in script
+    assert "blindOobResults.push" in script
+    # Listener append vào inspector thay vì ghi đè (giữ lại tới khi probe sau
+    # gọi showDetail), và kết quả vào buildEvalReport để xuất JSON/Markdown.
+    assert 'innerHTML += `<div><b>Time-based blind</b>' in script
+    assert 'innerHTML += `<div><b>OOB callback</b>' in script
+    assert "blind_oob: blindOobResults" in script
+    assert "## Blind / OOB verification" in script

@@ -586,7 +586,17 @@ async def attack_stream(
                         unused_techs = [t for t in avail_techs if t not in used_techs]
                         selected_tech: str | None = None
 
-                        if strategy == "dqn" and _ADVISOR.available and unused_techs:
+                        # Chaining: chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật
+                        # đơn) thì ghép chuỗi thay cho đột biến đơn lẻ tiếp.
+                        # Tính TRƯỚC khối DQN: nếu vòng này ghép chuỗi thì bỏ
+                        # qua recommend() để khỏi "đốt" mất 1 action DQN chưa
+                        # hề chạy (đã add vào tried_action_ids nhưng payload
+                        # bị mutate_chained() ghi đè).
+                        chain_techs = suggest_chain(family, 3) if chain == "auto" and not chain_attempted else []
+                        unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
+                        should_chain = bool(chain_techs and (consecutive_blocks >= 2 or not unused_singles))
+
+                        if strategy == "dqn" and _ADVISOR.available and unused_techs and not should_chain:
                             valid_specs = [
                                 s
                                 for s in get_valid_actions_for_case(
@@ -625,12 +635,7 @@ async def attack_stream(
                                 if best_spec.transformation in avail_techs:
                                     selected_tech = best_spec.transformation
 
-                        # Chaining: chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật
-                        # đơn) thì ghép chuỗi thay cho đột biến đơn lẻ tiếp.
-                        # Tính trước để khỏi gọi mutate() rồi vứt kết quả.
-                        chain_techs = suggest_chain(family, 3) if chain == "auto" and not chain_attempted else []
-                        unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
-                        if chain_techs and (consecutive_blocks >= 2 or not unused_singles):
+                        if should_chain:
                             current_payload, current_tech = _EVASION_ENGINE.mutate_chained(
                                 payload=baseline_payload,
                                 family=family,
@@ -1037,6 +1042,7 @@ _CONSOLES_HTML = """<!doctype html>
           <option value="PUT">PUT</option>
           <option value="PATCH">PATCH</option>
         </select>
+        <input id="logic_proxy_prefix" value="/api/proxy" title="Tiền tố proxy của Gateway — để trống nếu bắn thẳng API gốc (:5000), vì khi đó không có route /api/proxy" style="width:110px" />
         <button id="btn-logic" class="btn-recon btn-sm" style="white-space:nowrap">Run Logic</button>
       </div>
     </div>
@@ -1109,6 +1115,7 @@ _CONSOLES_HTML = """<!doctype html>
   <script>
     let es = null;
     const probeMap = new Map();
+    const blindOobResults = [];
 
     async function loadStatus() {
       try {
@@ -1286,6 +1293,7 @@ _CONSOLES_HTML = """<!doctype html>
 
       document.getElementById("probe-rows").innerHTML = "";
       probeMap.clear();
+      blindOobResults.length = 0;
       window.__evalRunMeta = { target_url, strategy, campaign, started_at: new Date().toISOString() };
       document.getElementById("run-state").textContent = "Running...";
       setAttackRunning(true);
@@ -1324,13 +1332,15 @@ _CONSOLES_HTML = """<!doctype html>
       });
       es.addEventListener("blind", (ev) => {
         const d = JSON.parse(ev.data);
+        blindOobResults.push({ kind: "blind", family: d.family, endpoint: d.endpoint, confirmed: d.confirmed, baseline_ms: d.baseline_ms, delay_s: d.delay_s });
         const line = `Blind ${d.family} ${d.endpoint}: ${d.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${d.baseline_ms} ms, delay ${d.delay_s}s)`;
-        document.getElementById("inspector").innerHTML = `<div><b>Time-based blind</b></div><pre>${esc(line)}</pre>`;
+        document.getElementById("inspector").innerHTML += `<div><b>Time-based blind</b></div><pre>${esc(line)}</pre>`;
       });
       es.addEventListener("oob", (ev) => {
         const d = JSON.parse(ev.data);
+        blindOobResults.push({ kind: "oob", family: d.family, endpoint: d.endpoint, hit: d.hit, callback_url: d.callback_url || null });
         const line = `OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.callback_url : "no hit"}`;
-        document.getElementById("inspector").innerHTML = `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
+        document.getElementById("inspector").innerHTML += `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
       });
       es.addEventListener("done", (ev) => {
         try { window.__evalSummary = JSON.parse(ev.data); } catch {}
@@ -1350,13 +1360,14 @@ _CONSOLES_HTML = """<!doctype html>
       const target_url = document.getElementById("target_url").value.trim();
       const endpoint = document.getElementById("logic_endpoint").value.trim() || "/api/v1/vulnerable/users/list/";
       const method = document.getElementById("logic_method").value || "GET";
+      const proxy_prefix = document.getElementById("logic_proxy_prefix").value.trim();
       const runState = document.getElementById("run-state");
       runState.textContent = "Running logic tests...";
       try {
         const res = await fetch("/api/logic/run", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, endpoint, method, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
+          body: JSON.stringify({target_url, endpoint, method, proxy_prefix, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
         });
         const rawText = await res.text();
         let d = {};
@@ -1400,6 +1411,7 @@ _CONSOLES_HTML = """<!doctype html>
         meta: window.__evalRunMeta || { target_url: document.getElementById("target_url").value.trim() },
         summary: { ...summary, mitigation_rate_pct: blockRate },
         results: rows,
+        blind_oob: blindOobResults,
       };
     }
 
@@ -1434,6 +1446,9 @@ _CONSOLES_HTML = """<!doctype html>
         ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " |"),
       ];
       const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\\n```sh\\n" + r.poc_curl + "\\n```");
+      if (rep.blind_oob && rep.blind_oob.length) {
+        lines.push("", "## Blind / OOB verification", "", ...rep.blind_oob.map(b => "- " + (b.kind === "blind" ? `Blind ${b.family} ${b.endpoint}: ${b.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${b.baseline_ms} ms)` : `OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.callback_url : "no hit"}`)));
+      }
       if (pocLines.length) lines.push("", "## Proof-of-Concept (curl)", "", ...pocLines);
       downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");
     };
