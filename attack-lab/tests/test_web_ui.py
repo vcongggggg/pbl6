@@ -217,14 +217,14 @@ def test_html_js_crawl_fallback_when_openapi_absent() -> None:
     assert form_cases, f"Expected POST form case for /login, got: {cases}"
     assert all(c["param_name"] == "username" for c in form_cases)
 
-    method, req_url, params, json_data, form_data = web_ui._build_http_request_parts(
+    method, req_url, params, json_data, form_data, files_data = web_ui._build_http_request_parts(
         "https://target.example",
         form_cases[0],
         "' OR 1=1--",
     )
     assert method == "POST"
     assert req_url == "https://target.example/login"
-    assert params is None and json_data is None
+    assert params is None and json_data is None and files_data is None
     assert form_data == {"username": "' OR 1=1--"}
 
 
@@ -445,7 +445,6 @@ def test_stream_auth_login_attaches_token_to_probes() -> None:
             return False
 
         async def request(self, *args, **kwargs):
-            method = args[0] if args else kwargs.get("method", "")
             url = str(args[1] if len(args) > 1 else kwargs.get("url", ""))
             headers = kwargs.get("headers") or (args[5] if len(args) > 5 else {}) or {}
             if "auth/login" in url:

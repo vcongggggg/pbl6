@@ -43,7 +43,13 @@ from agent.pentest_advisor import PentestDQNAdvisor
 from agent.poc_generator import PoCGenerator
 from agent.recon import APIReconAgent
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
-from agent.tools import AuthSession, confirm_exploitation, needs_exploitation_confirmation, pick_user_agent, random_xff_ip
+from agent.tools import (
+    AuthSession,
+    confirm_exploitation,
+    needs_exploitation_confirmation,
+    pick_user_agent,
+    random_xff_ip,
+)
 from agent.traffic_capture import TrafficCaptureStore
 from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 
@@ -90,6 +96,7 @@ class ReconRequest(BaseModel):
     target_url: str = Field(..., min_length=1, max_length=512)
     spec_url: str | None = Field(default=None, max_length=512)
     campaign: str = Field(default="all", max_length=32)
+    payload_variants: int = Field(default=1, ge=1, le=5)
 
 
 class CaptureTargetRequest(BaseModel):
@@ -180,8 +187,12 @@ def _build_http_request_parts(
     base_url: str,
     case: dict[str, Any],
     payload_value: str,
-) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Build URL, query params, JSON body, and form body for a synthesized attack case."""
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Build URL, query params, JSON body, form body và files cho một case.
+
+    request_type "multipart" (file upload): files={param: (tên file, nội dung
+    file, content-type)}, form_data mang các field còn lại.
+    """
     endpoint = str(case.get("endpoint") or "/")
     method = str(case.get("method") or "GET").upper()
     param_name = str(case.get("param_name") or "")
@@ -192,8 +203,15 @@ def _build_http_request_parts(
     params: dict[str, Any] | None = None
     json_data: dict[str, Any] | None = None
     form_data: dict[str, Any] | None = None
+    files: dict[str, Any] | None = None
 
-    if request_type == "path":
+    if request_type == "multipart":
+        content = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_type = case.get("upload_content_type") or "application/octet-stream"
+        if param_name:
+            files = {param_name: (str(payload_value), content, content_type)}
+        form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "path":
         placeholder = f"{{{param_name}}}" if param_name else ""
         if placeholder and placeholder in target_path:
             target_path = target_path.replace(placeholder, urllib.parse.quote(str(payload_value), safe=""))
@@ -216,10 +234,10 @@ def _build_http_request_parts(
         if not params:
             params = None
 
-    return method, f"{base_url}{target_path}", params, json_data, form_data
+    return method, f"{base_url}{target_path}", params, json_data, form_data, files
 
 
-def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run Red Team OpenAPI recon, falling back to passive HTML/JS crawl when Swagger is hidden."""
     agent = APIReconAgent(
         target_base_url=target_url,
@@ -241,7 +259,7 @@ def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str) -> t
 
     if report_dict is not None:
         synth = OpenAPIPayloadSynthesizer(report_dict)
-        cases = synth.synthesize_test_cases(campaign=campaign or "all")
+        cases = synth.synthesize_test_cases(campaign=campaign or "all", payload_variants=payload_variants)
         spec_source = report_dict.get("spec_source", "none")
         endpoints = report_dict.get("endpoints", [])
         used_fallback = False
@@ -299,7 +317,7 @@ async def status() -> dict[str, Any]:
 async def run_recon(req: ReconRequest) -> dict[str, Any]:
     target = validate_http_url(req.target_url)
     spec = validate_http_url(req.spec_url) if req.spec_url and req.spec_url.strip() else None
-    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign)
+    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants)
     return {**meta, "cases": cases}
 
 
@@ -461,6 +479,7 @@ async def attack_stream(
     xff_rotate: bool = Query(default=False),
     blind: bool = Query(default=False),
     oob: bool = Query(default=False),
+    payload_variants: int = Query(default=1, ge=1, le=5),
     auth_login: str | None = Query(default=None, max_length=256),
     auth_user: str | None = Query(default=None, max_length=256),
     auth_pass: str | None = Query(default=None, max_length=512),
@@ -483,9 +502,9 @@ async def attack_stream(
                     "used_fallback": False,
                 }
             else:
-                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign)
+                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants)
         else:
-            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign)
+            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants)
         selected_cases = _order_cases_with_planner(cases)[:max_cases]
 
         yield _sse_frame(
@@ -544,10 +563,10 @@ async def attack_stream(
                 return headers
 
             async def _request_with_auth_retry(
-                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str]
+                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None
             ) -> httpx.Response:
                 resp = await client.request(
-                    method=method, url=url, params=params, json=json_data, data=form_data, headers=headers
+                    method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
                 )
                 # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
                 if (
@@ -558,7 +577,7 @@ async def attack_stream(
                 ):
                     headers = _with_auth(dict(headers))
                     resp = await client.request(
-                        method=method, url=url, params=params, json=json_data, data=form_data, headers=headers
+                        method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
                     )
                 return resp
 
@@ -577,14 +596,14 @@ async def attack_stream(
 
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
-                b_method, b_url, b_params, b_json, b_form = _build_http_request_parts(target, case, benign_val)
+                b_method, b_url, b_params, b_json, b_form, b_files = _build_http_request_parts(target, case, benign_val)
                 b_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
                 for hk, hv in (case.get("replay_headers") or {}).items():
                     b_headers[str(hk)] = str(hv)
                 baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
                 try:
                     b_resp = await _request_with_auth_retry(
-                        b_method, b_url, b_params, b_json, b_form, b_headers
+                        b_method, b_url, b_params, b_json, b_form, b_headers, b_files
                     )
                     b_txt = b_resp.text[:2000]
                     baseline_obs = {
@@ -679,7 +698,7 @@ async def attack_stream(
                         jitter = random.uniform(0, jitter_ms) if jitter_ms > 0 else 0.0
                         await asyncio.sleep((delay_ms + jitter) / 1000.0)
 
-                    method, req_url, params, json_data, form_data = _build_http_request_parts(target, case, current_payload)
+                    method, req_url, params, json_data, form_data, files_data = _build_http_request_parts(target, case, current_payload)
                     t0 = time.perf_counter()
                     status_code = 0
                     body_text = ""
@@ -689,7 +708,7 @@ async def attack_stream(
                         for hk, hv in (case.get("replay_headers") or {}).items():
                             req_headers[str(hk)] = str(hv)
                         resp = await _request_with_auth_retry(
-                            method, req_url, params, json_data, form_data, req_headers
+                            method, req_url, params, json_data, form_data, req_headers, files_data
                         )
                         status_code = int(resp.status_code)
                         content_type = resp.headers.get("content-type", "")
@@ -795,10 +814,10 @@ async def attack_stream(
                         benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
                         baseline_samples: list[float] = []
                         for _ in range(2):
-                            b_m, b_u, b_p, b_j, b_f = _build_http_request_parts(target, case, benign_payload)
+                            b_m, b_u, b_p, b_j, b_f, b_files = _build_http_request_parts(target, case, benign_payload)
                             tb0 = time.perf_counter()
                             await client.request(
-                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f,
+                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f, files=b_files,
                                 headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                             )
                             baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
@@ -809,10 +828,10 @@ async def attack_stream(
                         blind_confirmed = False
                         for template in DELAY_PAYLOADS.get("SQL_INJECTION", []):
                             probe_payload = template.format(delay=int(delay_s))
-                            p_m, p_u, p_p, p_j, p_f = _build_http_request_parts(target, case, probe_payload)
+                            p_m, p_u, p_p, p_j, p_f, p_files = _build_http_request_parts(target, case, probe_payload)
                             tp0 = time.perf_counter()
                             await client.request(
-                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f,
+                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f, files=p_files,
                                 headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                             )
                             probe_ms = (time.perf_counter() - tp0) * 1000.0
@@ -847,9 +866,9 @@ async def attack_stream(
                                 _OOB_SERVER.start()
                         token = _OOB_SERVER.new_token("ssrf")
                         callback = _OOB_SERVER.callback_url(token)
-                        o_m, o_u, o_p, o_j, o_f = _build_http_request_parts(target, case, callback)
+                        o_m, o_u, o_p, o_j, o_f, o_files = _build_http_request_parts(target, case, callback)
                         await client.request(
-                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f,
+                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f, files=o_files,
                             headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                         )
                         hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
@@ -1030,6 +1049,10 @@ _CONSOLES_HTML = """<!doctype html>
         <option value="cmd">Command Injection</option>
         <option value="ssrf">SSRF</option>
         <option value="bola">BOLA</option>
+        <option value="ssti">SSTI</option>
+        <option value="xxe">XXE</option>
+        <option value="upload">File Upload</option>
+        <option value="brute">Brute-Force</option>
       </select>
     </div>
     <div>

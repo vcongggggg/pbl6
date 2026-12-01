@@ -81,6 +81,9 @@ def needs_exploitation_confirmation(family: str) -> bool:
         or "LFI" in fam
         or "CMD" in fam
         or "COMMAND" in fam
+        or "SSTI" in fam
+        or "XXE" in fam
+        or "UPLOAD" in fam
     )
 
 
@@ -117,6 +120,23 @@ def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
         return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
     if "CMD" in fam or "COMMAND" in fam:
         return any(re.search(pat, body_text, re.IGNORECASE) for pat in _CMD_OUTPUT_SIGNS)
+    if "SSTI" in fam:
+        # Biểu thức 7*7 (hoặc 7+7+...) phải ĐƯỢC TÍNH: body chứa 49 nhưng
+        # KHÔNG chứa nguyên văn chuỗi template đã gửi (nếu echo nguyên văn
+        # thì chưa chứng minh template được thực thi).
+        if "7*7" not in payload and "7+7" not in payload:
+            return False
+        return bool(re.search(r"\b49\b", body_text)) and payload not in body_text
+    if "XXE" in fam:
+        # Đọc được nội dung file thật qua external entity (cùng dấu hiệu
+        # như traversal: /etc/passwd, settings...).
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
+    if "UPLOAD" in fam:
+        # Nội dung file đính kèm chứa canary PBL6_UPLOAD xuất hiện trong
+        # response (file được lưu/trả lại) — chứng minh upload thành công.
+        # Canary nằm trong nội dung file (upload_content), không nằm trong
+        # tên file (payload), nên chỉ kiểm tra body.
+        return "PBL6_UPLOAD" in body_text
     return False
 
 
@@ -326,8 +346,12 @@ class HttpDispatcher:
         data: Any = None,
         headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
+        files: dict[str, Any] | None = None,
     ) -> DispatchResult:
-        """Send an HTTP request via the WAF proxy endpoint and parse security telemetry."""
+        """Send an HTTP request via the WAF proxy endpoint and parse security telemetry.
+
+        files: multipart file đính kèm, dạng httpx {field: (filename, content, content_type)}.
+        """
         normalized_path = path.lstrip("/")
         if self.proxy_prefix:
             target_url = f"{self.base_url}{self.proxy_prefix}/{normalized_path}"
@@ -352,6 +376,7 @@ class HttpDispatcher:
             data=data,
             req_headers=req_headers,
             bypass_detection_keywords=bypass_detection_keywords,
+            files=files,
         )
         # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
         if (
@@ -369,6 +394,7 @@ class HttpDispatcher:
                     data=data,
                     req_headers=req_headers,
                     bypass_detection_keywords=bypass_detection_keywords,
+                    files=files,
                 )
         return result
 
@@ -381,6 +407,7 @@ class HttpDispatcher:
         data: Any = None,
         req_headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
+        files: dict[str, Any] | None = None,
     ) -> DispatchResult:
         """Một lần gửi request (kèm jitter) + parse telemetry, không retry."""
         req_headers = dict(req_headers or {})
@@ -401,6 +428,7 @@ class HttpDispatcher:
                 json=json_data,
                 data=data,
                 headers=req_headers,
+                files=files,
             )
             latency_ms = (time.perf_counter() - start_time) * 1000.0
             return self._parse_response(

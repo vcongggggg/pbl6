@@ -609,6 +609,44 @@ class APIReconAgent:
                 )
             )
 
+        # 10. Server-Side Template Injection (SSTI)
+        ssti_params = ["template", "render", "name", "greeting", "page", "message"]
+        matched_ssti = [name for name in all_inputs if name in ssti_params]
+        if has_word("ssti") or has_word("template") or has_word("render") or matched_ssti:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="SSTI",
+                    confidence="HIGH" if (has_word("ssti") or "template" in matched_ssti) else "MEDIUM",
+                    reason="User input is rendered into a server-side template (name/template/page).",
+                    target_params=matched_ssti,
+                )
+            )
+
+        # 11. XML External Entity (XXE)
+        body_ctype = (request_body.content_type if request_body else "") or ""
+        xxe_params = ["xml", "data", "payload"]
+        matched_xxe = [name for name in all_inputs if name in xxe_params]
+        if "xml" in body_ctype or has_word("xxe") or has_word("xml") or matched_xxe:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="XXE",
+                    confidence="HIGH" if ("xml" in body_ctype or has_word("xxe")) else "MEDIUM",
+                    reason="Endpoint accepts XML input; susceptible to external entity expansion.",
+                    target_params=matched_xxe,
+                )
+            )
+
+        # 12. Credential Brute-Force (mật khẩu yếu / thử mật khẩu phổ biến)
+        if is_auth_route or has_cred_inputs:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="BRUTE_FORCE",
+                    confidence="HIGH",
+                    reason="Authentication gateway accepting credentials; susceptible to password brute-force.",
+                    target_params=["password"] if "password" in all_inputs else [],
+                )
+            )
+
         return indicators
 
     def _determine_primary_category(
@@ -621,12 +659,15 @@ class APIReconAgent:
         priority_order = [
             "AUTH_BYPASS",
             "COMMAND_INJECTION",
+            "SSTI",
+            "XXE",
             "SQL_INJECTION",
             "PATH_TRAVERSAL",
             "SSRF",
             "BOLA_IDOR",
             "XSS",
             "MASS_ASSIGNMENT",
+            "BRUTE_FORCE",
             "FILE_UPLOAD",
         ]
 

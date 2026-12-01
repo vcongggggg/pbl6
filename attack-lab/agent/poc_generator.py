@@ -19,6 +19,7 @@ class PoCGenerator:
         request_type: str,
         extra_fields: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        upload_content: str | None = None,
     ) -> str:
         """Build a copy-pasteable curl command equivalent to generate_python_script.
 
@@ -28,6 +29,8 @@ class PoCGenerator:
         - form: ``--data-urlencode`` từng field (form-urlencoded).
         - json: ``-H 'Content-Type: application/json' --data '{...}'``.
         - path: payload đã nằm trong URL; extra fields (nếu có) gửi dạng JSON.
+        - multipart: ``-F "file=<content>;filename=<tên file>;type=..."`` (tên
+          file là payload, nội dung file là canary PBL6_UPLOAD mặc định).
         """
         method_up = method.upper()
         extras = dict(extra_fields or {})
@@ -39,7 +42,17 @@ class PoCGenerator:
         for key, value in req_headers.items():
             parts += ["-H", shlex.quote(f"{key}: {value}")]
 
-        if request_type not in ("form", "json", "path"):
+        if request_type == "multipart":
+            content = upload_content if upload_content is not None else '<?php echo "PBL6_UPLOAD"; ?>'
+            parts.append(shlex.quote(url))
+            if param_name:
+                parts += [
+                    "-F",
+                    shlex.quote(f"{param_name}=<{content};filename={payload};type=application/octet-stream"),
+                ]
+            for key, value in extras.items():
+                parts += ["-F", shlex.quote(f"{key}={value}")]
+        elif request_type not in ("form", "json", "path"):
             # query (mặc định): payload đi qua --data-urlencode; request_type
             # lạ cũng về nhánh này thay vì lặp lại cùng code ở else.
             parts.append("-G")
@@ -78,9 +91,11 @@ class PoCGenerator:
         param_name: str,
         request_type: str,
         extra_fields: dict[str, Any] | None = None,
+        upload_content: str | None = None,
     ) -> str:
         """Build a runnable httpx script safely escaping all interpolated values."""
         extras = dict(extra_fields or {})
+        upload = upload_content if upload_content is not None else '<?php echo "PBL6_UPLOAD"; ?>'
         return f"""#!/usr/bin/env python3
 \"\"\"Auto-generated reproduction script for authorized lab verification.\"\"\"
 
@@ -92,6 +107,7 @@ PARAM_NAME = {repr(param_name)}
 REQUEST_TYPE = {repr(request_type)}
 PAYLOAD = {repr(payload)}
 EXTRA_FIELDS = {repr(extras)}
+UPLOAD_CONTENT = {repr(upload)}
 HEADERS = {{"User-Agent": "PBL6-AttackLab-Repro/1.0"}}
 
 
@@ -107,6 +123,11 @@ def run_repro() -> None:
     elif REQUEST_TYPE == "form":
         if fields:
             kwargs["data"] = fields
+    elif REQUEST_TYPE == "multipart":
+        if PARAM_NAME:
+            kwargs["files"] = {{PARAM_NAME: (PAYLOAD, UPLOAD_CONTENT, "application/octet-stream")}}
+        if EXTRA_FIELDS:
+            kwargs["data"] = dict(EXTRA_FIELDS)
     elif REQUEST_TYPE == "path":
         if EXTRA_FIELDS:
             kwargs["json"] = dict(EXTRA_FIELDS)

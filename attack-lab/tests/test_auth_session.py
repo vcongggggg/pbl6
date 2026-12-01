@@ -12,7 +12,7 @@ ATTACK_LAB_DIR = Path(__file__).resolve().parents[1]
 if str(ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(ATTACK_LAB_DIR))
 
-from agent.tools import AuthSession, HttpDispatcher
+from agent.tools import AuthSession, HttpDispatcher  # noqa: E402
 
 BASE = "http://localhost:8000"
 LOGIN_PATH = "/api/proxy/api/v1/vulnerable/auth/login/"

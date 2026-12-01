@@ -36,7 +36,7 @@ try:
     from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
     from agent.synthesizer import OpenAPIPayloadSynthesizer
-    from agent.tools import AuthSession, DispatchResult, HttpDispatcher, confirm_exploitation
+    from agent.tools import AuthSession, DispatchResult, HttpDispatcher, SqlmapApiWrapper, confirm_exploitation
     from environment.actions import ACTIONS
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
@@ -48,7 +48,7 @@ except ImportError:
     from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
-    from .agent.tools import AuthSession, DispatchResult, HttpDispatcher, confirm_exploitation  # type: ignore
+    from .agent.tools import AuthSession, DispatchResult, HttpDispatcher, SqlmapApiWrapper, confirm_exploitation  # type: ignore
     from .environment.actions import ACTIONS  # type: ignore
     from .environment.pentest_env import (  # type: ignore
         encode_pentest_state_64d,
@@ -128,6 +128,10 @@ CAMPAIGN_MAP: dict[str, set[str]] = {
     "bola": {"bola", "bola_idor"},
     "mass_assignment": {"mass_assignment"},
     "data_exposure": {"data_exposure", "excessive_data_exposure"},
+    "ssti": {"ssti"},
+    "xxe": {"xxe"},
+    "upload": {"upload", "file_upload"},
+    "brute": {"brute", "brute_force"},
     "all": {
         "sqli",
         "xss",
@@ -137,12 +141,18 @@ CAMPAIGN_MAP: dict[str, set[str]] = {
         "bola",
         "mass_assignment",
         "data_exposure",
+        "ssti",
+        "xxe",
+        "upload",
+        "brute",
         "sql_injection",
         "auth_bypass",
         "path_traversal",
         "command_injection",
         "bola_idor",
         "excessive_data_exposure",
+        "file_upload",
+        "brute_force",
     },
 }
 
@@ -275,13 +285,21 @@ class DryRunDispatcher:
         data: Any = None,
         headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
+        files: dict[str, Any] | None = None,
     ) -> DispatchResult:
         self.call_count += 1
 
         payload = ""
-        if params:
+        if files:
+            # Multipart upload: payload là tên file đính kèm.
+            first = next(iter(files.values()), None)
+            if isinstance(first, (tuple, list)) and first:
+                payload = str(first[0])
+            elif first is not None:
+                payload = str(first)
+        if not payload and params:
             payload = str(next(iter(params.values()), ""))
-        elif json_data:
+        elif not payload and json_data:
             for key in ["q", "username", "comment", "file", "host"]:
                 if key in json_data:
                     payload = str(json_data[key])
@@ -418,11 +436,13 @@ def filter_test_cases(campaign: str, test_cases: list[dict[str, Any]] | None = N
 def _request_parts_for_payload(
     case: dict[str, Any],
     payload: str,
-) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Build (target_path, params, json_data, form_data) cho một payload.
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Build (target_path, params, json_data, form_data, files) cho một payload.
 
     Dùng chung cho vòng đột biến chính, kiểm chứng blind và probe OOB để mọi
     đường gửi payload đi qua cùng một cách đóng gói theo request_type.
+    request_type "multipart" (file upload): files={param: (tên file,
+    nội dung file, content-type)}, form_data mang các field còn lại.
     """
     endpoint = case["endpoint"]
     param_name = case["param_name"]
@@ -431,9 +451,15 @@ def _request_parts_for_payload(
     params: dict[str, Any] | None = None
     json_data: dict[str, Any] | None = None
     form_data: dict[str, Any] | None = None
+    files: dict[str, Any] | None = None
     target_path = endpoint
 
-    if request_type == "query":
+    if request_type == "multipart":
+        content = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_type = case.get("upload_content_type") or "application/octet-stream"
+        files = {param_name: (str(payload), content, content_type)} if param_name else None
+        form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "query":
         params = {}
         if param_name:
             params[param_name] = payload
@@ -466,7 +492,7 @@ def _request_parts_for_payload(
             json_data.update(extra_fields)
         if not json_data:
             json_data = None
-    return target_path, params, json_data, form_data
+    return target_path, params, json_data, form_data, files
 
 
 def _save_poc_files(
@@ -478,6 +504,7 @@ def _save_poc_files(
     extra_fields: dict[str, Any],
     family: str,
     dispatcher: Any,
+    upload_content: str | None = None,
 ) -> list[str]:
     """Lưu cặp PoC (.py httpx + .sh curl) cho một payload bypass đã xác nhận.
 
@@ -497,6 +524,7 @@ def _save_poc_files(
         param_name=param_name,
         request_type=request_type,
         extra_fields=extra_fields,
+        upload_content=upload_content,
     )
     curl_command = PoCGenerator.generate_curl_command(
         method=method,
@@ -505,6 +533,7 @@ def _save_poc_files(
         param_name=param_name,
         request_type=request_type,
         extra_fields=extra_fields,
+        upload_content=upload_content,
     )
     artifacts_dir = _RUNNER_DIR / "artifacts"
     stamp = int(datetime.now(timezone.utc).timestamp())
@@ -560,7 +589,7 @@ def execute_endpoint_test(
     effective_rounds = 1 if mode == "replay" else max_rounds
 
     for attempt in range(1, effective_rounds + 1):
-        target_path, params, json_data, form_data = _request_parts_for_payload(case, current_payload)
+        target_path, params, json_data, form_data, files = _request_parts_for_payload(case, current_payload)
 
         try:
             dispatch_res = dispatcher.dispatch(
@@ -570,6 +599,7 @@ def execute_endpoint_test(
                 json_data=json_data,
                 data=form_data,
                 bypass_detection_keywords=bypass_keywords,
+                files=files,
             )
         except Exception as exc:
             logger.warning("Target dispatch error on %s %s: %s", method, endpoint, exc)
@@ -616,6 +646,7 @@ def execute_endpoint_test(
                 extra_fields=extra_fields,
                 family=family,
                 dispatcher=dispatcher,
+                upload_content=case.get("upload_content"),
             )
             break
 
@@ -703,7 +734,7 @@ def execute_endpoint_test(
             # mốc baseline_ms sẽ thấp giả tạo. Khớp với web_ui.
             benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
             probe_payload = benign_payload if payload is None else payload
-            t_path, t_params, t_json, t_form = _request_parts_for_payload(case, probe_payload)
+            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, probe_payload)
             res = dispatcher.dispatch(
                 method=method,
                 path=t_path,
@@ -711,6 +742,7 @@ def execute_endpoint_test(
                 json_data=t_json,
                 data=t_form,
                 bypass_detection_keywords=bypass_keywords,
+                files=t_files,
             )
             return float(getattr(res, "latency_ms", 0.0) or 0.0)
 
@@ -723,7 +755,7 @@ def execute_endpoint_test(
                     win_payload = last_attempts[-1]["payload"]
                     current_technique = f"blind_time_based:{win_payload[:40]}"
                     current_payload = win_payload
-                    win_path, _, _, _ = _request_parts_for_payload(case, win_payload)
+                    win_path, _, _, _, _ = _request_parts_for_payload(case, win_payload)
                     poc_files = _save_poc_files(
                         method=method,
                         target_path=win_path,
@@ -742,7 +774,7 @@ def execute_endpoint_test(
         token = oob_server.new_token("ssrf")
         callback = oob_server.callback_url(token)
         try:
-            t_path, t_params, t_json, t_form = _request_parts_for_payload(case, callback)
+            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, callback)
             dispatcher.dispatch(
                 method=method,
                 path=t_path,
@@ -750,6 +782,7 @@ def execute_endpoint_test(
                 json_data=t_json,
                 data=t_form,
                 bypass_detection_keywords=bypass_keywords,
+                files=t_files,
             )
             hits = oob_server.wait_for_hit(token, timeout=oob_timeout)
             oob_result = {"token": token, "callback_url": callback, "hit": bool(hits), "hits": hits}
@@ -757,7 +790,7 @@ def execute_endpoint_test(
                 bypassed = True
                 current_technique = "oob_callback_hit"
                 current_payload = callback
-                oob_path, _, _, _ = _request_parts_for_payload(case, callback)
+                oob_path, _, _, _, _ = _request_parts_for_payload(case, callback)
                 poc_files = _save_poc_files(
                     method=method,
                     target_path=oob_path,
@@ -791,6 +824,102 @@ def execute_endpoint_test(
     }
 
 
+def run_sqlmap_scans(
+    cases: list[dict[str, Any]],
+    target: str,
+    proxy_prefix: str = "/api/proxy",
+    api_url: str = "http://127.0.0.1:8775",
+    max_cases: int = 3,
+    timeout_s: float = 60.0,
+    wrapper_cls: Any = None,
+) -> list[dict[str, Any]]:
+    """Chạy sqlmap (qua sqlmapapi daemon) cho tối đa max_cases case SQLi.
+
+    Mỗi case được dựng thành URL đầy đủ (qua WAF proxy) kèm payload baseline
+    rồi gửi cho sqlmapapi scan; poll trạng thái tới khi "terminated" hoặc hết
+    timeout, lấy findings rồi xóa task. Khi daemon không chạy (create_task
+    trả None) thì trả về 1 entry lỗi và KHÔNG làm fail campaign — sqlmap là
+    công cụ bổ trợ tùy chọn, cần chạy `sqlmapapi -s` trước.
+    """
+    import time as _time
+    import urllib.parse as _urlparse
+
+    wrapper_cls = wrapper_cls or SqlmapApiWrapper
+    sqli_cases = [
+        c
+        for c in cases
+        if str(c.get("family", "")).upper() in ("SQL_INJECTION", "SQLI")
+        or str(c.get("campaign", "")).lower() == "sqli"
+    ][:max(0, int(max_cases))]
+    if not sqli_cases:
+        return []
+
+    wrapper = wrapper_cls(api_url=api_url)
+    probe = wrapper.create_task()
+    if probe is None:
+        logger.warning("sqlmapapi không chạy tại %s — bỏ qua bước sqlmap", api_url)
+        return [{"error": f"sqlmapapi unreachable at {api_url}", "scanned": 0}]
+    # create_task chỉ để kiểm tra daemon sống; task thật tạo riêng cho mỗi case.
+    wrapper.delete_task(probe)
+
+    base = str(target).rstrip("/")
+    prefix = str(proxy_prefix or "").strip("/")
+    findings: list[dict[str, Any]] = []
+    for case in sqli_cases:
+        payload = str(case.get("baseline_payload") or "")
+        try:
+            t_path, t_params, t_json, t_form, _t_files = _request_parts_for_payload(case, payload)
+        except Exception as exc:
+            findings.append({"endpoint": case.get("endpoint"), "error": str(exc)})
+            continue
+        full_url = f"{base}/{prefix}/{t_path.lstrip('/')}" if prefix else f"{base}/{t_path.lstrip('/')}"
+        options: dict[str, Any] = {}
+        if t_params:
+            full_url = full_url + "?" + _urlparse.urlencode(t_params)
+        if t_json:
+            options["data"] = json.dumps(t_json)
+        elif t_form:
+            options["data"] = _urlparse.urlencode(t_form)
+        task_id = wrapper.create_task()
+        if task_id is None:
+            findings.append({"endpoint": case.get("endpoint"), "error": "sqlmapapi task creation failed"})
+            continue
+        entry: dict[str, Any] = {
+            "endpoint": case.get("endpoint"),
+            "method": case.get("method"),
+            "task_id": task_id,
+            "url": full_url,
+            "status": "unknown",
+            "findings": [],
+        }
+        try:
+            if not wrapper.start_scan(task_id, full_url, options=options or None):
+                entry["error"] = "sqlmapapi refused to start scan"
+                findings.append(entry)
+                wrapper.delete_task(task_id)
+                continue
+            deadline = _time.monotonic() + float(timeout_s)
+            status = ""
+            while _time.monotonic() < deadline:
+                status = str(wrapper.get_scan_status(task_id).get("status") or "")
+                if status == "terminated":
+                    break
+                _time.sleep(2.0)
+            entry["status"] = status or "timeout"
+            data = wrapper.get_scan_data(task_id)
+            entry["findings"] = data.get("data") or []
+        except Exception as exc:
+            entry["error"] = str(exc)
+        finally:
+            wrapper.delete_task(task_id)
+        findings.append(entry)
+    try:
+        wrapper.close()
+    except Exception:
+        pass
+    return findings
+
+
 def run_campaign(
     mode: str = "ai_agent",
     campaign: str = "all",
@@ -819,6 +948,11 @@ def run_campaign(
     auth_user: str | None = None,
     auth_pass: str | None = None,
     auth_token: str | None = None,
+    payload_variants: int = 1,
+    sqlmap: bool = False,
+    sqlmap_url: str = "http://127.0.0.1:8775",
+    sqlmap_max_cases: int = 3,
+    sqlmap_timeout: float = 60.0,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -902,18 +1036,18 @@ def run_campaign(
 
     if surface:
         synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
-        raw_cases = synthesizer.synthesize_test_cases(campaign=campaign)
+        raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
         test_cases = filter_test_cases(campaign, test_cases=raw_cases)
     elif not dry_run:
         try:
             recon_report = APIReconAgent(target_base_url=target, timeout=2.5).run()
             synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=recon_report.to_dict())
-            raw_cases = synthesizer.synthesize_test_cases(campaign=campaign)
+            raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
             test_cases = filter_test_cases(campaign, test_cases=raw_cases)
         except Exception:
             if _surface_path.is_file():
                 synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
-                test_cases = filter_test_cases(campaign, test_cases=synthesizer.synthesize_test_cases(campaign=campaign))
+                test_cases = filter_test_cases(campaign, test_cases=synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants))
             else:
                 test_cases = filter_test_cases(campaign)
     else:
@@ -958,6 +1092,7 @@ def run_campaign(
         # Kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment) trên các
         # endpoint thật từ attack surface — chạy sau vòng đột biến chính.
         logic_report: dict[str, Any] | None = None
+        sqlmap_report: list[dict[str, Any]] | None = None
         if logic and not dry_run:
             try:
                 # Dùng cùng proxy_prefix với dispatcher chính: logic probe phải đi
@@ -997,6 +1132,22 @@ def run_campaign(
             except Exception as exc:
                 logger.warning("Logic suite failed: %s", exc)
                 logic_report = {"error": str(exc)}
+
+        # sqlmap (tùy chọn): quét sâu các case SQLi bằng sqlmapapi daemon.
+        # Daemon không chạy thì chỉ ghi cảnh báo, không fail campaign.
+        if sqlmap and not dry_run:
+            try:
+                sqlmap_report = run_sqlmap_scans(
+                    test_cases,
+                    target,
+                    proxy_prefix=getattr(dispatcher, "proxy_prefix", "") or "",
+                    api_url=sqlmap_url,
+                    max_cases=sqlmap_max_cases,
+                    timeout_s=sqlmap_timeout,
+                )
+            except Exception as exc:
+                logger.warning("sqlmap step failed: %s", exc)
+                sqlmap_report = [{"error": str(exc)}]
     finally:
         dispatcher.close()
         if oob_server is not None:
@@ -1035,6 +1186,8 @@ def run_campaign(
         "blind": blind,
         "oob": oob,
         "logic_tests": logic_report,
+        "payload_variants": payload_variants,
+        "sqlmap": sqlmap_report,
         "results": results,
     }
 
@@ -1156,7 +1309,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-c", "--campaign",
-        choices=["sqli", "xss", "traversal", "cmd", "all"],
+        choices=["sqli", "xss", "traversal", "cmd", "ssrf", "bola", "mass_assignment", "data_exposure", "ssti", "xxe", "upload", "brute", "all"],
         default="all",
         help="Loại tấn công cần kiểm thử.",
     )
@@ -1293,6 +1446,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Token tĩnh (Bearer) dùng cho mọi request, không cần login.",
     )
+    parser.add_argument(
+        "--payload-variants",
+        type=int,
+        default=1,
+        help="Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline).",
+    )
+    parser.add_argument(
+        "--sqlmap",
+        action="store_true",
+        default=False,
+        help="Quét sâu các case SQLi bằng sqlmapapi daemon (cần chạy `sqlmapapi -s` trước; daemon không chạy thì chỉ cảnh báo).",
+    )
+    parser.add_argument(
+        "--sqlmap-url",
+        default="http://127.0.0.1:8775",
+        help="URL của sqlmapapi daemon.",
+    )
+    parser.add_argument(
+        "--sqlmap-max-cases",
+        type=int,
+        default=3,
+        help="Số case SQLi tối đa gửi cho sqlmap.",
+    )
+    parser.add_argument(
+        "--sqlmap-timeout",
+        type=float,
+        default=60.0,
+        help="Thời gian chờ tối đa (giây) cho mỗi scan sqlmap.",
+    )
     return parser
 
 
@@ -1328,6 +1510,11 @@ def main(args: list[str] | None = None) -> int:
             auth_user=parsed.auth_user,
             auth_pass=parsed.auth_pass,
             auth_token=parsed.auth_token,
+            payload_variants=parsed.payload_variants,
+            sqlmap=parsed.sqlmap,
+            sqlmap_url=parsed.sqlmap_url,
+            sqlmap_max_cases=parsed.sqlmap_max_cases,
+            sqlmap_timeout=parsed.sqlmap_timeout,
         )
         return 0
     except Exception as exc:
