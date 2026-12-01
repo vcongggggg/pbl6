@@ -34,7 +34,7 @@ try:
     from agent.crawler import Crawler
     from agent.evasion import EvasionEngine, suggest_chain
     from agent.exploits import LogicExploitEngine
-    from agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer
+    from agent.oob import DELAY_PAYLOADS, BlindVerifier, DNSCallbackServer, OOBCallbackServer, build_dns_oob_payload
     from agent.pentest_advisor import PentestDQNAdvisor
     from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
@@ -48,7 +48,7 @@ except ImportError:
     from .agent.crawler import Crawler  # type: ignore
     from .agent.evasion import EvasionEngine, suggest_chain  # type: ignore
     from .agent.exploits import LogicExploitEngine  # type: ignore
-    from .agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer  # type: ignore
+    from .agent.oob import DELAY_PAYLOADS, BlindVerifier, DNSCallbackServer, OOBCallbackServer, build_dns_oob_payload  # type: ignore
     from .agent.pentest_advisor import PentestDQNAdvisor  # type: ignore
     from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
@@ -578,6 +578,7 @@ def execute_endpoint_test(
     oob_server: OOBCallbackServer | None = None,
     oob_timeout: float = 5.0,
     advisor_lock: threading.Lock | None = None,
+    dns_server: DNSCallbackServer | None = None,
 ) -> dict[str, Any]:
     endpoint = case["endpoint"]
     method = case["method"].upper()
@@ -822,6 +823,35 @@ def execute_endpoint_test(
             logger.warning("OOB probe failed on %s: %s", endpoint, exc)
             oob_result = {"token": token, "callback_url": callback, "hit": False, "error": str(exc)}
 
+    # DNS OOB: khi target chỉ phân giải tên miền (SSRF/XXE trigger lookup)
+    # mà không fetch HTTP. Cần domain có NS trỏ về listener (xem
+    # DNSCallbackServer); không có hạ tầng đó thì probe này không hit được.
+    dns_result: dict[str, Any] | None = None
+    if dns_server is not None and not bypassed and family.upper() in ("SSRF", "XXE") and not isinstance(dispatcher, DryRunDispatcher):
+        dns_token = dns_server.new_token(family.lower())
+        dns_name = dns_server.dns_name(dns_token)
+        dns_payload = build_dns_oob_payload(family, dns_name)
+        try:
+            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, dns_payload)
+            dispatcher.dispatch(
+                method=method,
+                path=t_path,
+                params=t_params,
+                json_data=t_json,
+                data=t_form,
+                bypass_detection_keywords=bypass_keywords,
+                files=t_files,
+            )
+            dns_hits = dns_server.wait_for_hit(dns_token, timeout=oob_timeout)
+            dns_result = {"token": dns_token, "dns_name": dns_name, "payload": dns_payload, "hit": bool(dns_hits), "hits": dns_hits}
+            if dns_hits:
+                bypassed = True
+                current_technique = "dns_oob_hit"
+                current_payload = dns_payload
+        except Exception as exc:
+            logger.warning("DNS OOB probe failed on %s: %s", endpoint, exc)
+            dns_result = {"token": dns_token, "dns_name": dns_name, "payload": dns_payload, "hit": False, "error": str(exc)}
+
     return {
         "endpoint": endpoint,
         "method": method,
@@ -838,6 +868,7 @@ def execute_endpoint_test(
         "poc_files": poc_files,
         "blind_verification": blind_verification,
         "oob": oob_result,
+        "dns_oob": dns_result,
     }
 
 
@@ -977,6 +1008,9 @@ def run_campaign(
     retries: int = 0,
     retry_backoff: float = 0.5,
     resume: str | None = None,
+    oob_dns_domain: str | None = None,
+    oob_dns_port: int = 53,
+    oob_dns_host: str = "0.0.0.0",
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -1050,6 +1084,17 @@ def run_campaign(
     if oob and not dry_run:
         oob_server = OOBCallbackServer()
         oob_server.start()
+
+    # DNS OOB (tùy chọn): cần domain có NS trỏ về listener; không có hạ
+    # tầng đó thì probe DNS không hit được (xem DNSCallbackServer).
+    dns_server: DNSCallbackServer | None = None
+    if oob_dns_domain and not dry_run:
+        try:
+            dns_server = DNSCallbackServer(host=oob_dns_host, port=oob_dns_port, domain=oob_dns_domain)
+            dns_server.start()
+        except Exception as exc:
+            logger.warning("Không khởi động được DNS OOB listener (%s:%d): %s — bỏ qua DNS OOB", oob_dns_host, oob_dns_port, exc)
+            dns_server = None
 
     engine = EvasionEngine(dispatcher=dispatcher, max_attempts=max_rounds)
     advisor: Any = None
@@ -1161,6 +1206,7 @@ def run_campaign(
             oob_server=oob_server,
             oob_timeout=oob_timeout,
             advisor_lock=advisor_lock,
+            dns_server=dns_server,
         )
 
     try:
@@ -1249,6 +1295,8 @@ def run_campaign(
         dispatcher.close()
         if oob_server is not None:
             oob_server.stop()
+        if dns_server is not None:
+            dns_server.stop()
 
     if resumed_from is not None and resume_full_cases:
         # Gộp kết quả cũ + mới theo đúng thứ tự case gốc, tính lại summary.
@@ -1300,6 +1348,7 @@ def run_campaign(
         "chain_length": chain_length,
         "blind": blind,
         "oob": oob,
+        "oob_dns": {"domain": oob_dns_domain, "port": oob_dns_port, "host": oob_dns_host} if oob_dns_domain else None,
         "logic_tests": logic_report,
         "payload_variants": payload_variants,
         "sqlmap": sqlmap_report,
@@ -1537,6 +1586,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Thời gian chờ hit callback OOB (giây) sau mỗi probe.",
     )
     parser.add_argument(
+        "--oob-dns-domain",
+        default=None,
+        help="Bật DNS OOB: domain dùng cho probe (vd oob.example.com) — CẦN NS record trỏ về máy chạy listener, nếu không probe không hit được.",
+    )
+    parser.add_argument(
+        "--oob-dns-port",
+        type=int,
+        default=53,
+        help="Cổng UDP của DNS OOB listener (53 cần quyền root/admin; test dùng cổng cao).",
+    )
+    parser.add_argument(
+        "--oob-dns-host",
+        default="0.0.0.0",
+        help="Địa chỉ bind của DNS OOB listener.",
+    )
+    parser.add_argument(
         "--logic",
         action="store_true",
         default=False,
@@ -1698,6 +1763,9 @@ def main(args: list[str] | None = None) -> int:
             blind_delay=parsed.blind_delay,
             oob=parsed.oob,
             oob_timeout=parsed.oob_timeout,
+            oob_dns_domain=parsed.oob_dns_domain,
+            oob_dns_port=parsed.oob_dns_port,
+            oob_dns_host=parsed.oob_dns_host,
             logic=parsed.logic,
             logic_tests=parsed.logic_tests,
             logic_token=parsed.logic_token,

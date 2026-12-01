@@ -1,6 +1,6 @@
 """Blind / Out-of-Band (OOB) verification for authorized lab targets.
 
-Hai cơ chế kiểm chứng mù, dùng khi response không phản ánh trực tiếp kết quả:
+Ba cơ chế kiểm chứng mù, dùng khi response không phản ánh trực tiếp kết quả:
 
 1. **Time-based blind**: gửi payload gây trễ phía server (``SLEEP``/``pg_sleep``)
    rồi so độ trễ với baseline lành. Nếu độ trễ quan sát ≈ độ trễ yêu cầu
@@ -9,14 +9,22 @@ Hai cơ chế kiểm chứng mù, dùng khi response không phản ánh trực t
    server mục tiêu khi payload chứa URL callback (điển hình: SSRF qua
    ``/books/fetch-cover/?url=<callback>``). Mỗi lần kiểm thử dùng token riêng
    để không lẫn hit giữa các case.
+3. **DNS OOB**: UDP listener ghi lại query DNS cho ``<token>.<domain>`` —
+   dùng khi target chỉ phân giải tên miền (SSRF/XXE trigger lookup) mà không
+   fetch HTTP. Xem ghi chú hạ tầng trong DNSCallbackServer: cần domain công
+   khai có NS trỏ về listener (hoặc lab resolver forward zone đó về listener);
+   trên localhost thuần thì không phân giải được nên chỉ test được bằng cách
+   gửi query trực tiếp tới listener.
 
-Chỉ dùng trong lab (bind 127.0.0.1, token ngẫu nhiên, tự tắt khi xong).
+Chỉ dùng trong lab (bind 127.0.0.1/0.0.0.0 theo cấu hình, token ngẫu nhiên, tự tắt khi xong).
 """
 
 from __future__ import annotations
 
 import logging
 import secrets
+import socket
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,6 +136,183 @@ class OOBCallbackServer:
 
     def callback_url(self, token: str) -> str:
         return f"{self.base_url}/{token}"
+
+    def hits(self, token: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._hits.get(token, []))
+
+    def wait_for_hit(self, token: str, timeout: float = 5.0) -> list[dict[str, Any]]:
+        """Poll tới khi có hit hoặc hết timeout; trả về danh sách hit (có thể rỗng)."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            found = self.hits(token)
+            if found:
+                return found
+            time.sleep(0.05)
+        return self.hits(token)
+
+
+def build_dns_oob_payload(family: str, dns_name: str) -> str:
+    """Gói tên miền DNS OOB thành payload theo họ tấn công.
+
+    SSRF: URL http://<dns_name>/ — target fetch URL → phân giải DNS.
+    XXE: thực thể ngoài trỏ tới http://<dns_name>/ — parser phân giải khi đọc.
+    Họ khác: trả về chính tên miền (dùng khi target tự lookup hostname).
+    """
+    if family.upper() == "XXE":
+        return f'<!ENTITY xxe SYSTEM "http://{dns_name}/">'
+    if family.upper() == "SSRF":
+        return f"http://{dns_name}/"
+    return dns_name
+
+
+class DNSCallbackServer:
+    """UDP DNS listener ghi lại query cho ``<token>.<domain>``.
+
+    GIỚI HẠN HẠ TẦNG — đọc trước khi dùng: để DNS OOB hoạt động thật, cần
+    một domain công khai mà NS record trỏ về máy chạy listener này (hoặc một
+    lab resolver được cấu hình forward zone đó về listener). Target phải phân
+    giải được ``<token>.<domain>`` về listener; trên localhost thuần hoặc
+    mạng không có NS delegation thì query không bao giờ tới được — code chỉ
+    cung cấp listener + builder, hạ tầng do người vận hành chuẩn bị. Port
+    mặc định 53 (cần quyền root/admin); test dùng cổng cao (vd 15353).
+
+    Token chỉ dùng ký tự hex (an toàn cho DNS label, tối đa 63 ký tự/label).
+    Server trả lời A record 127.0.0.1 để resolver không retry liên tục.
+    """
+
+    MAX_TOKENS = 200
+
+    def __init__(self, host: str = "0.0.0.0", port: int = 53, domain: str = "oob.pbl6.lab") -> None:
+        self.host = host
+        self._requested_port = port
+        self.domain = domain.rstrip(".").lower()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[dict[str, Any]]] = {}
+
+    # -- vòng đời ---------------------------------------------------------
+    def start(self) -> str:
+        """Khởi động listener UDP và trả về domain dùng cho probe."""
+        if self._sock is not None:
+            return self.domain
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.host, self._requested_port))
+        sock.settimeout(0.2)
+        self._sock = sock
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        logger.info("DNS OOB listener on %s:%d domain=%s", self.host, self.port, self.domain)
+        return self.domain
+
+    def stop(self) -> None:
+        """Dừng listener (idempotent)."""
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    @property
+    def port(self) -> int:
+        if self._sock is not None:
+            return self._sock.getsockname()[1]
+        return self._requested_port
+
+    @property
+    def is_running(self) -> bool:
+        return self._sock is not None
+
+    # -- xử lý query ------------------------------------------------------
+    def _serve(self) -> None:
+        sock = self._sock
+        while sock is not None and not self._stop.is_set():
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(data, addr, sock)
+            except Exception as exc:  # noqa: BLE001 - listener không được chết vì 1 gói lỗi
+                logger.debug("DNS OOB: bỏ qua gói lỗi: %s", exc)
+
+    def _handle(self, data: bytes, addr: tuple[str, int], sock: socket.socket) -> None:
+        if len(data) < 12:
+            return
+        txid, _flags, qdcount = struct.unpack(">HHH", data[:6])
+        if qdcount < 1:
+            return
+        qname, offset = self._read_name(data, 12)
+        if qname is None or offset + 4 > len(data):
+            return
+        qtype, _qclass = struct.unpack(">HH", data[offset:offset + 4])
+        token = self._extract_token(qname)
+        if token is not None:
+            hit = {
+                "token": token,
+                "qname": qname,
+                "qtype": qtype,
+                "time": time.time(),
+                "client": addr[0],
+            }
+            with self._lock:
+                self._hits.setdefault(token, []).append(hit)
+                while len(self._hits) > self.MAX_TOKENS:
+                    self._hits.pop(next(iter(self._hits)))
+            logger.info("DNS OOB hit: token=%s qname=%s", token, qname)
+        # Trả lời: echo question + 1 A record 127.0.0.1 (pointer 0xC00C).
+        question = data[12:offset + 4]
+        header = struct.pack(">HHHHHH", txid, 0x8180, 1, 1, 0, 0)
+        answer = struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("127.0.0.1")
+        sock.sendto(header + question + answer, addr)
+
+    @staticmethod
+    def _read_name(data: bytes, offset: int) -> tuple[str | None, int]:
+        """Đọc qname dạng label (không hỗ trợ compression ở question)."""
+        labels: list[str] = []
+        pos = offset
+        while pos < len(data):
+            length = data[pos]
+            if length == 0:
+                return ".".join(labels), pos + 1
+            if length & 0xC0:
+                return None, pos
+            pos += 1
+            if pos + length > len(data):
+                return None, pos
+            labels.append(data[pos:pos + length].decode("utf-8", errors="replace"))
+            pos += length
+        return None, pos
+
+    def _extract_token(self, qname: str) -> str | None:
+        """Token = phần trước domain (vd abc123.oob.pbl6.lab → abc123)."""
+        name = qname.rstrip(".").lower()
+        suffix = "." + self.domain
+        if not name.endswith(suffix):
+            return None
+        token = name[: -len(suffix)]
+        return token or None
+
+    # -- token & hit ------------------------------------------------------
+    def new_token(self, label: str = "") -> str:
+        """Sinh token hex an toàn cho DNS label."""
+        safe_label = "".join(ch for ch in label.lower() if ch.isalnum() or ch == "-")
+        suffix = secrets.token_hex(6)
+        return f"{safe_label}-{suffix}" if safe_label else suffix
+
+    def dns_name(self, token: str) -> str:
+        return f"{token}.{self.domain}"
 
     def hits(self, token: str) -> list[dict[str, Any]]:
         with self._lock:
