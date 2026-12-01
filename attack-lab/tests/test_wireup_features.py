@@ -269,6 +269,8 @@ def test_oob_probe_wired_into_runner_flow() -> None:
         assert len(res["oob"]["hits"]) == 1
         assert res["success"] is True
         assert res["winning_technique"] == "oob_callback_hit"
+        # final_payload phải là URL callback thắng, không phải payload bị chặn.
+        assert res["final_payload"] == res["oob"]["callback_url"]
     finally:
         server.stop()
 

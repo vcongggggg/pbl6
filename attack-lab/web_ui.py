@@ -13,6 +13,7 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import ipaddress
 import json
 import logging
@@ -20,6 +21,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -53,6 +55,22 @@ _EVASION_ENGINE = EvasionEngine()
 _CAPTURE_STORE = TrafficCaptureStore()
 _STEALTH_RNG = random.Random()
 _OOB_SERVER: OOBCallbackServer | None = None
+_OOB_LOCK = threading.Lock()
+
+
+def _stop_oob_server() -> None:
+    """Dừng OOB callback server khi console tắt (hook atexit)."""
+    global _OOB_SERVER
+    with _OOB_LOCK:
+        if _OOB_SERVER is not None:
+            try:
+                _OOB_SERVER.stop()
+            except Exception:
+                pass
+            _OOB_SERVER = None
+
+
+atexit.register(_stop_oob_server)
 
 
 def _next_stealth_headers(rotate_ua: bool, xff_rotate: bool) -> dict[str, str]:
@@ -607,28 +625,28 @@ async def attack_stream(
                                 if best_spec.transformation in avail_techs:
                                     selected_tech = best_spec.transformation
 
-                        current_payload, current_tech = _EVASION_ENGINE.mutate(
-                            payload=baseline_payload,
-                            family=family,
-                            technique=selected_tech,
-                            used_techniques=used_techs,
-                        )
-                        if selected_tech is None:
-                            current_action = f"mutate_{current_tech}"
-
                         # Chaining: chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật
                         # đơn) thì ghép chuỗi thay cho đột biến đơn lẻ tiếp.
-                        if chain == "auto" and not chain_attempted:
-                            chain_techs = suggest_chain(family, 3)
-                            unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
-                            if chain_techs and (consecutive_blocks >= 2 or not unused_singles):
-                                current_payload, current_tech = _EVASION_ENGINE.mutate_chained(
-                                    payload=baseline_payload,
-                                    family=family,
-                                    techniques=chain_techs,
-                                )
-                                current_action = f"mutate_chain_{current_tech}"
-                                chain_attempted = True
+                        # Tính trước để khỏi gọi mutate() rồi vứt kết quả.
+                        chain_techs = suggest_chain(family, 3) if chain == "auto" and not chain_attempted else []
+                        unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
+                        if chain_techs and (consecutive_blocks >= 2 or not unused_singles):
+                            current_payload, current_tech = _EVASION_ENGINE.mutate_chained(
+                                payload=baseline_payload,
+                                family=family,
+                                techniques=chain_techs,
+                            )
+                            current_action = f"mutate_chain_{current_tech}"
+                            chain_attempted = True
+                        else:
+                            current_payload, current_tech = _EVASION_ENGINE.mutate(
+                                payload=baseline_payload,
+                                family=family,
+                                technique=selected_tech,
+                                used_techniques=used_techs,
+                            )
+                            if selected_tech is None:
+                                current_action = f"mutate_{current_tech}"
 
                     used_techs.append(current_tech)
 
@@ -788,9 +806,10 @@ async def attack_stream(
                 if oob and not case_bypassed and family.upper() == "SSRF":
                     try:
                         global _OOB_SERVER
-                        if _OOB_SERVER is None:
-                            _OOB_SERVER = OOBCallbackServer()
-                            _OOB_SERVER.start()
+                        with _OOB_LOCK:
+                            if _OOB_SERVER is None:
+                                _OOB_SERVER = OOBCallbackServer()
+                                _OOB_SERVER.start()
                         token = _OOB_SERVER.new_token("ssrf")
                         callback = _OOB_SERVER.callback_url(token)
                         o_m, o_u, o_p, o_j, o_f = _build_http_request_parts(target, case, callback)
@@ -842,6 +861,9 @@ class LogicRunRequest(BaseModel):
     token: str | None = Field(default=None, max_length=4096)
     concurrency: int = Field(default=10, ge=1, le=50)
     json_data: dict[str, Any] | None = Field(default=None)
+    # Tiền tố proxy của WAF Gateway (mặc định "/api/proxy"): logic probe phải
+    # đi qua gateway như luồng tấn công chính. Bắn thẳng API gốc thì gửi "".
+    proxy_prefix: str = Field(default="/api/proxy", max_length=64)
 
 
 @app.post("/api/logic/run")
@@ -852,7 +874,7 @@ async def run_logic(req: LogicRunRequest) -> dict[str, Any]:
     LogicExploitEngine). Trả về report có từng variant + finding.
     """
     target = validate_http_url(req.target_url)
-    engine = LogicExploitEngine(base_url=target, timeout=6.0)
+    engine = LogicExploitEngine(base_url=target, timeout=6.0, proxy_prefix=req.proxy_prefix)
     report = await engine.run_logic_suite(
         [{"endpoint": req.endpoint, "method": req.method, "json_data": req.json_data or {}}],
         tests=tuple(req.tests),
@@ -1009,6 +1031,12 @@ _CONSOLES_HTML = """<!doctype html>
       <label>Logic &amp; nghiệp vụ</label>
       <div style="display:flex;gap:6px">
         <input id="logic_endpoint" value="/api/v1/vulnerable/users/list/" title="Endpoint kiểm thử logic" />
+        <select id="logic_method" title="HTTP method cho kiểm thử logic (csrf/race/price/mass chỉ chạy trên POST/PUT/PATCH)" style="width:auto">
+          <option value="GET">GET</option>
+          <option value="POST">POST</option>
+          <option value="PUT">PUT</option>
+          <option value="PATCH">PATCH</option>
+        </select>
         <button id="btn-logic" class="btn-recon btn-sm" style="white-space:nowrap">Run Logic</button>
       </div>
     </div>
@@ -1294,6 +1322,16 @@ _CONSOLES_HTML = """<!doctype html>
         document.getElementById("probe-rows").appendChild(tr);
         showDetail(p.round);
       });
+      es.addEventListener("blind", (ev) => {
+        const d = JSON.parse(ev.data);
+        const line = `Blind ${d.family} ${d.endpoint}: ${d.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${d.baseline_ms} ms, delay ${d.delay_s}s)`;
+        document.getElementById("inspector").innerHTML = `<div><b>Time-based blind</b></div><pre>${esc(line)}</pre>`;
+      });
+      es.addEventListener("oob", (ev) => {
+        const d = JSON.parse(ev.data);
+        const line = `OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.callback_url : "no hit"}`;
+        document.getElementById("inspector").innerHTML = `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
+      });
       es.addEventListener("done", (ev) => {
         try { window.__evalSummary = JSON.parse(ev.data); } catch {}
         document.getElementById("run-state").textContent = "Completed";
@@ -1311,13 +1349,14 @@ _CONSOLES_HTML = """<!doctype html>
     document.getElementById("btn-logic").onclick = async () => {
       const target_url = document.getElementById("target_url").value.trim();
       const endpoint = document.getElementById("logic_endpoint").value.trim() || "/api/v1/vulnerable/users/list/";
+      const method = document.getElementById("logic_method").value || "GET";
       const runState = document.getElementById("run-state");
       runState.textContent = "Running logic tests...";
       try {
         const res = await fetch("/api/logic/run", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, endpoint, method: "GET", tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
+          body: JSON.stringify({target_url, endpoint, method, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
         });
         const rawText = await res.text();
         let d = {};
@@ -1394,7 +1433,7 @@ _CONSOLES_HTML = """<!doctype html>
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " |"),
       ];
-      const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\n```sh\n" + r.poc_curl + "\n```");
+      const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\\n```sh\\n" + r.poc_curl + "\\n```");
       if (pocLines.length) lines.push("", "## Proof-of-Concept (curl)", "", ...pocLines);
       downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");
     };

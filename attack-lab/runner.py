@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -507,10 +508,13 @@ def _save_poc_files(
     )
     artifacts_dir = _RUNNER_DIR / "artifacts"
     stamp = int(datetime.now(timezone.utc).timestamp())
+    # Hậu tố ngẫu nhiên: cùng family có nhiều bypass trong cùng 1 giây sẽ
+    # ghi đè lẫn nhau nếu chỉ dùng timestamp (giây nguyên).
+    suffix = secrets.token_hex(3)
     try:
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-        py_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}.py"
-        sh_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}.sh"
+        py_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}_{suffix}.py"
+        sh_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}_{suffix}.sh"
         py_filename.write_text(python_script, encoding="utf-8")
         sh_filename.write_text(curl_command + "\n", encoding="utf-8")
         logger.info("Saved reproduction script to: %s and %s", py_filename, sh_filename)
@@ -686,7 +690,11 @@ def execute_endpoint_test(
         and not isinstance(dispatcher, DryRunDispatcher)
     ):
         def _measure(payload: str | None) -> float:
-            probe_payload = baseline_payload if payload is None else payload
+            # Baseline (payload is None) phải là request LÀNH, không phải
+            # payload tấn công gốc: payload gốc bị WAF chặn ngay (~1ms) nên
+            # mốc baseline_ms sẽ thấp giả tạo. Khớp với web_ui.
+            benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
+            probe_payload = benign_payload if payload is None else payload
             t_path, t_params, t_json, t_form = _request_parts_for_payload(case, probe_payload)
             res = dispatcher.dispatch(
                 method=method,
@@ -706,6 +714,7 @@ def execute_endpoint_test(
                 if last_attempts:
                     win_payload = last_attempts[-1]["payload"]
                     current_technique = f"blind_time_based:{win_payload[:40]}"
+                    current_payload = win_payload
                     win_path, _, _, _ = _request_parts_for_payload(case, win_payload)
                     poc_files = _save_poc_files(
                         method=method,
@@ -739,6 +748,7 @@ def execute_endpoint_test(
             if hits:
                 bypassed = True
                 current_technique = "oob_callback_hit"
+                current_payload = callback
                 oob_path, _, _, _ = _request_parts_for_payload(case, callback)
                 poc_files = _save_poc_files(
                     method=method,
@@ -883,74 +893,81 @@ def run_campaign(
     all_latencies: list[float] = []
     all_threat_scores: list[float] = []
 
-    for case in test_cases:
-        res = execute_endpoint_test(
-            case=case,
-            dispatcher=dispatcher,
-            engine=engine,
-            advisor=advisor,
-            mode=mode,
-            max_rounds=max_rounds,
-            chain_mode=chain_mode,
-            chain_length=chain_length,
-            blind_verifier=blind_verifier,
-            oob_server=oob_server,
-            oob_timeout=oob_timeout,
-        )
-        results.append(res)
-
-        total_requests += len(res["rounds"])
-        for r in res["rounds"]:
-            if r["is_blocked"]:
-                blocked_count += 1
-            if r.get("latency_ms") is not None:
-                all_latencies.append(r["latency_ms"])
-            if r.get("threat_score") is not None:
-                all_threat_scores.append(float(r["threat_score"]))
-
-        if res["success"]:
-            bypass_count += 1
-
-    dispatcher.close()
-
-    # Kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment) trên các
-    # endpoint thật từ attack surface — chạy sau vòng đột biến chính.
-    logic_report: dict[str, Any] | None = None
-    if logic and not dry_run:
-        try:
-            logic_engine = LogicExploitEngine(base_url=target, timeout=6.0)
-            # Dedupe theo (method, endpoint): cùng endpoint xuất hiện ở nhiều
-            # case (nhiều family) thì chỉ kiểm thử logic một lần.
-            seen_targets: set[tuple[str, str]] = set()
-            logic_targets: list[dict[str, Any]] = []
-            for c in test_cases:
-                key = (str(c.get("method", "GET")).upper(), str(c.get("endpoint", "/")))
-                if key in seen_targets:
-                    continue
-                seen_targets.add(key)
-                logic_targets.append(
-                    {
-                        "endpoint": key[1],
-                        "method": key[0],
-                        "json_data": c.get("extra_fields", {}) or {},
-                    }
-                )
-            wanted_tests = (
-                tuple(t.strip() for t in logic_tests.split(",")) if isinstance(logic_tests, str) else tuple(logic_tests)
+    try:
+        for case in test_cases:
+            res = execute_endpoint_test(
+                case=case,
+                dispatcher=dispatcher,
+                engine=engine,
+                advisor=advisor,
+                mode=mode,
+                max_rounds=max_rounds,
+                chain_mode=chain_mode,
+                chain_length=chain_length,
+                blind_verifier=blind_verifier,
+                oob_server=oob_server,
+                oob_timeout=oob_timeout,
             )
-            logic_report = asyncio.run(
-                logic_engine.run_logic_suite(
-                    logic_targets,
-                    tests=wanted_tests,
-                    token=logic_token,
-                    concurrency=logic_concurrency,
+            results.append(res)
+
+            total_requests += len(res["rounds"])
+            for r in res["rounds"]:
+                if r["is_blocked"]:
+                    blocked_count += 1
+                if r.get("latency_ms") is not None:
+                    all_latencies.append(r["latency_ms"])
+                if r.get("threat_score") is not None:
+                    all_threat_scores.append(float(r["threat_score"]))
+
+            if res["success"]:
+                bypass_count += 1
+
+        # Kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment) trên các
+        # endpoint thật từ attack surface — chạy sau vòng đột biến chính.
+        logic_report: dict[str, Any] | None = None
+        if logic and not dry_run:
+            try:
+                # Dùng cùng proxy_prefix với dispatcher chính: logic probe phải đi
+                # qua WAF Gateway (/api/proxy) như mọi request khác, nếu không
+                # gateway trả 404 và kết luận logic vô nghĩa.
+                logic_engine = LogicExploitEngine(
+                    base_url=target, timeout=6.0,
+                    proxy_prefix=getattr(dispatcher, "proxy_prefix", "") or "",
                 )
-            )
-        except Exception as exc:
-            logger.warning("Logic suite failed: %s", exc)
-            logic_report = {"error": str(exc)}
-    if oob_server is not None:
-        oob_server.stop()
+                # Dedupe theo (method, endpoint): cùng endpoint xuất hiện ở nhiều
+                # case (nhiều family) thì chỉ kiểm thử logic một lần.
+                seen_targets: set[tuple[str, str]] = set()
+                logic_targets: list[dict[str, Any]] = []
+                for c in test_cases:
+                    key = (str(c.get("method", "GET")).upper(), str(c.get("endpoint", "/")))
+                    if key in seen_targets:
+                        continue
+                    seen_targets.add(key)
+                    logic_targets.append(
+                        {
+                            "endpoint": key[1],
+                            "method": key[0],
+                            "json_data": c.get("extra_fields", {}) or {},
+                        }
+                    )
+                wanted_tests = (
+                    tuple(t.strip() for t in logic_tests.split(",")) if isinstance(logic_tests, str) else tuple(logic_tests)
+                )
+                logic_report = asyncio.run(
+                    logic_engine.run_logic_suite(
+                        logic_targets,
+                        tests=wanted_tests,
+                        token=logic_token,
+                        concurrency=logic_concurrency,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Logic suite failed: %s", exc)
+                logic_report = {"error": str(exc)}
+    finally:
+        dispatcher.close()
+        if oob_server is not None:
+            oob_server.stop()
 
     total_endpoints = len(results)
     bypass_rate_pct = round((bypass_count / total_endpoints * 100.0), 2) if total_endpoints > 0 else 0.0

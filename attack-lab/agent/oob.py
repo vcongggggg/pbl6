@@ -29,6 +29,12 @@ logger = logging.getLogger("attack_lab.agent.oob")
 class OOBCallbackServer:
     """HTTP server nhỏ ghi lại mọi request chạm vào URL callback có token."""
 
+    # Giới hạn bộ nhớ: chỉ giữ 200 token gần nhất (dict giữ thứ tự chèn).
+    MAX_TOKENS = 200
+    # Giới hạn đọc body một request: header độc hại không được ép server đọc
+    # vô hạn; body lưu trữ vẫn chỉ giữ 500 ký tự đầu (xem _record).
+    MAX_BODY_READ = 65536
+
     def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
         self.host = host
         self._requested_port = port
@@ -48,7 +54,13 @@ class OOBCallbackServer:
             def _record(self) -> None:
                 parsed = urlparse(self.path)
                 token = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                # Giới hạn đọc trước khi lưu: header độc hại không được ép
+                # server đọc vô hạn; body lưu trữ vẫn chỉ giữ 500 ký tự đầu.
+                length = max(0, min(length, server.MAX_BODY_READ))
                 body = self.rfile.read(length) if length > 0 else b""
                 hit = {
                     "token": token,
@@ -61,6 +73,8 @@ class OOBCallbackServer:
                 }
                 with server._lock:
                     server._hits.setdefault(token, []).append(hit)
+                    while len(server._hits) > server.MAX_TOKENS:
+                        server._hits.pop(next(iter(server._hits)))
                 logger.info("OOB callback hit: token=%s method=%s", token, self.command)
 
             def do_GET(self) -> None:  # noqa: N802
@@ -107,7 +121,10 @@ class OOBCallbackServer:
 
     def new_token(self, label: str = "") -> str:
         """Sinh token riêng cho một lần kiểm thử (gắn vào URL callback)."""
-        return f"{label}-{secrets.token_urlsafe(8)}" if label else secrets.token_urlsafe(12)
+        # Nhãn chỉ giữ ký tự an toàn cho URL path: "/" trong nhãn sẽ làm
+        # _record tách path sai và hit không bao giờ khớp token.
+        safe_label = "".join(ch for ch in label if ch.isalnum() or ch in "-_")
+        return f"{safe_label}-{secrets.token_urlsafe(8)}" if safe_label else secrets.token_urlsafe(12)
 
     def callback_url(self, token: str) -> str:
         return f"{self.base_url}/{token}"

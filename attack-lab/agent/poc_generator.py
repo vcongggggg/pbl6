@@ -39,7 +39,9 @@ class PoCGenerator:
         for key, value in req_headers.items():
             parts += ["-H", shlex.quote(f"{key}: {value}")]
 
-        if request_type == "query":
+        if request_type not in ("form", "json", "path"):
+            # query (mặc định): payload đi qua --data-urlencode; request_type
+            # lạ cũng về nhánh này thay vì lặp lại cùng code ở else.
             parts.append("-G")
             parts.append(shlex.quote(url))
             if param_name:
@@ -66,13 +68,6 @@ class PoCGenerator:
             if extras:
                 parts += ["-H", shlex.quote("Content-Type: application/json")]
                 parts += ["--data", shlex.quote(json.dumps(extras, ensure_ascii=False))]
-        else:
-            parts.append("-G")
-            parts.append(shlex.quote(url))
-            if param_name:
-                parts += ["--data-urlencode", shlex.quote(f"{param_name}={payload}")]
-            for key, value in extras.items():
-                parts += ["--data-urlencode", shlex.quote(f"{key}={value}")]
         return " ".join(parts)
 
     @staticmethod
