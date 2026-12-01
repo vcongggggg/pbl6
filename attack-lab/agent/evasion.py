@@ -338,6 +338,22 @@ def chain_mutations(payload: str, family: str, techniques: list[str]) -> tuple[s
     return current, "+".join(applied_names) if applied_names else "none"
 
 
+def suggest_chain(family: str, length: int = 3) -> list[str]:
+    """Gợi ý chuỗi kỹ thuật cho một lần mutate_chained.
+
+    Lấy tối đa ``length`` kỹ thuật đầu tiên theo đúng thứ tự catalog (xác định,
+    lặp lại được). Cố tình KHÔNG loại kỹ thuật đã thử đơn lẻ: một kỹ thuật
+    thất bại khi đứng một mình vẫn có thể góp phần bypass khi ghép chuỗi
+    (vd: inline_comment + double_url_encode). Trả về [] khi họ không có
+    kỹ thuật nào hoặc ``length`` <= 0.
+    """
+    canonical_family = family.upper()
+    cat = TAMPER_CATALOG.get(canonical_family, {})
+    if not cat or length <= 0:
+        return []
+    return list(cat)[:length]
+
+
 class EvasionEngine:
     """Adaptive Evasion Engine orchestrating mutation rounds against the WAF."""
 

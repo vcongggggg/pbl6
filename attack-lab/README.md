@@ -178,6 +178,16 @@ print(f"Threat Score trung bình: {summary['avg_threat_score']} / 100")
 - **Thang đo Threat Score:** Tuân thủ quy tắc chuẩn toàn hệ thống `0 - 100` (theo `AGENTS.md`).
 - **Telemetry mỗi vòng (Round Telemetry):** `round`, `technique`, `payload`, `status_code`, `is_blocked`, `threat_score`, `latency_ms`, `confirmed_bypass`.
 
+### 5. Tính năng đã nối vào luồng chạy chính (runner + web console)
+
+- **Ghép chuỗi biến đổi (Chaining):** `EvasionEngine.mutate_chained()` / `chain_mutations()` đã nối vào `runner.py` (`execute_endpoint_test`) và `web_ui.py` (`/api/attack/stream`). Mặc định `auto`: khi bị chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật đơn) thì thử chuỗi 3 kỹ thuật đầu catalog (vd: `inline_comment+case_randomize+double_url_encode`); kỹ thuật thắng ghi dạng `a+b+c` trong report. Tắt bằng `--chain off` / chọn `Off` trên console.
+- **Stealth (xoay UA / jitter / XFF):** `HttpDispatcher` nhận `rotate_ua` (xoay User-Agent từ pool trình duyệt thật, seed được để lặp lại), `jitter=(min, max)` giây (trễ ngẫu nhiên trước mỗi request), `xff_rotate` (xoay header `X-Forwarded-For` bằng IP riêng ngẫu nhiên, chỉ lab). UA thực tế đã gửi ghi trong `DispatchResult.user_agent` và round telemetry. CLI: `--rotate-ua --jitter-ms 50-300 --xff-rotate`; console: checkbox Xoay User-Agent / X-Forwarded-For + ô Jitter.
+- **Kiểm chứng mù / ngoại băng (Blind / OOB):** module mới `agent/oob.py`.
+  - Time-based blind: `BlindVerifier` đo latency baseline (trung vị) rồi gửi payload `SLEEP`/`pg_sleep`, kết luận bằng `time_based_verdict()` (ngưỡng `delay - margin`). CLI `--blind --blind-delay 2`; console checkbox Time-based blind. Kết quả vào `result["blind_verification"]` + event SSE `blind`.
+  - OOB: `OOBCallbackServer` (HTTP server nhỏ trên 127.0.0.1, token riêng mỗi case) + probe SSRF qua `/books/fetch-cover/?url=<callback>`; hit được poll tối đa `--oob-timeout` giây. CLI `--oob`; console checkbox OOB callback. Kết quả vào `result["oob"]` + event SSE `oob`.
+- **Xác thực & Logic nghiệp vụ:** `LogicExploitEngine` mở rộng thêm `test_jwt` (no-token / sai chữ ký / `alg=none` / hết hạn, đối chiếu baseline), `test_csrf`, `test_price_manipulation` (echo giá giả = server tôn trọng giá client), `test_mass_assignment` (leo thang `is_staff`/`role`), cộng `run_race_condition` đã có; gom lại bằng `run_logic_suite()`. CLI: `--logic --logic-tests jwt,csrf,race,price,mass_assignment --logic-token <jwt> --logic-concurrency 10` (kết quả vào `report["logic_tests"]`); console: `POST /api/logic/run` + nút Run Logic.
+- **PoC curl:** `PoCGenerator.generate_curl_command()` (quoting `shlex`, khớp ngữ nghĩa bản Python cho cả 4 request_type). Khi bypass, runner lưu cả `poc_<family>_<ts>.py` và `poc_<family>_<ts>.sh` vào `artifacts/`; console đính `poc_curl` vào event SSE `probe`, hiển thị trong inspector và xuất kèm trong báo cáo Markdown (mục Proof-of-Concept).
+
 ---
 
 ## Nguyên tắc an toàn:

@@ -9,6 +9,7 @@ in-house PyTorch DQN evasion agent, and semantic tamper mutations.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import logging
@@ -27,23 +28,27 @@ for _p in [str(_REPO_ROOT), str(_RUNNER_DIR)]:
         sys.path.insert(0, _p)
 
 try:
-    from agent.evasion import EvasionEngine
+    from agent.evasion import EvasionEngine, suggest_chain
+    from agent.exploits import LogicExploitEngine
+    from agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer
     from agent.pentest_advisor import PentestDQNAdvisor
+    from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
     from agent.synthesizer import OpenAPIPayloadSynthesizer
     from agent.tools import DispatchResult, HttpDispatcher
-    from agent.poc_generator import PoCGenerator
-    from environment.actions import ACTIONS, get_action
+    from environment.actions import ACTIONS
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
     # Direct fallback imports if executed inside attack-lab directory
-    from .agent.evasion import EvasionEngine  # type: ignore
+    from .agent.evasion import EvasionEngine, suggest_chain  # type: ignore
+    from .agent.exploits import LogicExploitEngine  # type: ignore
+    from .agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer  # type: ignore
     from .agent.pentest_advisor import PentestDQNAdvisor  # type: ignore
+    from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
     from .agent.tools import DispatchResult, HttpDispatcher  # type: ignore
-    from .agent.poc_generator import PoCGenerator  # type: ignore
-    from .environment.actions import ACTIONS, get_action  # type: ignore
+    from .environment.actions import ACTIONS  # type: ignore
     from .environment.pentest_env import (  # type: ignore
         encode_pentest_state_64d,
         get_valid_actions_for_case,
@@ -409,6 +414,112 @@ def filter_test_cases(campaign: str, test_cases: list[dict[str, Any]] | None = N
     return filtered
 
 
+def _request_parts_for_payload(
+    case: dict[str, Any],
+    payload: str,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Build (target_path, params, json_data, form_data) cho một payload.
+
+    Dùng chung cho vòng đột biến chính, kiểm chứng blind và probe OOB để mọi
+    đường gửi payload đi qua cùng một cách đóng gói theo request_type.
+    """
+    endpoint = case["endpoint"]
+    param_name = case["param_name"]
+    request_type = case.get("request_type", "query")
+    extra_fields = case.get("extra_fields", {})
+    params: dict[str, Any] | None = None
+    json_data: dict[str, Any] | None = None
+    form_data: dict[str, Any] | None = None
+    target_path = endpoint
+
+    if request_type == "query":
+        params = {}
+        if param_name:
+            params[param_name] = payload
+        if extra_fields:
+            params.update(extra_fields)
+        if not params:
+            params = None
+    elif request_type == "form":  # [Thêm mới] Xử lý form-urlencoded
+        form_data = {}
+        if param_name:
+            form_data[param_name] = payload
+        if extra_fields:
+            form_data.update(extra_fields)
+        if not form_data:
+            form_data = None
+    elif request_type == "path":
+        placeholder = f"{{{param_name}}}"
+        if placeholder in target_path:
+            target_path = target_path.replace(placeholder, str(payload))
+        elif "{" in target_path and "}" in target_path:
+            import re
+            target_path = re.sub(r"\{[^}]+\}", str(payload), target_path)
+        if extra_fields:
+            json_data = dict(extra_fields)
+    else:
+        json_data = {}
+        if param_name:
+            json_data[param_name] = payload
+        if extra_fields:
+            json_data.update(extra_fields)
+        if not json_data:
+            json_data = None
+    return target_path, params, json_data, form_data
+
+
+def _save_poc_files(
+    method: str,
+    target_path: str,
+    payload: str,
+    param_name: str,
+    request_type: str,
+    extra_fields: dict[str, Any],
+    family: str,
+    dispatcher: Any,
+) -> list[str]:
+    """Lưu cặp PoC (.py httpx + .sh curl) cho một payload bypass đã xác nhận.
+
+    Bỏ qua trong pytest và với DryRunDispatcher (không có HTTP thật).
+    Trả về danh sách file đã lưu (rỗng nếu bỏ qua/lỗi).
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") or isinstance(dispatcher, DryRunDispatcher):
+        return []
+    base = str(getattr(dispatcher, "base_url", "http://localhost:8000")).rstrip("/")
+    prefix = str(getattr(dispatcher, "proxy_prefix", "") or "").strip("/")
+    norm_path = target_path.lstrip("/")
+    full_target_url = f"{base}/{prefix}/{norm_path}" if prefix else f"{base}/{norm_path}"
+    python_script = PoCGenerator.generate_python_script(
+        method=method,
+        url=full_target_url,
+        payload=payload,
+        param_name=param_name,
+        request_type=request_type,
+        extra_fields=extra_fields,
+    )
+    curl_command = PoCGenerator.generate_curl_command(
+        method=method,
+        url=full_target_url,
+        payload=payload,
+        param_name=param_name,
+        request_type=request_type,
+        extra_fields=extra_fields,
+    )
+    artifacts_dir = _RUNNER_DIR / "artifacts"
+    stamp = int(datetime.now(timezone.utc).timestamp())
+    try:
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        py_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}.py"
+        sh_filename = artifacts_dir / f"poc_{family.lower()}_{stamp}.sh"
+        py_filename.write_text(python_script, encoding="utf-8")
+        sh_filename.write_text(curl_command + "\n", encoding="utf-8")
+        logger.info("Saved reproduction script to: %s and %s", py_filename, sh_filename)
+        return [str(py_filename), str(sh_filename)]
+    except Exception as e:
+        logger.warning("Failed to write reproduction script: %s", e)
+        return []
+
+
 def execute_endpoint_test(
     case: dict[str, Any],
     dispatcher: Any,
@@ -416,6 +527,11 @@ def execute_endpoint_test(
     advisor: DQNEvasionAdvisor | None,
     mode: str,
     max_rounds: int,
+    chain_mode: str = "auto",
+    chain_length: int = 3,
+    blind_verifier: BlindVerifier | None = None,
+    oob_server: OOBCallbackServer | None = None,
+    oob_timeout: float = 5.0,
 ) -> dict[str, Any]:
     endpoint = case["endpoint"]
     method = case["method"].upper()
@@ -432,48 +548,14 @@ def execute_endpoint_test(
     current_technique = "baseline_probe"
     bypassed = False
     final_threat_score: float | None = None
+    poc_files: list[str] = []
+    chain_attempted = False
+    consecutive_blocks = 0
 
     effective_rounds = 1 if mode == "replay" else max_rounds
 
     for attempt in range(1, effective_rounds + 1):
-        params = None
-        json_data = None
-        form_data = None
-        target_path = endpoint
-
-        if request_type == "query":
-            params = {}
-            if param_name:
-                params[param_name] = current_payload
-            if extra_fields:
-                params.update(extra_fields)
-            if not params:
-                params = None
-        elif request_type == "form":  # [Thêm mới] Xử lý form-urlencoded
-            form_data = {}
-            if param_name:
-                form_data[param_name] = current_payload
-            if extra_fields:
-                form_data.update(extra_fields)
-            if not form_data:
-                form_data = None
-        elif request_type == "path":
-            placeholder = f"{{{param_name}}}"
-            if placeholder in target_path:
-                target_path = target_path.replace(placeholder, str(current_payload))
-            elif "{" in target_path and "}" in target_path:
-                import re
-                target_path = re.sub(r"\{[^}]+\}", str(current_payload), target_path)
-            if extra_fields:
-                json_data = dict(extra_fields)
-        else:
-            json_data = {}
-            if param_name:
-                json_data[param_name] = current_payload
-            if extra_fields:
-                json_data.update(extra_fields)
-            if not json_data:
-                json_data = None
+        target_path, params, json_data, form_data = _request_parts_for_payload(case, current_payload)
 
         try:
             dispatch_res = dispatcher.dispatch(
@@ -506,38 +588,32 @@ def execute_endpoint_test(
             "latency_ms": dispatch_res.latency_ms,
             "confirmed_bypass": dispatch_res.confirmed_bypass,
             "error_message": dispatch_res.error_message,
+            "user_agent": getattr(dispatch_res, "user_agent", None),
         }
         rounds_telemetry.append(round_info)
         used_techniques.append(current_technique)
 
         if dispatch_res.confirmed_bypass or (200 <= dispatch_res.status_code < 300 and not dispatch_res.is_blocked):
             bypassed = True
-
-            if not os.environ.get("PYTEST_CURRENT_TEST") and not isinstance(dispatcher, DryRunDispatcher):
-                base = str(getattr(dispatcher, "base_url", "http://localhost:8000")).rstrip("/")
-                prefix = str(getattr(dispatcher, "proxy_prefix", "") or "").strip("/")
-                norm_path = target_path.lstrip("/")
-                full_target_url = f"{base}/{prefix}/{norm_path}" if prefix else f"{base}/{norm_path}"
-                python_script = PoCGenerator.generate_python_script(
-                    method=method,
-                    url=full_target_url,
-                    payload=current_payload,
-                    param_name=param_name,
-                    request_type=request_type,
-                    extra_fields=extra_fields,
-                )
-                artifacts_dir = _RUNNER_DIR / "artifacts"
-                poc_filename = artifacts_dir / f"poc_{family.lower()}_{int(datetime.now(timezone.utc).timestamp())}.py"
-                try:
-                    artifacts_dir.mkdir(parents=True, exist_ok=True)
-                    poc_filename.write_text(python_script, encoding="utf-8")
-                    logger.info("Saved reproduction script to: %s", poc_filename)
-                except Exception as e:
-                    logger.warning("Failed to write reproduction script: %s", e)
+            poc_files = _save_poc_files(
+                method=method,
+                target_path=target_path,
+                payload=current_payload,
+                param_name=param_name,
+                request_type=request_type,
+                extra_fields=extra_fields,
+                family=family,
+                dispatcher=dispatcher,
+            )
             break
 
         if dispatch_res.status_code == 0:
             break
+
+        if dispatch_res.is_blocked:
+            consecutive_blocks += 1
+        else:
+            consecutive_blocks = 0
 
         if dispatch_res.is_blocked and attempt < effective_rounds:
             selected_tech: str | None = None
@@ -578,12 +654,105 @@ def execute_endpoint_test(
                 except Exception:
                     selected_tech = None
 
-            current_payload, current_technique = engine.mutate(
-                payload=baseline_payload,
-                family=family,
-                technique=selected_tech,
-                used_techniques=used_techniques,
+            # Chaining: khi đã chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật đơn
+            # chưa dùng) thì thử ghép chuỗi thay vì đột biến đơn lẻ tiếp.
+            chain = (
+                suggest_chain(family, chain_length)
+                if chain_mode == "auto" and not chain_attempted
+                else []
             )
+            unused_singles = [t for t in engine.get_available_techniques(family) if t not in used_techniques]
+            if chain and (consecutive_blocks >= 2 or not unused_singles):
+                current_payload, current_technique = engine.mutate_chained(
+                    payload=baseline_payload,
+                    family=family,
+                    techniques=chain,
+                )
+                chain_attempted = True
+            else:
+                current_payload, current_technique = engine.mutate(
+                    payload=baseline_payload,
+                    family=family,
+                    technique=selected_tech,
+                    used_techniques=used_techniques,
+                )
+
+    # -- Kiểm chứng mù / ngoại băng (chỉ khi chưa bypass ở vòng chính) --------
+    blind_verification: dict[str, Any] | None = None
+    if (
+        blind_verifier is not None
+        and not bypassed
+        and family.upper() in DELAY_PAYLOADS
+        and not isinstance(dispatcher, DryRunDispatcher)
+    ):
+        def _measure(payload: str | None) -> float:
+            probe_payload = baseline_payload if payload is None else payload
+            t_path, t_params, t_json, t_form = _request_parts_for_payload(case, probe_payload)
+            res = dispatcher.dispatch(
+                method=method,
+                path=t_path,
+                params=t_params,
+                json_data=t_json,
+                data=t_form,
+                bypass_detection_keywords=bypass_keywords,
+            )
+            return float(getattr(res, "latency_ms", 0.0) or 0.0)
+
+        try:
+            blind_verification = blind_verifier.verify(family, _measure)
+            if blind_verification.get("confirmed"):
+                bypassed = True
+                last_attempts = blind_verification.get("attempts") or []
+                if last_attempts:
+                    win_payload = last_attempts[-1]["payload"]
+                    current_technique = f"blind_time_based:{win_payload[:40]}"
+                    win_path, _, _, _ = _request_parts_for_payload(case, win_payload)
+                    poc_files = _save_poc_files(
+                        method=method,
+                        target_path=win_path,
+                        payload=win_payload,
+                        param_name=param_name,
+                        request_type=request_type,
+                        extra_fields=extra_fields,
+                        family=family,
+                        dispatcher=dispatcher,
+                    )
+        except Exception as exc:
+            logger.warning("Blind verification failed on %s: %s", endpoint, exc)
+
+    oob_result: dict[str, Any] | None = None
+    if oob_server is not None and not bypassed and family.upper() == "SSRF" and not isinstance(dispatcher, DryRunDispatcher):
+        token = oob_server.new_token("ssrf")
+        callback = oob_server.callback_url(token)
+        try:
+            t_path, t_params, t_json, t_form = _request_parts_for_payload(case, callback)
+            dispatcher.dispatch(
+                method=method,
+                path=t_path,
+                params=t_params,
+                json_data=t_json,
+                data=t_form,
+                bypass_detection_keywords=bypass_keywords,
+            )
+            hits = oob_server.wait_for_hit(token, timeout=oob_timeout)
+            oob_result = {"token": token, "callback_url": callback, "hit": bool(hits), "hits": hits}
+            if hits:
+                bypassed = True
+                current_technique = "oob_callback_hit"
+                oob_path, _, _, _ = _request_parts_for_payload(case, callback)
+                poc_files = _save_poc_files(
+                    method=method,
+                    target_path=oob_path,
+                    payload=callback,
+                    param_name=param_name,
+                    request_type=request_type,
+                    extra_fields=extra_fields,
+                    family=family,
+                    dispatcher=dispatcher,
+                )
+        except Exception as exc:
+            logger.warning("OOB probe failed on %s: %s", endpoint, exc)
+            oob_result = {"token": token, "callback_url": callback, "hit": False, "error": str(exc)}
 
     return {
         "endpoint": endpoint,
@@ -597,6 +766,9 @@ def execute_endpoint_test(
         "final_payload": current_payload,
         "final_threat_score": final_threat_score,
         "rounds": rounds_telemetry,
+        "poc_files": poc_files,
+        "blind_verification": blind_verification,
+        "oob": oob_result,
     }
 
 
@@ -610,6 +782,19 @@ def run_campaign(
     surface: str | Path | None = None,
     model: str | Path | None = None,
     quiet: bool = False,
+    chain_mode: str = "auto",
+    chain_length: int = 3,
+    rotate_ua: bool = False,
+    jitter_ms: str | tuple[float, float] | None = None,
+    xff_rotate: bool = False,
+    blind: bool = False,
+    blind_delay: float = 2.0,
+    oob: bool = False,
+    oob_timeout: float = 5.0,
+    logic: bool = False,
+    logic_tests: tuple[str, ...] | str = ("jwt", "csrf", "race", "price", "mass_assignment"),
+    logic_token: str | None = None,
+    logic_concurrency: int = 10,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -636,11 +821,32 @@ def run_campaign(
 
     logger.info("Initializing campaign runner [mode=%s, campaign=%s, dry_run=%s]", mode, campaign, dry_run)
 
+    # Stealth: jitter "min-max" (ms) -> tuple giây cho HttpDispatcher.
+    jitter: tuple[float, float] | None = None
+    if jitter_ms:
+        if isinstance(jitter_ms, str):
+            lo_s, _, hi_s = jitter_ms.partition("-")
+            jitter = (float(lo_s or 0) / 1000.0, float(hi_s or lo_s or 0) / 1000.0)
+        else:
+            jitter = (float(jitter_ms[0]) / 1000.0, float(jitter_ms[1]) / 1000.0)
+
     dispatcher: Any
     if dry_run:
         dispatcher = DryRunDispatcher(mode=mode)
     else:
-        dispatcher = HttpDispatcher(base_url=target, timeout=6.0)
+        dispatcher = HttpDispatcher(
+            base_url=target,
+            timeout=6.0,
+            rotate_ua=rotate_ua,
+            jitter=jitter,
+            xff_rotate=xff_rotate,
+        )
+
+    blind_verifier = BlindVerifier(delay_s=blind_delay) if blind else None
+    oob_server: OOBCallbackServer | None = None
+    if oob and not dry_run:
+        oob_server = OOBCallbackServer()
+        oob_server.start()
 
     engine = EvasionEngine(dispatcher=dispatcher, max_attempts=max_rounds)
     advisor: Any = None
@@ -685,6 +891,11 @@ def run_campaign(
             advisor=advisor,
             mode=mode,
             max_rounds=max_rounds,
+            chain_mode=chain_mode,
+            chain_length=chain_length,
+            blind_verifier=blind_verifier,
+            oob_server=oob_server,
+            oob_timeout=oob_timeout,
         )
         results.append(res)
 
@@ -701,6 +912,45 @@ def run_campaign(
             bypass_count += 1
 
     dispatcher.close()
+
+    # Kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment) trên các
+    # endpoint thật từ attack surface — chạy sau vòng đột biến chính.
+    logic_report: dict[str, Any] | None = None
+    if logic and not dry_run:
+        try:
+            logic_engine = LogicExploitEngine(base_url=target, timeout=6.0)
+            # Dedupe theo (method, endpoint): cùng endpoint xuất hiện ở nhiều
+            # case (nhiều family) thì chỉ kiểm thử logic một lần.
+            seen_targets: set[tuple[str, str]] = set()
+            logic_targets: list[dict[str, Any]] = []
+            for c in test_cases:
+                key = (str(c.get("method", "GET")).upper(), str(c.get("endpoint", "/")))
+                if key in seen_targets:
+                    continue
+                seen_targets.add(key)
+                logic_targets.append(
+                    {
+                        "endpoint": key[1],
+                        "method": key[0],
+                        "json_data": c.get("extra_fields", {}) or {},
+                    }
+                )
+            wanted_tests = (
+                tuple(t.strip() for t in logic_tests.split(",")) if isinstance(logic_tests, str) else tuple(logic_tests)
+            )
+            logic_report = asyncio.run(
+                logic_engine.run_logic_suite(
+                    logic_targets,
+                    tests=wanted_tests,
+                    token=logic_token,
+                    concurrency=logic_concurrency,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Logic suite failed: %s", exc)
+            logic_report = {"error": str(exc)}
+    if oob_server is not None:
+        oob_server.stop()
 
     total_endpoints = len(results)
     bypass_rate_pct = round((bypass_count / total_endpoints * 100.0), 2) if total_endpoints > 0 else 0.0
@@ -725,6 +975,16 @@ def run_campaign(
         "max_rounds": max_rounds,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "summary": summary,
+        "stealth": {
+            "rotate_ua": rotate_ua,
+            "jitter_ms": jitter_ms,
+            "xff_rotate": xff_rotate,
+        },
+        "chain_mode": chain_mode,
+        "chain_length": chain_length,
+        "blind": blind,
+        "oob": oob,
+        "logic_tests": logic_report,
         "results": results,
     }
 
@@ -888,6 +1148,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Tắt hiển thị bảng kết quả ra terminal.",
     )
+    parser.add_argument(
+        "--chain",
+        choices=["auto", "off"],
+        default="auto",
+        help="Ghép chuỗi biến đổi: 'auto' thử chain khi chặn liên tiếp >= 2 lần hoặc hết kỹ thuật đơn, 'off' chỉ đột biến đơn.",
+    )
+    parser.add_argument(
+        "--chain-length",
+        type=int,
+        default=3,
+        help="Số kỹ thuật tối đa trong một chuỗi chain.",
+    )
+    parser.add_argument(
+        "--rotate-ua",
+        action="store_true",
+        default=False,
+        help="Stealth: xoay User-Agent mỗi request từ pool trình duyệt thật.",
+    )
+    parser.add_argument(
+        "--jitter-ms",
+        default=None,
+        help="Stealth: trễ ngẫu nhiên trước mỗi request, dạng 'MIN-MAX' (ms), vd '50-300'.",
+    )
+    parser.add_argument(
+        "--xff-rotate",
+        action="store_true",
+        default=False,
+        help="Stealth (lab-only): xoay header X-Forwarded-For bằng IP riêng ngẫu nhiên.",
+    )
+    parser.add_argument(
+        "--blind",
+        action="store_true",
+        default=False,
+        help="Kiểm chứng mù time-based blind (SLEEP/pg_sleep) cho các case SQLi chưa bypass.",
+    )
+    parser.add_argument(
+        "--blind-delay",
+        type=float,
+        default=2.0,
+        help="Độ trễ (giây) yêu cầu trong payload time-based blind.",
+    )
+    parser.add_argument(
+        "--oob",
+        action="store_true",
+        default=False,
+        help="Kiểm chứng ngoại băng: chạy callback server local, probe SSRF bằng URL callback.",
+    )
+    parser.add_argument(
+        "--oob-timeout",
+        type=float,
+        default=5.0,
+        help="Thời gian chờ hit callback OOB (giây) sau mỗi probe.",
+    )
+    parser.add_argument(
+        "--logic",
+        action="store_true",
+        default=False,
+        help="Chạy bộ kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment) sau campaign.",
+    )
+    parser.add_argument(
+        "--logic-tests",
+        default="jwt,csrf,race,price,mass_assignment",
+        help="Danh sách test logic, phân tách bằng dấu phẩy.",
+    )
+    parser.add_argument(
+        "--logic-token",
+        default=None,
+        help="JWT hợp lệ (nếu có) để đối chiếu các biến thể giả mạo.",
+    )
+    parser.add_argument(
+        "--logic-concurrency",
+        type=int,
+        default=10,
+        help="Số request đồng thời cho kiểm thử race condition.",
+    )
     return parser
 
 
@@ -906,6 +1241,19 @@ def main(args: list[str] | None = None) -> int:
             surface=parsed.surface,
             model=parsed.model,
             quiet=parsed.quiet,
+            chain_mode=parsed.chain,
+            chain_length=parsed.chain_length,
+            rotate_ua=parsed.rotate_ua,
+            jitter_ms=parsed.jitter_ms,
+            xff_rotate=parsed.xff_rotate,
+            blind=parsed.blind,
+            blind_delay=parsed.blind_delay,
+            oob=parsed.oob,
+            oob_timeout=parsed.oob_timeout,
+            logic=parsed.logic,
+            logic_tests=parsed.logic_tests,
+            logic_token=parsed.logic_token,
+            logic_concurrency=parsed.logic_concurrency,
         )
         return 0
     except Exception as exc:

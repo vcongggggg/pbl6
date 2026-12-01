@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
@@ -34,10 +35,14 @@ _ATTACK_LAB_DIR = Path(__file__).resolve().parent
 if str(_ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(_ATTACK_LAB_DIR))
 
-from agent.evasion import EvasionEngine
+from agent.evasion import EvasionEngine, suggest_chain
+from agent.exploits import LogicExploitEngine
+from agent.oob import DELAY_PAYLOADS, OOBCallbackServer, time_based_verdict
 from agent.pentest_advisor import PentestDQNAdvisor
+from agent.poc_generator import PoCGenerator
 from agent.recon import APIReconAgent
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
+from agent.tools import pick_user_agent, random_xff_ip
 from agent.traffic_capture import TrafficCaptureStore
 from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 
@@ -46,6 +51,16 @@ logger = logging.getLogger("attack_lab.web_ui")
 _ADVISOR = PentestDQNAdvisor()
 _EVASION_ENGINE = EvasionEngine()
 _CAPTURE_STORE = TrafficCaptureStore()
+_STEALTH_RNG = random.Random()
+_OOB_SERVER: OOBCallbackServer | None = None
+
+
+def _next_stealth_headers(rotate_ua: bool, xff_rotate: bool) -> dict[str, str]:
+    """Header cho mỗi request trong console: xoay UA / XFF khi bật stealth."""
+    headers = {"User-Agent": pick_user_agent(_STEALTH_RNG) if rotate_ua else "PBL6-RedTeam-Console/1.0"}
+    if xff_rotate:
+        headers["X-Forwarded-For"] = random_xff_ip(_STEALTH_RNG)
+    return headers
 
 DEFAULT_TARGET_URL = os.getenv("RED_TARGET_URL", "http://127.0.0.1:8000")
 RED_HOST = os.getenv("RED_WEB_HOST", "127.0.0.1")
@@ -443,6 +458,12 @@ async def attack_stream(
     max_attempts: int = Query(default=3, ge=1, le=6),
     max_cases: int = Query(default=10, ge=1, le=30),
     delay_ms: int = Query(default=0, ge=0, le=2000),
+    chain: str = Query(default="auto", pattern="^(auto|off)$"),
+    rotate_ua: bool = Query(default=False),
+    jitter_ms: int = Query(default=0, ge=0, le=2000),
+    xff_rotate: bool = Query(default=False),
+    blind: bool = Query(default=False),
+    oob: bool = Query(default=False),
 ) -> StreamingResponse:
     target = validate_http_url(target_url)
     spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
@@ -473,6 +494,10 @@ async def attack_stream(
                 "strategy": strategy,
                 "campaign": campaign,
                 "delay_ms": delay_ms,
+                "chain": chain,
+                "stealth": {"rotate_ua": rotate_ua, "jitter_ms": jitter_ms, "xff_rotate": xff_rotate},
+                "blind": blind,
+                "oob": oob,
                 "recon": {
                     "spec_source": recon_meta["spec_source"],
                     "endpoints_discovered": recon_meta["endpoints_discovered"],
@@ -504,11 +529,12 @@ async def attack_stream(
                 used_techs: list[str] = []
                 tried_action_ids: set[str] = set()
                 consecutive_blocks = 0
+                chain_attempted = False
 
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
                 b_method, b_url, b_params, b_json, b_form = _build_http_request_parts(target, case, benign_val)
-                b_headers = {"User-Agent": "PBL6-RedTeam-Console/1.0"}
+                b_headers = _next_stealth_headers(rotate_ua, xff_rotate)
                 for hk, hv in (case.get("replay_headers") or {}).items():
                     b_headers[str(hk)] = str(hv)
                 baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
@@ -590,10 +616,25 @@ async def attack_stream(
                         if selected_tech is None:
                             current_action = f"mutate_{current_tech}"
 
+                        # Chaining: chặn liên tiếp >= 2 lần (hoặc hết kỹ thuật
+                        # đơn) thì ghép chuỗi thay cho đột biến đơn lẻ tiếp.
+                        if chain == "auto" and not chain_attempted:
+                            chain_techs = suggest_chain(family, 3)
+                            unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
+                            if chain_techs and (consecutive_blocks >= 2 or not unused_singles):
+                                current_payload, current_tech = _EVASION_ENGINE.mutate_chained(
+                                    payload=baseline_payload,
+                                    family=family,
+                                    techniques=chain_techs,
+                                )
+                                current_action = f"mutate_chain_{current_tech}"
+                                chain_attempted = True
+
                     used_techs.append(current_tech)
 
-                    if delay_ms > 0:
-                        await asyncio.sleep(delay_ms / 1000.0)
+                    if delay_ms > 0 or jitter_ms > 0:
+                        jitter = random.uniform(0, jitter_ms) if jitter_ms > 0 else 0.0
+                        await asyncio.sleep((delay_ms + jitter) / 1000.0)
 
                     method, req_url, params, json_data, form_data = _build_http_request_parts(target, case, current_payload)
                     t0 = time.perf_counter()
@@ -601,7 +642,7 @@ async def attack_stream(
                     body_text = ""
                     content_type = ""
                     try:
-                        req_headers = {"User-Agent": "PBL6-RedTeam-Console/1.0"}
+                        req_headers = _next_stealth_headers(rotate_ua, xff_rotate)
                         for hk, hv in (case.get("replay_headers") or {}).items():
                             req_headers[str(hk)] = str(hv)
                         resp = await client.request(
@@ -645,6 +686,19 @@ async def attack_stream(
                         other += 1
 
                     avg_lat = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+                    poc_curl = None
+                    if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF"):
+                        try:
+                            poc_curl = PoCGenerator.generate_curl_command(
+                                method=method,
+                                url=req_url,
+                                payload=current_payload,
+                                param_name=str(case.get("param_name") or ""),
+                                request_type=request_type,
+                                extra_fields=dict(case.get("extra_fields") or {}),
+                            )
+                        except Exception:
+                            poc_curl = None
                     probe_event = {
                         "round": round_no,
                         "case_index": idx_case + 1,
@@ -662,6 +716,7 @@ async def attack_stream(
                         "content_type": content_type,
                         "body_preview": body_text[:400],
                         "q_ranking": q_ranking,
+                        "poc_curl": poc_curl,
                         "summary": {
                             "sent": sent,
                             "exploited": exploited,
@@ -677,6 +732,86 @@ async def attack_stream(
 
                     if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF") or status_code == 0 or status_code in (404, 405, 429):
                         break
+
+                # Kiểm chứng mù / ngoại băng sau vòng đột biến chính của case
+                # (chỉ khi case chưa bypass — để xác nhận lỗ hổng mà response
+                # không thể hiện trực tiếp).
+                case_bypassed = verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF")
+                if blind and not case_bypassed and family.upper() == "SQL_INJECTION":
+                    try:
+                        benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
+                        baseline_samples: list[float] = []
+                        for _ in range(2):
+                            b_m, b_u, b_p, b_j, b_f = _build_http_request_parts(target, case, benign_payload)
+                            tb0 = time.perf_counter()
+                            await client.request(
+                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f,
+                                headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                            )
+                            baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
+                        baseline_samples.sort()
+                        baseline_ms = baseline_samples[len(baseline_samples) // 2]
+                        delay_s = 2.0
+                        blind_attempts: list[dict[str, Any]] = []
+                        blind_confirmed = False
+                        for template in DELAY_PAYLOADS.get("SQL_INJECTION", []):
+                            probe_payload = template.format(delay=int(delay_s))
+                            p_m, p_u, p_p, p_j, p_f = _build_http_request_parts(target, case, probe_payload)
+                            tp0 = time.perf_counter()
+                            await client.request(
+                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f,
+                                headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                            )
+                            probe_ms = (time.perf_counter() - tp0) * 1000.0
+                            verdict_b = time_based_verdict(baseline_ms, probe_ms, delay_s)
+                            blind_attempts.append(
+                                {"payload": probe_payload, "probe_ms": round(probe_ms, 2), "confirmed": verdict_b}
+                            )
+                            if verdict_b:
+                                blind_confirmed = True
+                                break
+                        yield _sse_frame(
+                            "blind",
+                            {
+                                "case_index": idx_case + 1,
+                                "endpoint": case.get("endpoint"),
+                                "family": family,
+                                "delay_s": delay_s,
+                                "baseline_ms": round(baseline_ms, 2),
+                                "confirmed": blind_confirmed,
+                                "attempts": blind_attempts,
+                            },
+                        )
+                    except Exception as exc:
+                        logger.debug("Blind check failed for case %s: %s", idx_case + 1, exc)
+
+                if oob and not case_bypassed and family.upper() == "SSRF":
+                    try:
+                        global _OOB_SERVER
+                        if _OOB_SERVER is None:
+                            _OOB_SERVER = OOBCallbackServer()
+                            _OOB_SERVER.start()
+                        token = _OOB_SERVER.new_token("ssrf")
+                        callback = _OOB_SERVER.callback_url(token)
+                        o_m, o_u, o_p, o_j, o_f = _build_http_request_parts(target, case, callback)
+                        await client.request(
+                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f,
+                            headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                        )
+                        hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
+                        yield _sse_frame(
+                            "oob",
+                            {
+                                "case_index": idx_case + 1,
+                                "endpoint": case.get("endpoint"),
+                                "family": family,
+                                "callback_url": callback,
+                                "hit": bool(hits),
+                                "hits": hits,
+                            },
+                        )
+                    except Exception as exc:
+                        logger.debug("OOB check failed for case %s: %s", idx_case + 1, exc)
 
         yield _sse_frame(
             "done",
@@ -697,6 +832,34 @@ async def attack_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
     )
+
+
+class LogicRunRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+    endpoint: str = Field(default="/api/v1/vulnerable/users/list/", max_length=512)
+    method: str = Field(default="GET", max_length=16)
+    tests: list[str] = Field(default_factory=lambda: ["jwt", "csrf", "race", "price", "mass_assignment"])
+    token: str | None = Field(default=None, max_length=4096)
+    concurrency: int = Field(default=10, ge=1, le=50)
+    json_data: dict[str, Any] | None = Field(default=None)
+
+
+@app.post("/api/logic/run")
+async def run_logic(req: LogicRunRequest) -> dict[str, Any]:
+    """Chạy bộ kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment).
+
+    Chỉ chạy trên target lab đã allowlist (validate_http_url + guard host của
+    LogicExploitEngine). Trả về report có từng variant + finding.
+    """
+    target = validate_http_url(req.target_url)
+    engine = LogicExploitEngine(base_url=target, timeout=6.0)
+    report = await engine.run_logic_suite(
+        [{"endpoint": req.endpoint, "method": req.method, "json_data": req.json_data or {}}],
+        tests=tuple(req.tests),
+        token=req.token,
+        concurrency=req.concurrency,
+    )
+    return report
 
 
 _CONSOLES_HTML = """<!doctype html>
@@ -818,6 +981,37 @@ _CONSOLES_HTML = """<!doctype html>
     <button id="btn-recon" class="btn-recon">Recon Target</button>
     <button id="btn-attack" class="btn-attack">Launch Attack</button>
     <button id="btn-stop" class="btn-stop" disabled>Stop</button>
+  </section>
+
+  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr; border-bottom: 1px solid #1e2433;">
+    <div>
+      <label>Chaining</label>
+      <select id="chain">
+        <option value="auto">Auto (chain khi chặn liên tiếp)</option>
+        <option value="off">Off (chỉ đột biến đơn)</option>
+      </select>
+    </div>
+    <div>
+      <label>Stealth</label>
+      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="rotate_ua" type="checkbox" style="width:auto" /> Xoay User-Agent</label>
+      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="xff_rotate" type="checkbox" style="width:auto" /> Xoay X-Forwarded-For (lab)</label>
+    </div>
+    <div>
+      <label>Jitter (ms)</label>
+      <input id="jitter_ms" type="number" min="0" max="2000" step="50" value="0" />
+    </div>
+    <div>
+      <label>Kiểm chứng mù</label>
+      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="blind" type="checkbox" style="width:auto" /> Time-based blind (SQLi)</label>
+      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="oob" type="checkbox" style="width:auto" /> OOB callback (SSRF)</label>
+    </div>
+    <div>
+      <label>Logic &amp; nghiệp vụ</label>
+      <div style="display:flex;gap:6px">
+        <input id="logic_endpoint" value="/api/v1/vulnerable/users/list/" title="Endpoint kiểm thử logic" />
+        <button id="btn-logic" class="btn-recon btn-sm" style="white-space:nowrap">Run Logic</button>
+      </div>
+    </div>
   </section>
 
   <section class="capture-bar">
@@ -982,6 +1176,7 @@ _CONSOLES_HTML = """<!doctype html>
         <pre>${esc(p.body_preview || "(empty body)")}</pre>
         <div style="margin-top:8px;color:#94a3b8">Red Team DQN Q(s, a) Ranking:</div>
         <pre>${esc(qHtml)}</pre>
+        ${p.poc_curl ? `<div style="margin-top:8px;color:#94a3b8">PoC (curl):</div><pre>${esc(p.poc_curl)}</pre>` : ""}
       `;
     }
 
@@ -1051,7 +1246,13 @@ _CONSOLES_HTML = """<!doctype html>
         max_attempts,
         delay_ms: document.getElementById("delay_ms").value || "0",
         source: document.getElementById("attack-source").value,
-        max_cases: "12"
+        max_cases: "12",
+        chain: document.getElementById("chain").value,
+        rotate_ua: document.getElementById("rotate_ua").checked ? "true" : "false",
+        jitter_ms: document.getElementById("jitter_ms").value || "0",
+        xff_rotate: document.getElementById("xff_rotate").checked ? "true" : "false",
+        blind: document.getElementById("blind").checked ? "true" : "false",
+        oob: document.getElementById("oob").checked ? "true" : "false"
       });
       if (spec_url) qs.set("spec_url", spec_url);
 
@@ -1107,6 +1308,34 @@ _CONSOLES_HTML = """<!doctype html>
       };
     };
 
+    document.getElementById("btn-logic").onclick = async () => {
+      const target_url = document.getElementById("target_url").value.trim();
+      const endpoint = document.getElementById("logic_endpoint").value.trim() || "/api/v1/vulnerable/users/list/";
+      const runState = document.getElementById("run-state");
+      runState.textContent = "Running logic tests...";
+      try {
+        const res = await fetch("/api/logic/run", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target_url, endpoint, method: "GET", tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
+        });
+        const rawText = await res.text();
+        let d = {};
+        try { d = JSON.parse(rawText); } catch { d = { detail: rawText.slice(0, 300) }; }
+        if (!res.ok) {
+          runState.textContent = `Logic tests failed (HTTP ${res.status})`;
+          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(d.detail || rawText)}</div>`;
+          return;
+        }
+        runState.textContent = "Logic tests done";
+        const rows = (d.results || []).map(r => `${r.test} ${r.method || ""} ${r.endpoint}: ${r.finding}${r.exploited ? " [EXPLOITED]" : ""}`).join("\\n");
+        document.getElementById("inspector").innerHTML = `<div><b>Logic &amp; Business-Logic Tests</b> — ${(d.findings || []).length} finding(s)</div><pre>${esc(rows || "(no results)")}</pre>`;
+      } catch (err) {
+        runState.textContent = "Logic tests error";
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+      }
+    };
+
     function buildEvalReport() {
       const rows = Array.from(probeMap.values()).map(p => ({
         round: p.round,
@@ -1117,6 +1346,7 @@ _CONSOLES_HTML = """<!doctype html>
         baseline_status: p.baseline_status || 0,
         latency_ms: p.latency_ms,
         verdict: p.verdict,
+        poc_curl: p.poc_curl || null,
       }));
       const summary = window.__evalSummary || {
         sent: rows.length,
@@ -1164,6 +1394,8 @@ _CONSOLES_HTML = """<!doctype html>
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " |"),
       ];
+      const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\n```sh\n" + r.poc_curl + "\n```");
+      if (pocLines.length) lines.push("", "## Proof-of-Concept (curl)", "", ...pocLines);
       downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");
     };
   </script>
