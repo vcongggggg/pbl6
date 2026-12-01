@@ -36,6 +36,7 @@ _ATTACK_LAB_DIR = Path(__file__).resolve().parent
 if str(_ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(_ATTACK_LAB_DIR))
 
+from agent.crawler import Crawler, merge_endpoint_dicts  # noqa: E402
 from agent.evasion import EvasionEngine, suggest_chain
 from agent.exploits import LogicExploitEngine
 from agent.oob import DELAY_PAYLOADS, OOBCallbackServer, time_based_verdict
@@ -97,6 +98,7 @@ class ReconRequest(BaseModel):
     spec_url: str | None = Field(default=None, max_length=512)
     campaign: str = Field(default="all", max_length=32)
     payload_variants: int = Field(default=1, ge=1, le=5)
+    crawl: bool = Field(default=False)
 
 
 class CaptureTargetRequest(BaseModel):
@@ -237,7 +239,7 @@ def _build_http_request_parts(
     return method, f"{base_url}{target_path}", params, json_data, form_data, files
 
 
-def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run Red Team OpenAPI recon, falling back to passive HTML/JS crawl when Swagger is hidden."""
     agent = APIReconAgent(
         target_base_url=target_url,
@@ -258,6 +260,16 @@ def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payl
                 logger.info("Passive HTML/JS crawl failed for %s (%s).", target_url, crawl_exc)
 
     if report_dict is not None:
+        # Crawler (tùy chọn): bổ sung endpoint cùng host mà OpenAPI bỏ sót.
+        # Chạy không xác thực (phiên auth của console được dựng sau bước này).
+        if crawl:
+            try:
+                crawled = Crawler(base_url=target_url, max_pages=20, max_depth=2).crawl()
+                report_dict["endpoints"] = merge_endpoint_dicts(
+                    list(report_dict.get("endpoints") or []), list(crawled.to_dict().get("endpoints") or [])
+                )
+            except Exception as exc:
+                logger.info("Crawl failed for %s (%s); dùng OpenAPI recon.", target_url, exc)
         synth = OpenAPIPayloadSynthesizer(report_dict)
         cases = synth.synthesize_test_cases(campaign=campaign or "all", payload_variants=payload_variants)
         spec_source = report_dict.get("spec_source", "none")
@@ -317,7 +329,7 @@ async def status() -> dict[str, Any]:
 async def run_recon(req: ReconRequest) -> dict[str, Any]:
     target = validate_http_url(req.target_url)
     spec = validate_http_url(req.spec_url) if req.spec_url and req.spec_url.strip() else None
-    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants)
+    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants, req.crawl)
     return {**meta, "cases": cases}
 
 
@@ -480,6 +492,7 @@ async def attack_stream(
     blind: bool = Query(default=False),
     oob: bool = Query(default=False),
     payload_variants: int = Query(default=1, ge=1, le=5),
+    crawl: bool = Query(default=False),
     auth_login: str | None = Query(default=None, max_length=256),
     auth_user: str | None = Query(default=None, max_length=256),
     auth_pass: str | None = Query(default=None, max_length=512),
@@ -502,9 +515,9 @@ async def attack_stream(
                     "used_fallback": False,
                 }
             else:
-                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants)
+                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl)
         else:
-            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants)
+            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl)
         selected_cases = _order_cases_with_planner(cases)[:max_cases]
 
         yield _sse_frame(

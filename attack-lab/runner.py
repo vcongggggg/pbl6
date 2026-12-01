@@ -29,6 +29,7 @@ for _p in [str(_REPO_ROOT), str(_RUNNER_DIR)]:
         sys.path.insert(0, _p)
 
 try:
+    from agent.crawler import Crawler
     from agent.evasion import EvasionEngine, suggest_chain
     from agent.exploits import LogicExploitEngine
     from agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer
@@ -41,6 +42,7 @@ try:
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
     # Direct fallback imports if executed inside attack-lab directory
+    from .agent.crawler import Crawler  # type: ignore
     from .agent.evasion import EvasionEngine, suggest_chain  # type: ignore
     from .agent.exploits import LogicExploitEngine  # type: ignore
     from .agent.oob import DELAY_PAYLOADS, BlindVerifier, OOBCallbackServer  # type: ignore
@@ -953,6 +955,9 @@ def run_campaign(
     sqlmap_url: str = "http://127.0.0.1:8775",
     sqlmap_max_cases: int = 3,
     sqlmap_timeout: float = 60.0,
+    crawl: bool = False,
+    crawl_max_pages: int = 20,
+    crawl_max_depth: int = 2,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -989,20 +994,20 @@ def run_campaign(
             jitter = (float(jitter_ms[0]) / 1000.0, float(jitter_ms[1]) / 1000.0)
 
     dispatcher: Any
+    # Phiên đăng nhập (tùy chọn): dựng từ flag --auth-* rồi login trước
+    # campaign; mọi request sau đó mang token + cookie phiên tự động.
+    auth_session = auth
+    if auth_session is None and (auth_login or auth_user or auth_pass or auth_token):
+        auth_session = AuthSession(
+            base_url=target,
+            login_path=auth_login or "/api/v1/vulnerable/auth/login/",
+            username=auth_user or "",
+            password=auth_pass or "",
+            token=auth_token,
+        )
     if dry_run:
         dispatcher = DryRunDispatcher(mode=mode)
     else:
-        # Phiên đăng nhập (tùy chọn): dựng từ flag --auth-* rồi login trước
-        # campaign; mọi request sau đó mang token + cookie phiên tự động.
-        auth_session = auth
-        if auth_session is None and (auth_login or auth_user or auth_pass or auth_token):
-            auth_session = AuthSession(
-                base_url=target,
-                login_path=auth_login or "/api/v1/vulnerable/auth/login/",
-                username=auth_user or "",
-                password=auth_pass or "",
-                token=auth_token,
-            )
         dispatcher = HttpDispatcher(
             base_url=target,
             timeout=6.0,
@@ -1052,6 +1057,42 @@ def run_campaign(
                 test_cases = filter_test_cases(campaign)
     else:
         test_cases = filter_test_cases(campaign)
+
+    # Crawler (tùy chọn): đi theo link cùng host để phát hiện endpoint mà
+    # OpenAPI/file surface bỏ sót; case mới được gộp vào test_cases (dedupe).
+    crawl_report: dict[str, Any] | None = None
+    if crawl and not dry_run:
+        try:
+            crawler = Crawler(
+                base_url=target,
+                client=getattr(dispatcher, "client", None),
+                auth=auth_session,
+                max_pages=crawl_max_pages,
+                max_depth=crawl_max_depth,
+            )
+            crawl_report = crawler.crawl().to_dict()
+            logger.info(
+                "Crawl: %s trang, %s endpoint",
+                crawler.stats.pages_visited,
+                crawler.stats.endpoints_found,
+            )
+            if crawl_report.get("endpoints"):
+                crawled_cases = OpenAPIPayloadSynthesizer(
+                    attack_surface_source=crawl_report
+                ).synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
+                crawled_cases = filter_test_cases(campaign, test_cases=crawled_cases)
+                seen_keys = {
+                    (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
+                    for c in test_cases
+                }
+                for c in crawled_cases:
+                    key = (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        test_cases.append(c)
+        except Exception as exc:
+            logger.warning("Crawl failed: %s", exc)
+            crawl_report = {"error": str(exc)}
 
     results: list[dict[str, Any]] = []
     total_requests = 0
@@ -1188,6 +1229,7 @@ def run_campaign(
         "logic_tests": logic_report,
         "payload_variants": payload_variants,
         "sqlmap": sqlmap_report,
+        "crawl": crawl_report,
         "results": results,
     }
 
@@ -1475,6 +1517,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=60.0,
         help="Thời gian chờ tối đa (giây) cho mỗi scan sqlmap.",
     )
+    parser.add_argument(
+        "--crawl",
+        action="store_true",
+        default=False,
+        help="Bổ sung trinh sát bằng crawler: đi theo link cùng host để phát hiện endpoint mà OpenAPI/file surface bỏ sót.",
+    )
+    parser.add_argument(
+        "--crawl-max-pages",
+        type=int,
+        default=20,
+        help="Số trang tối đa crawler ghé thăm.",
+    )
+    parser.add_argument(
+        "--crawl-max-depth",
+        type=int,
+        default=2,
+        help="Độ sâu tối đa crawler đi theo link (0 = chỉ trang chủ).",
+    )
     return parser
 
 
@@ -1515,6 +1575,9 @@ def main(args: list[str] | None = None) -> int:
             sqlmap_url=parsed.sqlmap_url,
             sqlmap_max_cases=parsed.sqlmap_max_cases,
             sqlmap_timeout=parsed.sqlmap_timeout,
+            crawl=parsed.crawl,
+            crawl_max_pages=parsed.crawl_max_pages,
+            crawl_max_depth=parsed.crawl_max_depth,
         )
         return 0
     except Exception as exc:

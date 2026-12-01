@@ -332,6 +332,12 @@ class HttpDispatcher:
             return False
         return self.auth.login(self._client)
 
+    @property
+    def client(self) -> httpx.Client:
+        """httpx.Client dùng chung (giữ cookie phiên) — để crawler dùng chung
+        phiên đăng nhập thay vì tạo client mới."""
+        return self._client
+
     def _next_user_agent(self) -> str:
         if not self.rotate_ua:
             return LAB_USER_AGENT
