@@ -419,6 +419,11 @@ def test_dqn_recommend_skipped_when_chain_triggers() -> None:
     pos_recommend = stream.index("_ADVISOR.recommend(")
     assert pos_chain < pos_recommend, "should_chain phải tính trước recommend()"
     assert "and not should_chain" in stream, "khối DQN phải có điều kiện not should_chain"
+    # Dọn gọn: unused_singles trùng hệt unused_techs (cùng get_available_
+    # techniques + cùng used_techs, chưa append trong vòng) nên phải dùng
+    # thẳng unused_techs, không gọi lại get_available_techniques lần 2.
+    assert "unused_singles" not in stream
+    assert "should_chain = bool(chain_techs and (consecutive_blocks >= 2 or not unused_techs))" in stream
 
 
 def test_console_has_logic_proxy_prefix_input() -> None:
@@ -468,3 +473,13 @@ def test_blind_oob_results_persist_into_export() -> None:
     assert 'innerHTML += `<div><b>OOB callback</b>' in script
     assert "blind_oob: blindOobResults" in script
     assert "## Blind / OOB verification" in script
+    # Dòng tóm tắt trong bảng #probe-rows để kết quả blind/oob còn xem được
+    # trực tiếp trên màn hình dù showDetail() của probe sau thay #inspector.
+    blind_block = script[script.index('addEventListener("blind"'):]
+    blind_block = blind_block[:blind_block.index('addEventListener("oob"')]
+    assert 'document.getElementById("probe-rows").appendChild(tr)' in blind_block
+    assert "<td>blind</td>" in blind_block
+    oob_block = script[script.index('addEventListener("oob"'):]
+    oob_block = oob_block[:oob_block.index('addEventListener("done"')]
+    assert 'document.getElementById("probe-rows").appendChild(tr)' in oob_block
+    assert "<td>oob</td>" in oob_block

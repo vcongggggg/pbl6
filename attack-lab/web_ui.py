@@ -593,8 +593,7 @@ async def attack_stream(
                         # hề chạy (đã add vào tried_action_ids nhưng payload
                         # bị mutate_chained() ghi đè).
                         chain_techs = suggest_chain(family, 3) if chain == "auto" and not chain_attempted else []
-                        unused_singles = [t for t in _EVASION_ENGINE.get_available_techniques(family) if t not in used_techs]
-                        should_chain = bool(chain_techs and (consecutive_blocks >= 2 or not unused_singles))
+                        should_chain = bool(chain_techs and (consecutive_blocks >= 2 or not unused_techs))
 
                         if strategy == "dqn" and _ADVISOR.available and unused_techs and not should_chain:
                             valid_specs = [
@@ -1335,12 +1334,18 @@ _CONSOLES_HTML = """<!doctype html>
         blindOobResults.push({ kind: "blind", family: d.family, endpoint: d.endpoint, confirmed: d.confirmed, baseline_ms: d.baseline_ms, delay_s: d.delay_s });
         const line = `Blind ${d.family} ${d.endpoint}: ${d.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${d.baseline_ms} ms, delay ${d.delay_s}s)`;
         document.getElementById("inspector").innerHTML += `<div><b>Time-based blind</b></div><pre>${esc(line)}</pre>`;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>blind</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>time_blind</td><td>—</td><td>${d.baseline_ms} ms</td><td>${d.confirmed ? "CONFIRMED" : "not confirmed"}</td>`;
+        document.getElementById("probe-rows").appendChild(tr);
       });
       es.addEventListener("oob", (ev) => {
         const d = JSON.parse(ev.data);
         blindOobResults.push({ kind: "oob", family: d.family, endpoint: d.endpoint, hit: d.hit, callback_url: d.callback_url || null });
         const line = `OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.callback_url : "no hit"}`;
         document.getElementById("inspector").innerHTML += `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>oob</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>oob_callback</td><td>—</td><td>—</td><td>${d.hit ? "HIT" : "no hit"}</td>`;
+        document.getElementById("probe-rows").appendChild(tr);
       });
       es.addEventListener("done", (ev) => {
         try { window.__evalSummary = JSON.parse(ev.data); } catch {}
