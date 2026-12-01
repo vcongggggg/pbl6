@@ -120,6 +120,135 @@ def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
     return False
 
 
+# Các key JSON thường chứa token sau khi login thành công (thử theo thứ tự,
+# cả ở cấp gốc lẫn trong dict "data").
+_TOKEN_JSON_KEYS: tuple[str, ...] = ("access_token", "access", "token", "jwt", "auth_token")
+
+
+def _extract_token_from_json(data: Any) -> str | None:
+    """Tìm token trong body JSON trả về sau login (gốc hoặc lồng trong "data")."""
+    if not isinstance(data, dict):
+        return None
+    for key in _TOKEN_JSON_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    nested = data.get("data")
+    if isinstance(nested, dict):
+        for key in _TOKEN_JSON_KEYS:
+            value = nested.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+@dataclass
+class AuthSession:
+    """Phiên đăng nhập cho chiến dịch: login một lần, giữ cookie + bearer
+    token cho mọi request sau đó, tự login lại khi gặp 401.
+
+    Cookie phiên (Set-Cookie) được giữ tự động bởi httpx.Client dùng chung
+    (client có sẵn cookie jar). Token JSON (access_token/...) được gắn vào
+    header Authorization cho mọi request. Nếu server chỉ dùng cookie thì
+    token là None và phiên vẫn hoạt động nhờ cookie jar.
+    """
+
+    base_url: str = "http://localhost:8000"
+    login_path: str = "/api/v1/vulnerable/auth/login/"
+    username: str = ""
+    password: str = ""
+    username_field: str = "username"
+    password_field: str = "password"
+    token: str | None = None
+    header_name: str = "Authorization"
+    scheme: str = "Bearer"
+    proxy_prefix: str = "/api/proxy"
+    timeout: float = 5.0
+    # Trạng thái runtime (không truyền qua constructor khi dùng dataclass).
+    logged_in: bool = False
+    login_attempts: int = 0
+
+    def _login_url(self) -> str:
+        path = "/" + str(self.login_path).lstrip("/")
+        if self.proxy_prefix:
+            return f"{self.base_url.rstrip('/')}/{self.proxy_prefix.strip('/')}{path}"
+        return f"{self.base_url.rstrip('/')}{path}"
+
+    def auth_headers(self) -> dict[str, str]:
+        """Header xác thực cho mọi request (rỗng khi chưa có token)."""
+        if self.token:
+            return {self.header_name: f"{self.scheme} {self.token}".strip()}
+        return {}
+
+    def _store_login_response(self, resp: Any) -> bool:
+        """Ghi nhận kết quả login: trích token JSON nếu có; cookie do client giữ."""
+        if getattr(resp, "status_code", 0) < 200 or getattr(resp, "status_code", 0) >= 300:
+            return False
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        found = _extract_token_from_json(data)
+        if found:
+            self.token = found
+        self.logged_in = True
+        return True
+
+    def login(self, client: httpx.Client) -> bool:
+        """Login đồng bộ bằng httpx.Client dùng chung (giữ cookie)."""
+        if not self.username and not self.password:
+            # Chỉ có token tĩnh (không có tài khoản): không cần gọi login.
+            return self.token is not None
+        self.login_attempts += 1
+        try:
+            resp = client.request(
+                "POST",
+                self._login_url(),
+                json={self.username_field: self.username, self.password_field: self.password},
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            return False
+        ok = self._store_login_response(resp)
+        if not ok:
+            logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+        return ok
+
+    async def login_async(self, client: httpx.AsyncClient) -> bool:
+        """Login bất đồng bộ (dùng cho web console, client async dùng chung)."""
+        if not self.username and not self.password:
+            # Chỉ có token tĩnh (không có tài khoản): không cần gọi login.
+            return self.token is not None
+        self.login_attempts += 1
+        try:
+            resp = await client.request(
+                "POST",
+                self._login_url(),
+                json={self.username_field: self.username, self.password_field: self.password},
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            return False
+        ok = self._store_login_response(resp)
+        if not ok:
+            logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+        return ok
+
+    def refresh(self, client: httpx.Client) -> bool:
+        """Login lại sau khi token hết hạn (gọi khi gặp 401)."""
+        self.logged_in = False
+        self.token = None
+        return self.login(client)
+
+    async def refresh_async(self, client: httpx.AsyncClient) -> bool:
+        """Login lại (bản async)."""
+        self.logged_in = False
+        self.token = None
+        return await self.login_async(client)
+
+
 @dataclass
 class DispatchResult:
     """Unified telemetry result of an HTTP dispatch attempt through the WAF."""
@@ -159,6 +288,7 @@ class HttpDispatcher:
         jitter: tuple[float, float] | None = None,
         xff_rotate: bool = False,
         seed: int | None = None,
+        auth: AuthSession | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.proxy_prefix = proxy_prefix
@@ -172,6 +302,15 @@ class HttpDispatcher:
         self.xff_rotate = xff_rotate
         self._rng = random.Random(seed)
         self.last_user_agent: str | None = None
+        # Phiên đăng nhập (tùy chọn): login trước, gắn token vào mọi request,
+        # login lại 1 lần khi gặp 401. Cookie phiên do client giữ tự động.
+        self.auth = auth
+
+    def login(self) -> bool:
+        """Login bằng phiên AuthSession đã gắn (False khi không có phiên)."""
+        if self.auth is None:
+            return False
+        return self.auth.login(self._client)
 
     def _next_user_agent(self) -> str:
         if not self.rotate_ua:
@@ -198,9 +337,53 @@ class HttpDispatcher:
         req_headers = {"User-Agent": self._next_user_agent()}
         if headers:
             req_headers.update(headers)
+        # Gắn token phiên (không đè header Authorization đã truyền tường minh).
+        if self.auth is not None and self.auth.header_name not in req_headers:
+            req_headers.update(self.auth.auth_headers())
         if self.xff_rotate and "X-Forwarded-For" not in req_headers:
             req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
         self.last_user_agent = req_headers["User-Agent"]
+
+        result = self._request_once(
+            method=method,
+            target_url=target_url,
+            params=params,
+            json_data=json_data,
+            data=data,
+            req_headers=req_headers,
+            bypass_detection_keywords=bypass_detection_keywords,
+        )
+        # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
+        if (
+            result.status_code == 401
+            and self.auth is not None
+            and (self.auth.username or self.auth.password)
+        ):
+            if self.auth.login(self._client):
+                req_headers.update(self.auth.auth_headers())
+                result = self._request_once(
+                    method=method,
+                    target_url=target_url,
+                    params=params,
+                    json_data=json_data,
+                    data=data,
+                    req_headers=req_headers,
+                    bypass_detection_keywords=bypass_detection_keywords,
+                )
+        return result
+
+    def _request_once(
+        self,
+        method: str,
+        target_url: str,
+        params: dict[str, Any] | None = None,
+        json_data: dict[str, Any] | None = None,
+        data: Any = None,
+        req_headers: dict[str, str] | None = None,
+        bypass_detection_keywords: list[str] | None = None,
+    ) -> DispatchResult:
+        """Một lần gửi request (kèm jitter) + parse telemetry, không retry."""
+        req_headers = dict(req_headers or {})
 
         # Jitter: trễ ngẫu nhiên trước mỗi request để phá nhịp đều đặn (chỉ khi bật).
         if self.jitter:

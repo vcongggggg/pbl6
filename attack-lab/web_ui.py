@@ -43,7 +43,7 @@ from agent.pentest_advisor import PentestDQNAdvisor
 from agent.poc_generator import PoCGenerator
 from agent.recon import APIReconAgent
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
-from agent.tools import confirm_exploitation, needs_exploitation_confirmation, pick_user_agent, random_xff_ip
+from agent.tools import AuthSession, confirm_exploitation, needs_exploitation_confirmation, pick_user_agent, random_xff_ip
 from agent.traffic_capture import TrafficCaptureStore
 from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 
@@ -461,6 +461,10 @@ async def attack_stream(
     xff_rotate: bool = Query(default=False),
     blind: bool = Query(default=False),
     oob: bool = Query(default=False),
+    auth_login: str | None = Query(default=None, max_length=256),
+    auth_user: str | None = Query(default=None, max_length=256),
+    auth_pass: str | None = Query(default=None, max_length=512),
+    auth_token: str | None = Query(default=None, max_length=4096),
 ) -> StreamingResponse:
     target = validate_http_url(target_url)
     spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
@@ -515,6 +519,49 @@ async def attack_stream(
         round_no = 0
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0), follow_redirects=False) as client:
+            # Phiên đăng nhập (tùy chọn): login một lần bằng client dùng chung
+            # (cookie phiên do client giữ), mọi request sau đó mang token.
+            auth_session: AuthSession | None = None
+            auth_ok = False
+            if auth_login or auth_user or auth_pass or auth_token:
+                auth_session = AuthSession(
+                    base_url=target,
+                    login_path=auth_login or "/api/v1/vulnerable/auth/login/",
+                    username=auth_user or "",
+                    password=auth_pass or "",
+                    token=auth_token,
+                )
+                auth_ok = await auth_session.login_async(client)
+                yield _sse_frame(
+                    "auth",
+                    {"logged_in": auth_ok, "has_token": bool(auth_session.token)},
+                )
+
+            def _with_auth(headers: dict[str, str]) -> dict[str, str]:
+                if auth_session is not None:
+                    for hk, hv in auth_session.auth_headers().items():
+                        headers.setdefault(hk, hv)
+                return headers
+
+            async def _request_with_auth_retry(
+                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str]
+            ) -> httpx.Response:
+                resp = await client.request(
+                    method=method, url=url, params=params, json=json_data, data=form_data, headers=headers
+                )
+                # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
+                if (
+                    resp.status_code == 401
+                    and auth_session is not None
+                    and (auth_session.username or auth_session.password)
+                    and await auth_session.refresh_async(client)
+                ):
+                    headers = _with_auth(dict(headers))
+                    resp = await client.request(
+                        method=method, url=url, params=params, json=json_data, data=form_data, headers=headers
+                    )
+                return resp
+
             for idx_case, case in enumerate(selected_cases):
                 family = str(case.get("family") or "SQL_INJECTION")
                 baseline_payload = str(case.get("baseline_payload") or "")
@@ -531,18 +578,13 @@ async def attack_stream(
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
                 b_method, b_url, b_params, b_json, b_form = _build_http_request_parts(target, case, benign_val)
-                b_headers = _next_stealth_headers(rotate_ua, xff_rotate)
+                b_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
                 for hk, hv in (case.get("replay_headers") or {}).items():
                     b_headers[str(hk)] = str(hv)
                 baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
                 try:
-                    b_resp = await client.request(
-                        method=b_method,
-                        url=b_url,
-                        params=b_params,
-                        json=b_json,
-                        data=b_form,
-                        headers=b_headers,
+                    b_resp = await _request_with_auth_retry(
+                        b_method, b_url, b_params, b_json, b_form, b_headers
                     )
                     b_txt = b_resp.text[:2000]
                     baseline_obs = {
@@ -643,16 +685,11 @@ async def attack_stream(
                     body_text = ""
                     content_type = ""
                     try:
-                        req_headers = _next_stealth_headers(rotate_ua, xff_rotate)
+                        req_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
                         for hk, hv in (case.get("replay_headers") or {}).items():
                             req_headers[str(hk)] = str(hv)
-                        resp = await client.request(
-                            method=method,
-                            url=req_url,
-                            params=params,
-                            json=json_data,
-                            data=form_data,
-                            headers=req_headers,
+                        resp = await _request_with_auth_retry(
+                            method, req_url, params, json_data, form_data, req_headers
                         )
                         status_code = int(resp.status_code)
                         content_type = resp.headers.get("content-type", "")
@@ -762,7 +799,7 @@ async def attack_stream(
                             tb0 = time.perf_counter()
                             await client.request(
                                 method=b_m, url=b_u, params=b_p, json=b_j, data=b_f,
-                                headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                                headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                             )
                             baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
                         baseline_samples.sort()
@@ -776,7 +813,7 @@ async def attack_stream(
                             tp0 = time.perf_counter()
                             await client.request(
                                 method=p_m, url=p_u, params=p_p, json=p_j, data=p_f,
-                                headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                                headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                             )
                             probe_ms = (time.perf_counter() - tp0) * 1000.0
                             verdict_b = time_based_verdict(baseline_ms, probe_ms, delay_s)
@@ -813,7 +850,7 @@ async def attack_stream(
                         o_m, o_u, o_p, o_j, o_f = _build_http_request_parts(target, case, callback)
                         await client.request(
                             method=o_m, url=o_u, params=o_p, json=o_j, data=o_f,
-                            headers=_next_stealth_headers(rotate_ua, xff_rotate),
+                            headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                         )
                         hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
                         yield _sse_frame(
@@ -841,6 +878,11 @@ async def attack_stream(
                 "rate_limited": rate_limited,
                 "other": other,
                 "avg_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+                "auth": {
+                    "used": auth_session is not None,
+                    "logged_in": auth_ok,
+                    "has_token": bool(auth_session.token) if auth_session else False,
+                },
             },
         )
 

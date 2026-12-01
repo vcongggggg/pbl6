@@ -414,3 +414,86 @@ def test_online_rl_session_adaptation_and_sitemap_discovery() -> None:
     assert any(ep["path"] == "/v2/catalog" for ep in meta["endpoints"])
     assert len(cases) >= 1
     assert np.isfinite(1.0)
+
+
+def test_stream_auth_login_attaches_token_to_probes() -> None:
+    """Stream với ?auth_login/--auth-user/--auth-pass: login 1 lần rồi mọi
+    probe mang Authorization: Bearer <token>; event auth + done báo trạng thái."""
+    fake_cases = [
+        {
+            "endpoint": "/api/books/search",
+            "method": "GET",
+            "family": "SQL_INJECTION",
+            "campaign": "sqli",
+            "param_name": "q",
+            "request_type": "query",
+            "baseline_payload": "' OR 1=1--",
+            "extra_fields": {},
+            "bypass_keywords": [],
+        }
+    ]
+    seen_auth: list[str] = []
+
+    class _FakeAuthAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def request(self, *args, **kwargs):
+            method = args[0] if args else kwargs.get("method", "")
+            url = str(args[1] if len(args) > 1 else kwargs.get("url", ""))
+            headers = kwargs.get("headers") or (args[5] if len(args) > 5 else {}) or {}
+            if "auth/login" in url:
+                return httpx.Response(200, json={"access_token": "stream-tok"})
+            seen_auth.append(headers.get("Authorization", ""))
+            if len(seen_auth) == 1:
+                return httpx.Response(200, text='{"results":[]}')
+            if len(seen_auth) == 2:
+                return httpx.Response(403, text='{"detail":"Blocked by WAF"}')
+            return httpx.Response(200, text='{"results":[]}')
+
+    test_client = TestClient(web_ui.app)
+    with (
+        patch.object(
+            web_ui,
+            "_synthesize_cases",
+            return_value=(
+                {
+                    "target_url": "http://127.0.0.1:8000",
+                    "spec_source": "mock_openapi",
+                    "endpoints_discovered": 1,
+                    "cases_synthesized": 1,
+                    "used_fallback": False,
+                    "endpoints": [],
+                },
+                fake_cases,
+            ),
+        ),
+        patch.object(web_ui.httpx, "AsyncClient", _FakeAuthAsyncClient),
+    ):
+        r_stream = test_client.get(
+            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=dqn"
+            "&max_attempts=3&max_cases=1"
+            "&auth_login=/api/v1/vulnerable/auth/login/&auth_user=u1&auth_pass=p1"
+        )
+        assert r_stream.status_code == 200
+
+    events: dict[str, list[dict]] = {}
+    for block in r_stream.text.strip().split("\n\n"):
+        lines = block.splitlines()
+        ev_names = [ln[7:].strip() for ln in lines if ln.startswith("event:")]
+        data_ln = next((ln[5:].strip() for ln in lines if ln.startswith("data:")), None)
+        if ev_names and data_ln:
+            events.setdefault(ev_names[0], []).append(json.loads(data_ln))
+
+    assert events["auth"][0]["logged_in"] is True
+    assert events["auth"][0]["has_token"] is True
+    assert events["done"][0]["auth"]["logged_in"] is True
+    assert events["done"][0]["auth"]["used"] is True
+    # Mọi request sau login (baseline + 2 probe) đều mang token.
+    assert seen_auth == ["Bearer stream-tok"] * 3

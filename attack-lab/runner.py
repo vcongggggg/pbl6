@@ -36,7 +36,7 @@ try:
     from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
     from agent.synthesizer import OpenAPIPayloadSynthesizer
-    from agent.tools import DispatchResult, HttpDispatcher, confirm_exploitation
+    from agent.tools import AuthSession, DispatchResult, HttpDispatcher, confirm_exploitation
     from environment.actions import ACTIONS
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
@@ -48,7 +48,7 @@ except ImportError:
     from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
-    from .agent.tools import DispatchResult, HttpDispatcher, confirm_exploitation  # type: ignore
+    from .agent.tools import AuthSession, DispatchResult, HttpDispatcher, confirm_exploitation  # type: ignore
     from .environment.actions import ACTIONS  # type: ignore
     from .environment.pentest_env import (  # type: ignore
         encode_pentest_state_64d,
@@ -814,6 +814,11 @@ def run_campaign(
     logic_tests: tuple[str, ...] | str = ("jwt", "csrf", "race", "price", "mass_assignment"),
     logic_token: str | None = None,
     logic_concurrency: int = 10,
+    auth: AuthSession | None = None,
+    auth_login: str | None = None,
+    auth_user: str | None = None,
+    auth_pass: str | None = None,
+    auth_token: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -853,13 +858,32 @@ def run_campaign(
     if dry_run:
         dispatcher = DryRunDispatcher(mode=mode)
     else:
+        # Phiên đăng nhập (tùy chọn): dựng từ flag --auth-* rồi login trước
+        # campaign; mọi request sau đó mang token + cookie phiên tự động.
+        auth_session = auth
+        if auth_session is None and (auth_login or auth_user or auth_pass or auth_token):
+            auth_session = AuthSession(
+                base_url=target,
+                login_path=auth_login or "/api/v1/vulnerable/auth/login/",
+                username=auth_user or "",
+                password=auth_pass or "",
+                token=auth_token,
+            )
         dispatcher = HttpDispatcher(
             base_url=target,
             timeout=6.0,
             rotate_ua=rotate_ua,
             jitter=jitter,
             xff_rotate=xff_rotate,
+            auth=auth_session,
         )
+        if auth_session is not None:
+            if dispatcher.login():
+                logger.info("Auth session: login thành công (token=%s)", bool(auth_session.token))
+                if logic_token is None and auth_session.token:
+                    logic_token = auth_session.token
+            else:
+                logger.warning("Auth session: login THẤT BẠI — campaign chạy không xác thực")
 
     blind_verifier = BlindVerifier(delay_s=blind_delay) if blind else None
     oob_server: OOBCallbackServer | None = None
@@ -1249,6 +1273,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=10,
         help="Số request đồng thời cho kiểm thử race condition.",
     )
+    parser.add_argument(
+        "--auth-login",
+        default=None,
+        help="Đường dẫn endpoint login (vd /api/v1/vulnerable/auth/login/); kèm --auth-user/--auth-pass để login trước campaign.",
+    )
+    parser.add_argument(
+        "--auth-user",
+        default=None,
+        help="Tài khoản dùng để login trước campaign.",
+    )
+    parser.add_argument(
+        "--auth-pass",
+        default=None,
+        help="Mật khẩu dùng để login trước campaign.",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=None,
+        help="Token tĩnh (Bearer) dùng cho mọi request, không cần login.",
+    )
     return parser
 
 
@@ -1280,6 +1324,10 @@ def main(args: list[str] | None = None) -> int:
             logic_tests=parsed.logic_tests,
             logic_token=parsed.logic_token,
             logic_concurrency=parsed.logic_concurrency,
+            auth_login=parsed.auth_login,
+            auth_user=parsed.auth_user,
+            auth_pass=parsed.auth_pass,
+            auth_token=parsed.auth_token,
         )
         return 0
     except Exception as exc:
