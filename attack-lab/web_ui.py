@@ -43,7 +43,7 @@ from agent.pentest_advisor import PentestDQNAdvisor
 from agent.poc_generator import PoCGenerator
 from agent.recon import APIReconAgent
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
-from agent.tools import pick_user_agent, random_xff_ip
+from agent.tools import confirm_exploitation, needs_exploitation_confirmation, pick_user_agent, random_xff_ip
 from agent.traffic_capture import TrafficCaptureStore
 from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 
@@ -663,6 +663,20 @@ async def attack_stream(
 
                     last_status_code = status_code
                     verdict = classify_blackbox_verdict(status_code, body_text, bypass_keywords, baseline=baseline_obs)
+                    # Xác nhận khai thác: với XSS/traversal/cmd, nhãn theo
+                    # keyword heuristic là chưa đủ — verdict được quyết định
+                    # bằng bằng chứng trong response (phản chiếu canary,
+                    # nội dung file thật, output lệnh thật):
+                    #   confirmed -> EXPLOITED (kể cả khi heuristic chỉ nói
+                    #   PASSED_WAF, vì phản chiếu/nội dung file/output lệnh
+                    #   chính là bằng chứng khai thác);
+                    #   không confirmed -> PASSED_WAF (vượt WAF nhưng chưa
+                    #   chứng minh khai thác được).
+                    # Các verdict khác (BLOCKED, BYPASSED_REDACTED...) giữ
+                    # nguyên. SQLi giữ nguyên vì đã có blind/OOB riêng.
+                    confirmed = confirm_exploitation(family, current_payload, body_text)
+                    if verdict in ("EXPLOITED", "PASSED_WAF") and needs_exploitation_confirmation(family):
+                        verdict = "EXPLOITED" if confirmed else "PASSED_WAF"
                     if strategy == "dqn" and attempt > 1:
                         if 200 <= status_code < 300:
                             _ADVISOR.record_feedback(current_action, 0.5)
@@ -714,6 +728,7 @@ async def attack_stream(
                         "baseline_status": baseline_obs["status_code"],
                         "latency_ms": latency_ms,
                         "verdict": verdict,
+                        "confirmed": confirmed,
                         "content_type": content_type,
                         "body_preview": body_text[:400],
                         "q_ranking": q_ranking,
@@ -1182,7 +1197,7 @@ _CONSOLES_HTML = """<!doctype html>
         ? p.q_ranking.map(q => `${q.selected ? "[PICK] " : "       "}${q.action} (${q.transformation}) = Q:${q.q_value}`).join("\\n")
         : "(No DQN ranking in this step)";
       document.getElementById("inspector").innerHTML = `
-        <div><b>${p.method} ${p.endpoint}</b> — HTTP <b>${p.status_code}</b> (${p.verdict}, ${p.latency_ms} ms)</div>
+        <div><b>${p.method} ${p.endpoint}</b> — HTTP <b>${p.status_code}</b> (${p.verdict}${p.confirmed ? ", confirmed ✓" : ""}, ${p.latency_ms} ms)</div>
         <div style="margin-top:8px;color:#94a3b8">Payload Sent (${p.transformation}):</div>
         <pre>${esc(p.payload_sent)}</pre>
         <div style="margin-top:8px;color:#94a3b8">Black-Box HTTP Body Preview:</div>
@@ -1303,7 +1318,7 @@ _CONSOLES_HTML = """<!doctype html>
           <td>${esc(p.action_id)}</td>
           <td>${p.status_code}</td>
           <td>${p.latency_ms} ms</td>
-          <td class="v-${esc(p.verdict)}">${esc(p.verdict)}</td>
+          <td class="v-${esc(p.verdict)}">${esc(p.verdict)}${p.confirmed ? " ✓" : ""}</td>
         `;
         document.getElementById("probe-rows").appendChild(tr);
         showDetail(p.round);
@@ -1380,6 +1395,7 @@ _CONSOLES_HTML = """<!doctype html>
         baseline_status: p.baseline_status || 0,
         latency_ms: p.latency_ms,
         verdict: p.verdict,
+        confirmed: p.confirmed || false,
         poc_curl: p.poc_curl || null,
       }));
       const summary = window.__evalSummary || {
@@ -1425,9 +1441,9 @@ _CONSOLES_HTML = """<!doctype html>
         "- Strategy: " + (rep.meta.strategy || "N/A") + " | Campaign: " + (rep.meta.campaign || "all"),
         "- Summary: Sent=" + s.sent + ", Blocked(403)=" + s.blocked + ", RateLimit(429)=" + s.rate_limited + ", PassedWAF=" + s.passed_waf + ", Exploited=" + s.exploited + ", Mitigation=" + s.mitigation_rate_pct + "%, AvgRTT=" + s.avg_latency_ms + "ms",
         "",
-        "| Round | Endpoint | OWASP Family | Action | HTTP (Base) | RTT | Verdict |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-        ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " |"),
+        "| Round | Endpoint | OWASP Family | Action | HTTP (Base) | RTT | Verdict | Confirmed |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " | " + (r.confirmed ? "yes" : "no") + " |"),
       ];
       const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\\n```sh\\n" + r.poc_curl + "\\n```");
       if (rep.blind_oob && rep.blind_oob.length) {

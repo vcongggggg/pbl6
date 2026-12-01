@@ -27,7 +27,7 @@ from agent.evasion import EvasionEngine  # noqa: E402
 from agent.exploits import LogicExploitEngine, _tamper_token_signature  # noqa: E402
 from agent.oob import BlindVerifier, OOBCallbackServer  # noqa: E402
 from agent.poc_generator import PoCGenerator  # noqa: E402
-from agent.tools import DispatchResult  # noqa: E402
+from agent.tools import DispatchResult, confirm_exploitation, needs_exploitation_confirmation  # noqa: E402
 from runner import _save_poc_files, execute_endpoint_test  # noqa: E402
 from test_wireup_features import _mock_sync_client  # noqa: E402
 
@@ -483,3 +483,70 @@ def test_blind_oob_results_persist_into_export() -> None:
     oob_block = oob_block[:oob_block.index('addEventListener("done"')]
     assert 'document.getElementById("probe-rows").appendChild(tr)' in oob_block
     assert "<td>oob</td>" in oob_block
+
+
+# ---------------------------------------------------------------------------
+# Nâng cấp red team (01/12/2026): xác nhận khai thác cho XSS/traversal/cmd
+# ---------------------------------------------------------------------------
+
+XSS_PAYLOAD = "<script>alert('PBL6_XSS')</script>"
+
+
+def test_confirm_xss_reflected_canary() -> None:
+    assert confirm_exploitation("XSS", XSS_PAYLOAD, '{"comment": "<script>alert(\'PBL6_XSS\')</script>"}')
+    # Đổi case + encode entity vẫn nhận ra (canary không phân biệt hoa/thường, giải mã entity).
+    assert confirm_exploitation("XSS", XSS_PAYLOAD, "&lt;script&gt;alert(&#x27;PBL6_xss&#x27;)&lt;/script&gt;")
+    assert confirm_exploitation("XSS", "<SCRIPT>ALERT('PBL6_XSS')</SCRIPT>", "<script>alert('pbl6_xss')</script>")
+    # Không phản chiếu -> không xác nhận.
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, '{"results": []}')
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, "")
+    # Payload không mang canary thì không xác nhận được (kiểm tra thẻ
+    # <script> chung chung sẽ false positive vì trang thường cũng có script).
+    assert not confirm_exploitation("XSS", "<script>alert(1)</script>", "<script>alert(1)</script>")
+
+
+def test_confirm_traversal_file_content() -> None:
+    assert confirm_exploitation("PATH_TRAVERSAL", "../../etc/passwd", "root:x:0:0:root:/root:/bin/bash\nbin:x:1:1")
+    assert confirm_exploitation("PATH_TRAVERSAL", "../../base.py", "SECRET_KEY = 'abc'\nINSTALLED_APPS = []")
+    assert confirm_exploitation("PATH_TRAVERSAL", "../../x", "DATABASES = {'default': {}}")
+    # Chỉ có tên file/không có nội dung -> không xác nhận.
+    assert not confirm_exploitation("PATH_TRAVERSAL", "../../etc/passwd", '{"detail": "Not Found"}')
+    assert not confirm_exploitation("PATH_TRAVERSAL", "../../etc/passwd", "root user not found")
+
+
+def test_confirm_cmd_output() -> None:
+    assert confirm_exploitation("COMMAND_INJECTION", "127.0.0.1; id", "uid=1000(user) gid=1000(user)")
+    assert confirm_exploitation("COMMAND_INJECTION", "127.0.0.1; whoami", "root\n")
+    assert confirm_exploitation("COMMAND_INJECTION", "127.0.0.1; ping -c1 x", "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64")
+    assert not confirm_exploitation("COMMAND_INJECTION", "127.0.0.1; whoami", '{"results": []}')
+    assert not confirm_exploitation("COMMAND_INJECTION", "127.0.0.1; whoami", "root user is not allowed")
+
+
+def test_confirm_other_families_not_covered() -> None:
+    # SQLi đã có blind/OOB riêng; SSRF có OOB; họ lạ -> False.
+    assert not confirm_exploitation("SQL_INJECTION", "' OR 1=1 --", '{"results": []}')
+    assert not confirm_exploitation("SSRF", "http://169.254.169.254", '{"fetched": true}')
+    assert not confirm_exploitation("BOLA_IDOR", "2", '{"id": 2}')
+
+
+def test_needs_confirmation_scope() -> None:
+    assert needs_exploitation_confirmation("XSS")
+    assert needs_exploitation_confirmation("PATH_TRAVERSAL")
+    assert needs_exploitation_confirmation("COMMAND_INJECTION")
+    assert not needs_exploitation_confirmation("SQL_INJECTION")
+    assert not needs_exploitation_confirmation("SSRF")
+    assert not needs_exploitation_confirmation("BOLA_IDOR")
+
+
+def test_verdict_downgrades_unconfirmed_xss() -> None:
+    baseline = {"status_code": 200, "length": 10, "body_low": '{"results": []}', "json_keys": {"results"}}
+    body = '{"comment": "created", "id": 7}'
+    # Keyword heuristic cho EXPLOITED nhưng không có phản chiếu -> hạ xuống PASSED_WAF.
+    assert web_ui.classify_blackbox_verdict(
+        200, body, ["comment", "id"], baseline=baseline
+    ) == "EXPLOITED"
+    # (Kiểm tra downgrade qua stream thì cần live; ở đây assert helper dùng trong stream.)
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, body)
+    # Có phản chiếu -> giữ EXPLOITED.
+    reflected = '{"comment": "<script>alert(\'PBL6_XSS\')</script>", "id": 7}'
+    assert confirm_exploitation("XSS", XSS_PAYLOAD, reflected)

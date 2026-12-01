@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import html
 import logging
 import random
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
@@ -40,6 +42,82 @@ def random_xff_ip(rng: random.Random) -> str:
     if rng.random() < 0.5:
         return f"10.{rng.randint(0, 255)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
     return f"192.168.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+
+
+# Dấu hiệu nội dung file khi khai thác path traversal thành công (vd: đọc
+# được /etc/passwd hoặc settings/base.py của Django).
+_TRAVERSAL_CONTENT_SIGNS: tuple[str, ...] = (
+    r"root:x:0:0",
+    r"root:.*:0:0:",
+    r"SECRET_KEY\s*=",
+    r"INSTALLED_APPS\s*=",
+    r"DATABASES\s*=",
+    r"\[extensions\]",
+)
+
+# Dấu hiệu output lệnh khi command injection thành công (vd: `id`, `whoami`,
+# `ping` — output thật của lệnh, không phải echo lại payload).
+_CMD_OUTPUT_SIGNS: tuple[str, ...] = (
+    r"uid=\d+\(",
+    r"gid=\d+\(",
+    r"bytes from \d",
+    r"ttl=\d+",
+    r"(?m)^root$",
+)
+
+
+def needs_exploitation_confirmation(family: str) -> bool:
+    """True khi verdict EXPLOITED của họ này phải có bằng chứng xác nhận
+    (confirm_exploitation) mới được giữ — áp dụng cho XSS, traversal và
+    command injection, nơi keyword heuristic rất dễ false positive. SQLi
+    giữ nguyên vì đã có blind/OOB; SSRF có OOB; auth bypass / BOLA / mass
+    assignment có tín hiệu riêng (token, dữ liệu đối tượng) đủ mạnh.
+    """
+    fam = (family or "").upper()
+    return (
+        "XSS" in fam
+        or "TRAVERSAL" in fam
+        or "PATH" in fam
+        or "LFI" in fam
+        or "CMD" in fam
+        or "COMMAND" in fam
+    )
+
+
+def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
+    """Xác nhận khai thác thành công bằng bằng chứng trong response, thay vì
+    chỉ tin keyword heuristic (verdict EXPLOITED cũ).
+
+    - XSS: canary `PBL6_XSS` trong payload xuất hiện nguyên văn trong
+      response (giải mã HTML entity + không phân biệt hoa thường) — tức là
+      payload bị phản chiếu ra trang. Chỉ canary mới được tính: kiểm tra
+      thẻ `<script` chung chung sẽ false positive vì trang bình thường
+      cũng chứa thẻ script. Mọi payload XSS do tool sinh ra đều mang
+      canary này (baseline + mọi tamper đều giữ nguyên nó).
+    - Traversal: response chứa nội dung thật của file đích (dòng `root:x:0:0`
+      của /etc/passwd, `SECRET_KEY`/`INSTALLED_APPS` của settings/base.py...).
+    - Command injection: response chứa output thật của lệnh (`uid=...`,
+      `gid=...`, `bytes from ...`, `ttl=...`, dòng `root` của `whoami`).
+    - SQLi và họ khác: False — SQLi đã có xác nhận riêng bằng time-based
+      blind (BlindVerifier) và OOB; các họ còn lại chưa có cơ chế xác nhận.
+
+    Trả False khi body trống hoặc không khớp dấu hiệu nào. Đây là tín hiệu
+    xác nhận (confirmation), không phải chẩn đoán tuyệt đối: phản chiếu vẫn
+    có thể chưa đủ để thực thi (vd: XSS bị CSP chặn), nhưng đã mạnh hơn
+    nhiều so với việc chỉ thấy keyword trong response.
+    """
+    if not body_text or not payload:
+        return False
+    fam = (family or "").upper()
+    if "XSS" in fam:
+        decoded = html.unescape(body_text).lower()
+        sent = payload.lower()
+        return "pbl6_xss" in sent and "pbl6_xss" in decoded
+    if "TRAVERSAL" in fam or "PATH" in fam or "LFI" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
+    if "CMD" in fam or "COMMAND" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _CMD_OUTPUT_SIGNS)
+    return False
 
 
 @dataclass

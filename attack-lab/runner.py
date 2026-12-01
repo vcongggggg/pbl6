@@ -36,7 +36,7 @@ try:
     from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
     from agent.synthesizer import OpenAPIPayloadSynthesizer
-    from agent.tools import DispatchResult, HttpDispatcher
+    from agent.tools import DispatchResult, HttpDispatcher, confirm_exploitation
     from environment.actions import ACTIONS
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
@@ -48,7 +48,7 @@ except ImportError:
     from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
-    from .agent.tools import DispatchResult, HttpDispatcher  # type: ignore
+    from .agent.tools import DispatchResult, HttpDispatcher, confirm_exploitation  # type: ignore
     from .environment.actions import ACTIONS  # type: ignore
     from .environment.pentest_env import (  # type: ignore
         encode_pentest_state_64d,
@@ -555,6 +555,7 @@ def execute_endpoint_test(
     poc_files: list[str] = []
     chain_attempted = False
     consecutive_blocks = 0
+    case_confirmed = False
 
     effective_rounds = 1 if mode == "replay" else max_rounds
 
@@ -581,6 +582,12 @@ def execute_endpoint_test(
             )
 
         final_threat_score = dispatch_res.waf_threat_score
+        # Xác nhận khai thác bằng bằng chứng trong response (phản chiếu
+        # canary XSS, nội dung file thật, output lệnh thật). `bypassed` vẫn
+        # giữ nghĩa cũ (payload vượt WAF) để không đổi luồng chain/break;
+        # `confirmed` là tín hiệu riêng, mạnh hơn, ghi vào report.
+        round_confirmed = confirm_exploitation(family, current_payload, dispatch_res.response_body)
+        case_confirmed = case_confirmed or round_confirmed
         round_info = {
             "round": attempt,
             "technique": current_technique,
@@ -591,6 +598,7 @@ def execute_endpoint_test(
             "threat_score": dispatch_res.waf_threat_score,
             "latency_ms": dispatch_res.latency_ms,
             "confirmed_bypass": dispatch_res.confirmed_bypass,
+            "exploitation_confirmed": round_confirmed,
             "error_message": dispatch_res.error_message,
             "user_agent": getattr(dispatch_res, "user_agent", None),
         }
@@ -770,6 +778,7 @@ def execute_endpoint_test(
         "family": family,
         "target_param": param_name,
         "success": bypassed,
+        "exploitation_confirmed": case_confirmed,
         "total_rounds": len(rounds_telemetry),
         "winning_technique": current_technique if bypassed else None,
         "baseline_payload": baseline_payload,
