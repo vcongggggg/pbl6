@@ -309,6 +309,8 @@ class HttpDispatcher:
         xff_rotate: bool = False,
         seed: int | None = None,
         auth: AuthSession | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.proxy_prefix = proxy_prefix
@@ -325,6 +327,10 @@ class HttpDispatcher:
         # Phiên đăng nhập (tùy chọn): login trước, gắn token vào mọi request,
         # login lại 1 lần khi gặp 401. Cookie phiên do client giữ tự động.
         self.auth = auth
+        # Retry: gửi lại khi lỗi mạng (status 0) hoặc 429/5xx, backoff hàm mũ
+        # (0.5s, 1s, 2s... tối đa 5s/lần). Mặc định 0 = không retry (hành vi cũ).
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
 
     def login(self) -> bool:
         """Login bằng phiên AuthSession đã gắn (False khi không có phiên)."""
@@ -425,35 +431,58 @@ class HttpDispatcher:
             if delay > 0:
                 time.sleep(delay)
 
-        start_time = time.perf_counter()
-        try:
-            resp = self._client.request(
-                method=method.upper(),
-                url=target_url,
-                params=params,
-                json=json_data,
-                data=data,
-                headers=req_headers,
-                files=files,
-            )
+        # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ, tối đa 5s).
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            start_time = time.perf_counter()
+            try:
+                resp = self._client.request(
+                    method=method.upper(),
+                    url=target_url,
+                    params=params,
+                    json=json_data,
+                    data=data,
+                    headers=req_headers,
+                    files=files,
+                )
+            except Exception as exc:
+                last_exc = exc
+                latency_ms = (time.perf_counter() - start_time) * 1000.0
+                logger.warning("HTTP dispatch connection error to %s: %s", target_url, exc)
+                if attempt < self.max_retries:
+                    time.sleep(min(5.0, self.retry_backoff_s * (2 ** attempt)))
+                    continue
+                return DispatchResult(
+                    status_code=0,
+                    response_body="",
+                    latency_ms=latency_ms,
+                    is_blocked=False,
+                    error_message=str(exc),
+                    user_agent=req_headers["User-Agent"],
+                )
             latency_ms = (time.perf_counter() - start_time) * 1000.0
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                logger.debug(
+                    "HTTP %s on %s — retry %d/%d",
+                    resp.status_code, target_url, attempt + 1, self.max_retries,
+                )
+                time.sleep(min(5.0, self.retry_backoff_s * (2 ** attempt)))
+                continue
             return self._parse_response(
                 resp=resp,
                 latency_ms=latency_ms,
                 bypass_keywords=bypass_detection_keywords,
                 user_agent=req_headers["User-Agent"],
             )
-        except Exception as exc:
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-            logger.warning("HTTP dispatch connection error to %s: %s", target_url, exc)
-            return DispatchResult(
-                status_code=0,
-                response_body="",
-                latency_ms=latency_ms,
-                is_blocked=False,
-                error_message=str(exc),
-                user_agent=req_headers["User-Agent"],
-            )
+        # Không tới được đây (mọi nhánh đều return), giữ để type-checker yên tâm.
+        return DispatchResult(
+            status_code=0,
+            response_body="",
+            latency_ms=0.0,
+            is_blocked=False,
+            error_message=str(last_exc) if last_exc else "unknown dispatch error",
+            user_agent=req_headers["User-Agent"],
+        )
 
     def _parse_response(
         self,

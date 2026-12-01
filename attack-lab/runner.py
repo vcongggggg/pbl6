@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
@@ -17,6 +18,7 @@ import os
 import secrets
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -36,6 +38,7 @@ try:
     from agent.pentest_advisor import PentestDQNAdvisor
     from agent.poc_generator import PoCGenerator
     from agent.recon import APIReconAgent
+    from agent.store import RunStore, case_key, result_key
     from agent.synthesizer import OpenAPIPayloadSynthesizer
     from agent.tools import AuthSession, DispatchResult, HttpDispatcher, SqlmapApiWrapper, confirm_exploitation
     from environment.actions import ACTIONS
@@ -49,6 +52,7 @@ except ImportError:
     from .agent.pentest_advisor import PentestDQNAdvisor  # type: ignore
     from .agent.poc_generator import PoCGenerator  # type: ignore
     from .agent.recon import APIReconAgent  # type: ignore
+    from .agent.store import RunStore, case_key, result_key  # type: ignore
     from .agent.synthesizer import OpenAPIPayloadSynthesizer  # type: ignore
     from .agent.tools import AuthSession, DispatchResult, HttpDispatcher, SqlmapApiWrapper, confirm_exploitation  # type: ignore
     from .environment.actions import ACTIONS  # type: ignore
@@ -555,6 +559,12 @@ def _save_poc_files(
         return []
 
 
+def _locked_recommend(advisor: Any, lock: threading.Lock, state: Any, specs: Any) -> tuple[Any, Any]:
+    """advisor.recommend dưới lock (chạy song song: tránh race trên _session_bias)."""
+    with lock:
+        return advisor.recommend(state, specs, top_k=5)
+
+
 def execute_endpoint_test(
     case: dict[str, Any],
     dispatcher: Any,
@@ -567,6 +577,7 @@ def execute_endpoint_test(
     blind_verifier: BlindVerifier | None = None,
     oob_server: OOBCallbackServer | None = None,
     oob_timeout: float = 5.0,
+    advisor_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     endpoint = case["endpoint"]
     method = case["method"].upper()
@@ -693,7 +704,11 @@ def execute_endpoint_test(
                                 consecutive_blocks=attempt,
                                 available_actions=valid_specs,
                             )
-                            best_spec, _ = advisor.recommend(state_64, valid_specs, top_k=5)
+                            best_spec, _ = (
+                                advisor.recommend(state_64, valid_specs, top_k=5)
+                                if advisor_lock is None
+                                else _locked_recommend(advisor, advisor_lock, state_64, valid_specs)
+                            )
                             if best_spec.transformation in available_techniques:
                                 selected_tech = best_spec.transformation
                 except Exception:
@@ -958,6 +973,10 @@ def run_campaign(
     crawl: bool = False,
     crawl_max_pages: int = 20,
     crawl_max_depth: int = 2,
+    concurrency: int = 1,
+    retries: int = 0,
+    retry_backoff: float = 0.5,
+    resume: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -1015,6 +1034,8 @@ def run_campaign(
             jitter=jitter,
             xff_rotate=xff_rotate,
             auth=auth_session,
+            max_retries=retries,
+            retry_backoff_s=retry_backoff,
         )
         if auth_session is not None:
             if dispatcher.login():
@@ -1039,7 +1060,28 @@ def run_campaign(
         else:
             advisor = DQNEvasionAdvisor(model_path=model_path)
 
-    if surface:
+    # Resume: chạy lại CHỈ các case chưa có kết quả của run cũ (campaign bị
+    # ngắt giữa chừng); bỏ qua bước tổng hợp case + crawl, dùng đúng case
+    # đã lưu. Kết quả cũ được gộp vào report cuối theo thứ tự case gốc.
+    resumed_from: str | None = None
+    resumed_results: list[dict[str, Any]] = []
+    resume_full_cases: list[dict[str, Any]] | None = None
+    if resume:
+        _store = RunStore(output_path.parent / "runs.db")
+        _old = _store.load_run(resume)
+        _store.close()
+        if _old is None:
+            raise ValueError(f"Không tìm thấy run {resume!r} trong store {output_path.parent / 'runs.db'}")
+        completed_keys = {result_key(r) for r in _old["results"]}
+        resume_full_cases = list(_old["cases"])
+        test_cases = [c for c in resume_full_cases if case_key(c) not in completed_keys]
+        resumed_results = list(_old["results"])
+        resumed_from = resume
+        logger.info(
+            "Resume run %s: %d/%d case đã xong, chạy tiếp %d case",
+            resume, len(resume_full_cases) - len(test_cases), len(resume_full_cases), len(test_cases),
+        )
+    elif surface:
         synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
         raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
         test_cases = filter_test_cases(campaign, test_cases=raw_cases)
@@ -1061,7 +1103,7 @@ def run_campaign(
     # Crawler (tùy chọn): đi theo link cùng host để phát hiện endpoint mà
     # OpenAPI/file surface bỏ sót; case mới được gộp vào test_cases (dedupe).
     crawl_report: dict[str, Any] | None = None
-    if crawl and not dry_run:
+    if crawl and not dry_run and not resume:
         try:
             crawler = Crawler(
                 base_url=target,
@@ -1101,23 +1143,37 @@ def run_campaign(
     all_latencies: list[float] = []
     all_threat_scores: list[float] = []
 
-    try:
-        for case in test_cases:
-            res = execute_endpoint_test(
-                case=case,
-                dispatcher=dispatcher,
-                engine=engine,
-                advisor=advisor,
-                mode=mode,
-                max_rounds=max_rounds,
-                chain_mode=chain_mode,
-                chain_length=chain_length,
-                blind_verifier=blind_verifier,
-                oob_server=oob_server,
-                oob_timeout=oob_timeout,
-            )
-            results.append(res)
+    # Lock cho DQN advisor khi chạy song song: recommend đọc _session_bias
+    # và chạy forward — khóa để 2 thread không đọc/ghi lệch nhau.
+    advisor_lock = threading.Lock() if concurrency > 1 and advisor is not None else None
 
+    def _run_one(case: dict[str, Any]) -> dict[str, Any]:
+        return execute_endpoint_test(
+            case=case,
+            dispatcher=dispatcher,
+            engine=engine,
+            advisor=advisor,
+            mode=mode,
+            max_rounds=max_rounds,
+            chain_mode=chain_mode,
+            chain_length=chain_length,
+            blind_verifier=blind_verifier,
+            oob_server=oob_server,
+            oob_timeout=oob_timeout,
+            advisor_lock=advisor_lock,
+        )
+
+    try:
+        # Concurrency: >1 thì chạy các case song song bằng thread pool (kết quả
+        # giữ đúng thứ tự case nhờ executor.map); mặc định 1 = tuần tự như cũ.
+        if concurrency and concurrency > 1:
+            workers = max(1, min(int(concurrency), 10))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_run_one, test_cases))
+        else:
+            results = [_run_one(c) for c in test_cases]
+
+        for res in results:
             total_requests += len(res["rounds"])
             for r in res["rounds"]:
                 if r["is_blocked"]:
@@ -1194,6 +1250,24 @@ def run_campaign(
         if oob_server is not None:
             oob_server.stop()
 
+    if resumed_from is not None and resume_full_cases:
+        # Gộp kết quả cũ + mới theo đúng thứ tự case gốc, tính lại summary.
+        _old_by_key = {result_key(r): r for r in resumed_results}
+        _new_by_key = {result_key(r): r for r in results}
+        _merged: list[dict[str, Any]] = []
+        for _c in resume_full_cases:
+            _k = case_key(_c)
+            if _k in _new_by_key:
+                _merged.append(_new_by_key[_k])
+            elif _k in _old_by_key:
+                _merged.append(_old_by_key[_k])
+        results = _merged
+        total_requests = sum(len(r.get("rounds", [])) for r in results)
+        blocked_count = sum(1 for r in results for rd in r.get("rounds", []) if rd.get("is_blocked"))
+        bypass_count = sum(1 for r in results if r.get("success"))
+        all_latencies = [rd["latency_ms"] for r in results for rd in r.get("rounds", []) if rd.get("latency_ms") is not None]
+        all_threat_scores = [float(rd["threat_score"]) for r in results for rd in r.get("rounds", []) if rd.get("threat_score") is not None]
+
     total_endpoints = len(results)
     bypass_rate_pct = round((bypass_count / total_endpoints * 100.0), 2) if total_endpoints > 0 else 0.0
     avg_latency = round(sum(all_latencies) / len(all_latencies), 2) if all_latencies else 0.0
@@ -1230,8 +1304,24 @@ def run_campaign(
         "payload_variants": payload_variants,
         "sqlmap": sqlmap_report,
         "crawl": crawl_report,
+        "concurrency": concurrency,
+        "retries": retries,
+        "resumed_from": resumed_from,
         "results": results,
     }
+
+    # Lưu run vào store (SQLite) để xem lịch sử + resume sau này. Dry-run
+    # cũng lưu (store nằm cạnh output_path, trong pytest là thư mục tạm).
+    run_id: str | None = None
+    try:
+        _store = RunStore(output_path.parent / "runs.db")
+        _saved_cases = resume_full_cases if resume_full_cases is not None else test_cases
+        run_id = _store.save_run(report, _saved_cases, resumed_from=resumed_from)
+        _store.close()
+        report["run_id"] = run_id
+        logger.info("Saved campaign run %s to store %s", run_id, output_path.parent / "runs.db")
+    except Exception as exc:
+        logger.warning("Không lưu được run vào store: %s", exc)
 
     try:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1535,12 +1625,58 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2,
         help="Độ sâu tối đa crawler đi theo link (0 = chỉ trang chủ).",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Số case chạy song song (thread pool, tối đa 10; 1 = tuần tự như cũ).",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=0,
+        help="Số lần gửi lại mỗi request khi lỗi mạng hoặc 429/5xx (backoff hàm mũ 0.5s→5s).",
+    )
+    parser.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=0.5,
+        help="Độ trễ cơ sở (giây) cho retry backoff.",
+    )
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="Resume run cũ: chạy tiếp chỉ các case chưa có kết quả (vd --resume a1b2c3d4e5f6).",
+    )
+    parser.add_argument(
+        "--list-runs",
+        action="store_true",
+        default=False,
+        help="Liệt kê các run đã lưu trong store (artifacts/runs.db) rồi thoát.",
+    )
     return parser
 
 
 def main(args: list[str] | None = None) -> int:
     parser = build_arg_parser()
     parsed = parser.parse_args(args)
+
+    if parsed.list_runs:
+        store_path = Path(parsed.output).parent / "runs.db"
+        store = RunStore(store_path)
+        runs = store.list_runs()
+        store.close()
+        if not runs:
+            print(f"Chưa có run nào trong store {store_path}")
+        else:
+            print(f"Runs đã lưu trong {store_path}:")
+            for r in runs:
+                print(
+                    f"  {r['run_id']}  {r['started_at']}  {r['campaign']}/{r['mode']}  "
+                    f"{r['n_results']} kết quả  target={r['target_url']}"
+                    + (f"  (resume từ {r['resumed_from']})" if r["resumed_from"] else "")
+                )
+        return 0
 
     try:
         run_campaign(
@@ -1578,6 +1714,10 @@ def main(args: list[str] | None = None) -> int:
             crawl=parsed.crawl,
             crawl_max_pages=parsed.crawl_max_pages,
             crawl_max_depth=parsed.crawl_max_depth,
+            concurrency=parsed.concurrency,
+            retries=parsed.retries,
+            retry_backoff=parsed.retry_backoff,
+            resume=parsed.resume,
         )
         return 0
     except Exception as exc:

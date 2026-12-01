@@ -493,6 +493,7 @@ async def attack_stream(
     oob: bool = Query(default=False),
     payload_variants: int = Query(default=1, ge=1, le=5),
     crawl: bool = Query(default=False),
+    retries: int = Query(default=1, ge=0, le=3),
     auth_login: str | None = Query(default=None, max_length=256),
     auth_user: str | None = Query(default=None, max_length=256),
     auth_pass: str | None = Query(default=None, max_length=512),
@@ -578,21 +579,36 @@ async def attack_stream(
             async def _request_with_auth_retry(
                 method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None
             ) -> httpx.Response:
-                resp = await client.request(
-                    method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
-                )
-                # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
-                if (
-                    resp.status_code == 401
-                    and auth_session is not None
-                    and (auth_session.username or auth_session.password)
-                    and await auth_session.refresh_async(client)
-                ):
-                    headers = _with_auth(dict(headers))
-                    resp = await client.request(
-                        method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
-                    )
-                return resp
+                # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ,
+                # mặc định 1 lần — param ?retries= trên stream).
+                last_exc: Exception | None = None
+                for attempt in range(retries + 1):
+                    try:
+                        resp = await client.request(
+                            method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
+                        )
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < retries:
+                            await asyncio.sleep(min(5.0, 0.5 * (2 ** attempt)))
+                            continue
+                        raise
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                        await asyncio.sleep(min(5.0, 0.5 * (2 ** attempt)))
+                        continue
+                    # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
+                    if (
+                        resp.status_code == 401
+                        and auth_session is not None
+                        and (auth_session.username or auth_session.password)
+                        and await auth_session.refresh_async(client)
+                    ):
+                        headers = _with_auth(dict(headers))
+                        resp = await client.request(
+                            method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
+                        )
+                    return resp
+                raise last_exc if last_exc is not None else RuntimeError("request failed")
 
             for idx_case, case in enumerate(selected_cases):
                 family = str(case.get("family") or "SQL_INJECTION")
