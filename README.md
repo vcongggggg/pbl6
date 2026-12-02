@@ -10,10 +10,10 @@
 **Web API Security Platform** là giải pháp an ninh mạng toàn diện bảo vệ các dịch vụ Web API thông qua kiến trúc **Reverse Proxy WAF Gateway** kết hợp đa tầng phòng thủ (Defense-in-Depth), được triển khai theo mô hình **Thao trường Đối kháng Phân tán (Distributed Cyber Range)** giữa 2 máy tính vật lý qua mạng cục bộ (LAN):
 
 * **MÁY 1: BLUE TEAM (DEFENDER — Phụ trách: Ngô Văn Công — Blue Team):**
-  * **High-Concurrency Async WAF Gateway (FastAPI):** Lắng nghe trên `0.0.0.0:8000`, offload tác vụ kiểm tra CPU-bound ra worker thread (`anyio.to_thread.run_sync`), cache cấu hình `waf_mode` trên RAM TTL, ghi log SQLite WAL không chặn qua `BackgroundTasks` (đạt >= 150 RPS ở C=50).
+  * **High-Concurrency Async WAF Gateway (FastAPI):** Lắng nghe trên `0.0.0.0:8000`, offload tác vụ kiểm tra CPU-bound ra worker thread (`anyio.to_thread.run_sync`), cache cấu hình `waf_mode` trên RAM TTL, ghi log SQLite WAL không chặn qua single-writer worker queue (đạt >= 150 RPS ở C=50).
   * **Multi-Protocol Sniffer & Decapsulation:** Tự động nhận diện và bóc tách payload đa giao thức (`REST`, `GraphQL`, `SOAP/XML`, `JSON-RPC 2.0`), phát hiện GraphQL Deep Nesting DoS và XML XXE trên cả query và body.
   * **Positive Security Model (`SchemaValidator`):** Kiểm chứng hợp đồng OpenAPI 3.0 (HTTP method, path parameter types, query params, `Content-Type`, JSON body schema & `additionalProperties`).
-  * **Deterministic Rule Engine:** 16 signatures chuẩn hóa bằng `InputNormalizer` với sliding-window chống bypass tràn bộ đệm (SQLi, XSS, Path Traversal, Command Injection).
+  * **Deterministic Rule Engine:** 28 hardened signatures chuẩn hóa bằng `InputNormalizer` với sliding-window chống bypass tràn bộ đệm (SQLi, XSS, Path Traversal, Command Injection).
   * **Machine Learning Engine (Zero-Pickle + Fail-Closed SHA-256):**
     * Unified 26-D Feature Extractor dùng chung 100% giữa Training và Serving (Zero Training-Serving Skew).
     * **Champion Cost-Sensitive XGBoost (`xgb_v2.ubj`):** Phân loại đa lớp siêu nhanh (< 2.5ms tổng pipeline AI).
@@ -80,9 +80,11 @@ pbl6/
 
 ## 4. Khởi Chạy Hệ Thống
 
-### A. Khởi chạy bằng Docker Compose (Khuyến nghị — 1 Lệnh Checkout Sạch)
+### A. Khởi chạy bằng Docker Compose (Khuyến nghị)
 ```bash
-# Không cần tạo .env trước; tùy chọn đặt ADMIN_API_KEY & DEMO_ADMIN_PASSWORD (tự sinh ngẫu nhiên tạm thời nếu bỏ trống)
+# Bắt buộc sao chép .env.example -> .env và điền ADMIN_API_KEY, DASHBOARD_ADMIN_USER, DASHBOARD_ADMIN_PASS
+# (gateway và dashboard fail-closed nếu thiếu các biến bắt buộc; DEMO_ADMIN_PASSWORD là tùy chọn)
+cp .env.example .env
 docker compose up --build -d
 ```
 * **WAF Gateway:** [http://localhost:8000](http://localhost:8000)
@@ -105,14 +107,19 @@ docker compose up --build -d
 
 ```bash
 # 1. Kiểm tra Linter toàn bộ codebase Python (0 errors)
-ruff check gateway/ ml-engine/ attack-lab/
+ruff check gateway/ ml-engine/ attack-lab/ tests/ scripts/
 
-# 2. Chạy toàn bộ bộ test tự động (Gateway + Unit + ML Engine: 290+ tests)
-python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
+# 2. Chạy toàn bộ bộ test tự động (Gateway + Unit + ML Engine + Attack Lab + Target API)
+NO_PROXY=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
+NO_PROXY=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
+cd vulnerable-api && python manage.py check && python manage.py makemigrations --check --dry-run && python manage.py test
 
-# 3. Kiểm tra Lint, Typecheck & Build Frontend Next.js
-cd dashboard && npm run lint && npx tsc --noEmit && npm run build
+# 3. Kiểm tra Lint, Typecheck, Build & Unit Test Frontend Next.js
+cd dashboard && npm run lint && npx tsc --noEmit && npm run build && npm test
 
-# 4. Chạy đo hiệu năng thực tế Blue Team Hybrid (In-Process ASGI >= 150 RPS @ C=50)
+# 4. Kiểm tra Quality Gates, Docker Compose & Reconciliation Matrix
+docker compose config -q && python scripts/verify_quality_gates.py
+
+# 5. Chạy đo hiệu năng thực tế Blue Team Hybrid (In-Process ASGI >= 150 RPS @ C=50)
 python scripts/run_gateway_profiling.py --in-process
 ```

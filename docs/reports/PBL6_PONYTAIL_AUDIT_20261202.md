@@ -140,7 +140,7 @@
 
 - **A-15 [Must fix] — BFF proxy không xác thực và dùng key fallback mặc định trên LAN `:3000`** ([route.ts](file:///C:/Study/HocKy6/PBL6/dashboard/src/app/api/gateway/%5B...path%5D/route.ts#L5-L108), [docker-compose.yml](file:///C:/Study/HocKy6/PBL6/docker-compose.yml#L101))
   - **What this is:** Route proxy `/api/gateway/[...path]` tự thêm `X-API-Key` phía server.
-  - **Problem:** Không kiểm session hay `Origin` trên `POST`, mở cổng `3000` trên `0.0.0.0`, và fallback `"dev-admin-secret-key-change-me"`. Mọi host trên LAN hoặc CSRF đều gọi được `toggle-waf-mode` (`OFF`) và `reset-demo`.
+  - **Problem:** Không kiểm session hay `Origin` trên `POST`, mở cổng `3000` trên `0.0.0.0`, và fallback khóa mặc định cũ (`<retired-default-admin-key>`). Mọi host trên LAN hoặc CSRF đều gọi được `toggle-waf-mode` (`OFF`) và `reset-demo`.
   - **Fix:** Thêm xác thực operator phía server + kiểm tra `Origin`/`Host`, bỏ fallback secret (fail-closed HTTP 500), và khóa method theo từng endpoint.
   - **If we skip it:** WAF có thể bị tắt từ xa không cần khóa admin.
 

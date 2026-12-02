@@ -26,9 +26,12 @@ attack-lab/
 │   ├── api_abuse.json          # Kịch bản gửi request tần suất cao
 │   └── obfuscated.json         # Kịch bản payload biến đổi / mã hóa
 ├── campaigns/                  # Kịch bản chuỗi tấn công tổng hợp
-├── tests/                      # Unit test (pytest attack-lab/tests/ tests/unit/)
+├── models/                     # Pentest Dueling-DQN v2 (74-D/36-A: pentest_dqn_v2.pt + .npz)
+├── tests/                      # Unit test (pytest attack-lab/tests/)
 ├── runner.py                   # CLI tool thực thi gửi request tự động
-└── web_ui.py                   # Console web (FastAPI + SSE stream)
+├── web_ui.py                   # Console web (FastAPI + SSE stream; fail-closed RED_API_KEY khi bind non-loopback)
+├── web_ui_capture.py           # Capture stream & HAR helpers cho web console
+└── web_ui_html.py              # Template HTML console web
 ```
 
 ## Task 10.2 — Attack Graph Environment
@@ -113,7 +116,7 @@ print(f"Payload cuối: {result.final_payload}")
 
 ## Task 10.4 — Red Team CLI Runner & AI Campaign Orchestrator
 
-`runner.py` là công cụ dòng lệnh (CLI Runner) điều phối các chiến dịch kiểm thử bảo mật tự động và đánh giá độ bền đối kháng (Adversarial Robustness) của WAF Gateway. Module tích hợp trinh sát bề mặt OpenAPI, môi trường Attack Graph, mô hình Deep RL DQN (`models/evasion_agent.pt`) và bộ luật biến dị bảo toàn ngữ nghĩa (`agent/evasion.py`).
+`runner.py` là công cụ dòng lệnh (CLI Runner) điều phối các chiến dịch kiểm thử bảo mật tự động và đánh giá độ bền đối kháng (Adversarial Robustness) của WAF Gateway. Module tích hợp trinh sát bề mặt OpenAPI, môi trường Attack Graph, mô hình Deep RL Dueling Double-DQN v2 (`models/pentest_dqn_v2.pt` / NPZ fallback `pentest_dqn_v2.npz`) và bộ luật biến dị bảo toàn ngữ nghĩa (`agent/evasion.py`).
 
 ### 1. Cú pháp & Cờ lệnh CLI (`python attack-lab/runner.py`)
 
@@ -127,7 +130,7 @@ print(f"Payload cuối: {result.final_payload}")
 | `--dry-run` | `-d` | `False` | Cờ chạy mô phỏng cục bộ không mở kết nối socket mạng (phục vụ CI/CD và offline testing). |
 | `--quiet` | `-q` | `False` | Tắt bảng hiển thị terminal đẹp mắt (chỉ xuất JSON report). |
 | `--surface` | `-s` | `attack-lab/scenarios/attack_surface.json` | Đường dẫn file đặc tả bề mặt tấn công sau trinh sát. |
-| `--model` | | `attack-lab/models/evasion_agent.pt` | Đường dẫn checkpoint mô hình DQN In-house PyTorch. |
+| `--model` | | `None` (`attack-lab/models/pentest_dqn_v2.pt`) | Đường dẫn checkpoint mô hình Pentest Dueling-DQN v2 (tự fallback sang `pentest_dqn_v2.npz` nếu thiếu PyTorch). |
 | `--auth-login` | | `None` | Đường dẫn endpoint login (vd `/api/v1/vulnerable/auth/login/`); kèm `--auth-user`/`--auth-pass` để login trước campaign. |
 | `--auth-user` / `--auth-pass` | | `None` | Tài khoản / mật khẩu login trước campaign. |
 | `--auth-token` | | `None` | Token tĩnh (Bearer) dùng cho mọi request, không cần login. |

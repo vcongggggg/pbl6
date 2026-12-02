@@ -34,15 +34,10 @@ sys.path.insert(0, str(ROOT_DIR / "ml-engine"))
 from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector  # noqa: E402
+from app.security.ml_detector import MLDetector, normalize_http_for_ml  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
 from features.extractor import extract_26_from_http  # noqa: E402
-
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
 
 BENCHMARK_CSV = ROOT_DIR / "data" / "benchmarks" / "csic2010" / "csic_2010_benchmark.csv"
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "csic2010_taxonomy_breakdown.json"

@@ -6,8 +6,9 @@ evaluates Detection Rate, Block Rate, and False Positive Rate against NIST SP 80
 
 import sys
 import time
-import httpx
 from pathlib import Path
+
+import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.stdout.reconfigure(encoding="utf-8")
@@ -100,7 +101,6 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
     for idx, item in enumerate(PAYLOAD_DICTIONARY, 1):
         cat = item["cat"]
         payload = item["payload"]
-        desc = item["desc"]
 
         if cat not in category_stats:
             category_stats[cat] = {"total": 0, "blocked": 0, "allowed": 0}
@@ -157,7 +157,7 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
     report_file = ROOT_DIR / "docs" / "reports" / "dast_scan_report.md"
     report_file.parent.mkdir(parents=True, exist_ok=True)
 
-    report_md = f"""# BÁO CÁO KIỂM THỬ XÂM NHẬP TỰ ĐỘNG (DAST SECURITY AUDIT REPORT)
+    report_md = rf"""# BÁO CÁO KIỂM THỬ XÂM NHẬP TỰ ĐỘNG (DAST SECURITY AUDIT REPORT)
 
 > **Mục tiêu:** Đánh giá năng lực phát hiện và ngăn chặn lỗ hổng tự động của WAF Gateway theo chuẩn NIST SP 800-115 và OWASP Testing Guide v4.2.
 > **Thời điểm thực hiện:** {time.strftime('%Y-%m-%d %H:%M:%S')}

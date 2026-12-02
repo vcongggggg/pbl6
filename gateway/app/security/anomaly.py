@@ -122,47 +122,15 @@ class AnomalyDetector:
             return False
 
         # SEC-PBL6-005: Cryptographic SHA-256 hash verification
-        stem = model_file.stem
-        meta_candidates = [
-            model_file.with_name(f"{stem}_metadata.json"),
-            model_file.parent / f"{stem}_metadata.json",
-            model_file.parent / "artifacts" / f"{stem}_metadata.json",
-        ]
-        if stem == "iforest_v2":
-            meta_candidates.extend([
-                model_file.with_name("iforest_v2_metadata.json"),
-                model_file.parent / "artifacts" / "iforest_v2_metadata.json",
-            ])
+        from .integrity import verify_model_artifact_integrity
 
-        verified = False
-        meta_info: dict[str, Any] = {}
-        for meta_candidate in meta_candidates:
-            if meta_candidate.exists() and meta_candidate.is_file():
-                try:
-                    import hashlib
-                    import json
-                    meta_info = json.loads(meta_candidate.read_text(encoding="utf-8"))
-                    expected_hash = meta_info.get("sha256_hash")
-                    if expected_hash:
-                        actual_hash = hashlib.sha256(model_file.read_bytes()).hexdigest()
-                        if actual_hash != expected_hash:
-                            logger.critical(
-                                f"Cryptographic hash mismatch for {model_file}! Expected {expected_hash}, got {actual_hash}. "
-                                "Aborting model load to prevent CWE-502 untrusted deserialization."
-                            )
-                            self._is_loaded = False
-                            return False
-                        logger.info(f"Model cryptographic integrity verified (SHA-256: {actual_hash[:12]}...).")
-                        verified = True
-                        break
-                except Exception as ex:
-                    logger.warning(f"Error checking cryptographic hash against {meta_candidate}: {ex}")
-
-        if not verified and not allow_unverified:
-            logger.critical(
-                f"SEC-PBL6-005 Fail-Closed: Missing or invalid metadata/hash for {model_file}. "
-                "Refusing to load unverified model artifact."
-            )
+        verified, meta_info = verify_model_artifact_integrity(
+            model_file,
+            stem_aliases=("iforest_v2",),
+            allow_unverified=allow_unverified,
+            logger=logger,
+        )
+        if not verified:
             self._is_loaded = False
             return False
 

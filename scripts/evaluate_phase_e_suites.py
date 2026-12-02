@@ -55,7 +55,7 @@ from app.security.anomaly import get_anomaly_detector  # noqa: E402
 from app.security.bola_detector import BOLADetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_26_from_http, normalize_http_for_ml  # noqa: E402
 from app.security.models import AttackType, InspectionLocation, RuleMatch, Severity  # noqa: E402
 from app.security.response_dlp import ResponseDLPGuard  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
@@ -68,11 +68,6 @@ from run_adversarial_benchmark_live_http import (  # noqa: E402
     _kill_proc_tree,
     _write_route_accurate_upstream,
 )
-
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("evaluate_phase_e_suites")

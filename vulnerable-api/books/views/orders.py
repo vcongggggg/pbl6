@@ -1,13 +1,26 @@
-from .helpers import *
 import logging
 import os
 import uuid
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
+
+from django.conf import settings
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
 from django.db import transaction
-from django.http import HttpResponseBadRequest
+from django.http import HttpResponse, HttpResponseBadRequest
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
-from ..vnpay import VNPay
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from ..forms import CheckoutForm
+from ..models import Order
 from ..services import ServiceError, mark_order_paid
+from ..vnpay import VNPay
 from .helpers import _cart_items, _rate_limit_response, _set_cart
 
 logger = logging.getLogger(__name__)
@@ -20,7 +33,7 @@ def checkout(request):
         return redirect("cart")
 
     subtotal = sum(x["subtotal"] for x in items)
-    
+
     if request.method == "POST":
         limited = _rate_limit_response(
             request,
@@ -44,7 +57,7 @@ def checkout(request):
                     messages.warning(request, res["message"])
 
             try:
-                from ..services import create_order_from_cart, ServiceError
+                from ..services import ServiceError, create_order_from_cart
                 order = create_order_from_cart(
                     user=request.user,
                     shipping_address=form.cleaned_data["shipping_address"],
@@ -54,7 +67,7 @@ def checkout(request):
                     items=items,
                     idempotency_key=ik or None,
                 )
-                
+
                 _set_cart(request, {})
 
                 if order.payment_method != "cod":
@@ -84,7 +97,7 @@ def payment_gateway(request, pk: int):
     order = get_object_or_404(Order, pk=pk, user=request.user)
     if order.status != "pending":
         return redirect("order_detail", pk=order.pk)
-    
+
     if order.payment_method == "vnpay":
         vnp = VNPay(
             tmn_code=os.getenv('VNP_TMN_CODE'),
@@ -106,7 +119,7 @@ def payment_gateway(request, pk: int):
             messages.error(request, "Cổng thanh toán VNPay chưa được cấu hình.")
             return redirect("order_detail", pk=order.pk)
         return redirect(payment_url)
-    
+
     return render(request, "books/payment.html", {"order": order})
 
 def vnpay_return(request):
@@ -214,7 +227,7 @@ def payment_confirm(request, pk: int):
             return redirect("order_detail", pk=order.pk)
 
         messages.success(request, f"Thanh toán Momo mô phỏng thành công cho đơn hàng #{order.pk}!")
-    
+
     return redirect("order_detail", pk=order.pk)
 
 
@@ -295,7 +308,7 @@ def order_invoice_pdf(request, pk: int):
 @require_POST
 def cancel_order(request, pk: int):
     try:
-        from ..services import cancel_order_by_user, ServiceError
+        from ..services import ServiceError, cancel_order_by_user
         order = cancel_order_by_user(user=request.user, order_pk=pk)
         messages.success(request, f"Da huy don hang #{order.pk}.")
     except ServiceError as exc:

@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +53,6 @@ for _p in (
 
 from agent.evasion import TAMPER_CATALOG, EvasionEngine  # noqa: E402
 from agent.pentest_advisor import PentestDQNAdvisor  # noqa: E402
-from app.api.dashboard import _validate_cyber_range_target_url  # noqa: E402
 from environment.pentest_env import (  # noqa: E402
     encode_pentest_state_64d,
     get_valid_actions_for_case,
@@ -61,6 +61,16 @@ from run_adversarial_benchmark import (  # noqa: E402
     build_familiar_suite,
     build_strange_heldout_suite,
 )
+
+
+def _validate_cyber_range_target_url(raw_url: str, default_url: str) -> str:
+    candidate = (raw_url or "").strip() or default_url
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid target URL: {candidate!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in URL are not allowed.")
+    return candidate.rstrip("/")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("live_http_adversarial")

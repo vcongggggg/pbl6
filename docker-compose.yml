@@ -61,7 +61,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - APP_ENV=development
+      - APP_ENV=${APP_ENV:-development}
       - APP_HOST=0.0.0.0
       - APP_PORT=8000
       - LOG_LEVEL=INFO
@@ -69,6 +69,12 @@ services:
       - DATABASE_URL=sqlite:////app/data/waf_security.db
       - TARGET_API_URL=${TARGET_API_URL:-http://vulnerable-api:5000}
       - WAF_MODE=${WAF_MODE:-ACTIVE_BLOCKING}
+      - ML_ENABLED=${ML_ENABLED:-true}
+      - ANOMALY_ENABLED=${ANOMALY_ENABLED:-true}
+      - RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED:-true}
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-60}
+      - RISK_BLOCK_THRESHOLD=${RISK_BLOCK_THRESHOLD:-80}
+      - RISK_RATE_LIMIT_THRESHOLD=${RISK_RATE_LIMIT_THRESHOLD:-60}
       - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - GIT_HEAD_SHA=${GIT_HEAD_SHA:-}
       - PYTHONPATH=/app:/app/ml-engine

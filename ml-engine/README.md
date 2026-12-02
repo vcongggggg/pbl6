@@ -1,31 +1,34 @@
-# ML Engine Component (Phòng Thủ WAF — Phụ Trách: Thành Viên A `vcongggggg`)
+# ML Engine Component (Phòng Thủ WAF)
 
-Thư mục `ml-engine/` là không gian làm việc của hệ thống phòng thủ Machine Learning, chịu trách nhiệm nghiên cứu, xử lý dữ liệu, trích xuất đặc trưng và huấn luyện các mô hình Machine Learning phòng vệ cho WAF Gateway.
+Thư mục `ml-engine/` cung cấp pipeline trích xuất đặc trưng hợp nhất 26 chiều (Zero Training-Serving Skew), script huấn luyện, đánh giá và health sidecar cho hệ thống phòng thủ Machine Learning của WAF Gateway.
 
-## Cấu trúc thư mục:
+## Cấu trúc thư mục
 ```text
 ml-engine/
+├── artifacts/                  # Model v2 Zero-Pickle (xgb_v2.ubj, iforest_v2.npz) & metadata SHA-256
+├── benchmarks/                 # Script benchmark độc lập (vd: evaluate_csic2010.py)
 ├── data/
 │   ├── raw/
 │   ├── processed/
 │   └── evaluation/
 ├── features/
-│   ├── payload.py              # Trích xuất đặc trưng hình thái payload
-│   ├── keywords.py             # Trích xuất tần suất từ khóa tấn công
-│   ├── http_context.py         # Trích xuất ngữ cảnh HTTP và hành vi
-│   └── extractor.py            # Pipeline vector hóa 17 chiều chuẩn hóa
+│   ├── canonicalizer.py        # Chuẩn hóa canonical request/payload hợp nhất
+│   ├── payload.py              # Đặc trưng hình thái & entropy payload
+│   ├── keywords.py             # Tần suất từ khóa tấn công đa họ
+│   ├── http_context.py         # Ngữ cảnh HTTP & hành vi
+│   └── extractor.py            # Unified 26-D Feature Extractor (Training & Serving)
 ├── models/
-│   ├── train_rf.py             # Huấn luyện Random Forest (Supervised)
-│   ├── train_iforest.py        # Huấn luyện Isolation Forest (Anomaly)
-│   └── evaluate.py             # Đánh giá chỉ số & ma trận nhầm lẫn
-├── artifacts/                  # Nơi lưu model .joblib và metadata JSON
-├── tests/                      # Unit test suite cho ml-engine
-└── requirements.txt
+│   ├── train_defense_v2.py     # Huấn luyện XGBoost v2 (UBJSON) & Isolation Forest v2 (NPZ)
+│   ├── evaluate.py             # Đánh giá chỉ số & ma trận nhầm lẫn
+│   └── evaluate_anomaly.py     # Hiệu chuẩn ngưỡng phân vị Isolation Forest
+├── notebooks/                  # Notebooks thực nghiệm huấn luyện & đánh giá
+├── tests/                      # Unit test suite cho ml-engine (`pytest ml-engine/tests/`)
+├── health_server.py            # Sidecar `/health` (127.0.0.1:8001, kiểm tra SHA-256 + 26-D smoke)
+├── Dockerfile
+└── requirements.txt            # Core runtime (`numpy`, `xgboost`) + training/eval deps
 ```
 
-## Trách nhiệm các Phase (Thành Viên A):
-- **Phase 3:** Xây dựng Feature Engineering Pipeline 17 đặc trưng (`ml-engine/features/`).
-- **Phase 4:** Tạo Dataset cân bằng (Lưu lượng sạch `vulnerable-api` + SecLists/CSIC 2010).
-- **Phase 5:** Huấn luyện mô hình phân loại có giám sát (Random Forest).
-- **Phase 6:** Huấn luyện mô hình phát hiện bất thường (Isolation Forest).
-- **Phase 11:** Phối hợp đánh giá thực nghiệm đối kháng đa phương pháp (Rule vs ML vs Anomaly vs Hybrid).
+## Kiến trúc v2 (Zero-Pickle & Fail-Closed)
+- **Supervised Model:** Cost-Sensitive XGBoost lưu dạng UBJSON (`artifacts/xgb_v2.ubj`, metadata `xgb_v2_metadata.json`).
+- **Anomaly Model:** Calibrated Isolation Forest lưu dạng pure-NumPy NPZ (`artifacts/iforest_v2.npz`, metadata `iforest_v2_metadata.json`, nạp với `allow_pickle=False`).
+- **Integrity:** Toàn bộ artifact được kiểm chứng hash SHA-256 từ metadata trước khi nạp vào Gateway hoặc Sidecar.

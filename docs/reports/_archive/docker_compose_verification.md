@@ -12,7 +12,7 @@
 | Hạng mục kiểm tra | Trạng thái | Chi tiết kỹ thuật đã xác minh |
 | :--- | :---: | :--- |
 | **`docker-compose.yml` Syntax & Env** | **PASS** | `docker compose config` thoát mã `0` trên repo sạch không cần `.env` |
-| **1-Command Clean Checkout** | **PASS** | `ADMIN_API_KEY=${ADMIN_API_KEY:-dev-admin-secret-key-change-me}`, `WAF_MODE=${WAF_MODE:-ACTIVE_BLOCKING}` & `DEMO_ADMIN_PASSWORD=${DEMO_ADMIN_PASSWORD:-}` có giá trị mặc định inline; `vulnerable-api/entrypoint.sh` tự sinh mật khẩu ngẫu nhiên tạm thời (ephemeral) nếu `DEMO_ADMIN_PASSWORD` để trống (không hardcode mật khẩu tĩnh trong image) |
+| **1-Command Clean Checkout** | **PASS** | `ADMIN_API_KEY=${ADMIN_API_KEY:-}` (fail-closed không dùng mặc định cứng), `WAF_MODE=${WAF_MODE:-ACTIVE_BLOCKING}` & `DEMO_ADMIN_PASSWORD=${DEMO_ADMIN_PASSWORD:-}`; `vulnerable-api/entrypoint.sh` tự sinh mật khẩu ngẫu nhiên tạm thời (ephemeral) nếu `DEMO_ADMIN_PASSWORD` để trống (không hardcode mật khẩu tĩnh trong image) |
 | **4-Container Topology** | **PASS** | `vulnerable-api` + `ml-engine` + `gateway` + `dashboard` trên mạng bridge `pbl6-network` |
 | **Zero `./attack-lab` Isolation** | **PASS** | Không có bất kỳ volume mount hoặc dependency nào tới `./attack-lab` trong cả 4 container |
 | **ML Engine Sidecar (`pbl6-ml-engine`)** | **PASS** | `python:3.12-slim` mount `:ro` chỉ `./ml-engine/artifacts` & `./ml-engine/features`, xác thực SHA-256 `xgb_v2.ubj` + `iforest_v2.npz`, chạy smoke inference 26-D và phục vụ `GET /health` (`127.0.0.1:8001`) |

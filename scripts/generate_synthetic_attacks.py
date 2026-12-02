@@ -28,7 +28,6 @@ Tích hợp 60% biến thể làm rối (Adaptive Evasion Variations):
 import argparse
 import csv
 import json
-import os
 import random
 import sys
 from pathlib import Path
@@ -611,7 +610,7 @@ def main():
     args = parser.parse_args()
 
     print("=" * 70)
-    print(f"🚀 PBL6 Synthetic Malicious Attack Generator (Task 4.2)")
+    print("🚀 PBL6 Synthetic Malicious Attack Generator (Task 4.2)")
     print(f"• Số lượng mục tiêu : {args.count:,} samples (2,500/lớp)")
     print(f"• Random Seed       : {args.seed}")
     print(f"• Tỷ lệ Evasion     : {args.evasion_ratio * 100:.1f}%")
@@ -648,7 +647,7 @@ def main():
 
     file_size_kb = output_path.stat().st_size / 1024
     print("\n" + "=" * 70)
-    print(f"🎉 Hoàn thành xuất tập dữ liệu Attack thành công!")
+    print("🎉 Hoàn thành xuất tập dữ liệu Attack thành công!")
     print(f"• File path : {output_path}")
     print(f"• Dung lượng: {file_size_kb:,.1f} KB")
     print(f"• Tổng dòng : {len(samples) + 1:,} lines (bao gồm header)")

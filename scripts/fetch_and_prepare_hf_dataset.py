@@ -18,7 +18,7 @@ from pathlib import Path
 import pandas as pd
 from datasets import load_dataset
 
-ROOT_DIR = Path(r"C:\Study\HocKy6\PBL6")
+ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT_DIR / "data" / "external" / "hf_http_attacks"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 

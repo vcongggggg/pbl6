@@ -11,7 +11,9 @@ Zero manual/human number entry:
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from pathlib import Path
 
 from docx import Document
@@ -44,7 +46,14 @@ def _extract_pptx_text(path: Path) -> str:
     return "\n".join(parts)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Verify thesis metrics against JSON artifacts and sync matrix.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify metrics and compare existing THESIS_ARTIFACT_RECONCILIATION_MATRIX.md without modifying files.",
+    )
+    args = parser.parse_args(argv)
     adv = json.loads((REPORTS_DIR / "adversarial_benchmark_3x3.json").read_text(encoding="utf-8"))
     live = json.loads((REPORTS_DIR / "adversarial_benchmark_live_http.json").read_text(encoding="utf-8"))
     dqn = json.loads((ROOT_DIR / "attack-lab/models/pentest_dqn_v2_metadata.json").read_text(encoding="utf-8"))
@@ -402,6 +411,20 @@ def main() -> None:
         + "\n".join(md_rows)
         + "\n"
     )
+    if args.check:
+        if not OUT_MD.exists():
+            print(f"[FAIL] Matrix file missing during --check: {OUT_MD}", file=sys.stderr)
+            sys.exit(1)
+        existing = OUT_MD.read_text(encoding="utf-8")
+        if existing != content:
+            print(
+                f"[FAIL] {OUT_MD.name} is out of date with verified metrics. Run without --check to regenerate.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"[OK] Verified {len(checks)}/{len(checks)} cross-document metrics match {OUT_MD.name} (read-only --check).")
+        return
+
     OUT_MD.write_text(content, encoding="utf-8")
     print(f"[OK] Verified {len(checks)}/{len(checks)} cross-document metrics with 0 discrepancies -> {OUT_MD}")
 

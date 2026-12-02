@@ -24,7 +24,6 @@ class Settings(BaseSettings):
 
     # Security (fail-closed: must be injected explicitly via ADMIN_API_KEY env var)
     admin_api_key: str = ""
-    allowed_hosts: list[str] = ["*"]
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
     # Database
@@ -39,9 +38,10 @@ class Settings(BaseSettings):
     proxy_timeout_write: float = 10.0
     proxy_timeout_pool: float = 5.0
 
-    # Traffic Logging Limits
-    max_body_log_bytes: int = 4096
+    # Traffic Logging & Buffer Limits
     max_request_body_bytes: int = 1048576  # Max request body size: 1MB (SEC-PBL6-002)
+    max_response_body_bytes: int = 10485760  # Max upstream response body size: 10MB (A-38)
+    max_sqlite_log_rows: int = 50000  # Periodic retention cap for RequestLog/SecurityEvent (A-38)
 
     # WAF Controls (Baseline flags for future phases)
     waf_mode: Literal["OFF", "MONITOR_ONLY", "ACTIVE_BLOCKING", "HYBRID"] = "MONITOR_ONLY"

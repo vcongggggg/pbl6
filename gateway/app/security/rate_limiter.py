@@ -80,13 +80,13 @@ class SlidingWindowRateLimiter:
         self._lock = threading.Lock()
 
     def resolve_scope(self, path: str) -> str:
-        """Determines rate limit scope based on requested endpoint."""
-        normalized_path = path.lower().strip()
-        if "auth" in normalized_path or "login" in normalized_path:
+        """Determines rate limit scope based on exact path segments (avoids substring FPs)."""
+        segments = {seg for seg in path.lower().strip().split("/") if seg}
+        if segments & {"auth", "login", "token", "register", "oauth"}:
             return "auth"
-        if "admin" in normalized_path or "ping" in normalized_path:
+        if segments & {"admin", "ping"}:
             return "admin"
-        if "files" in normalized_path or "download" in normalized_path:
+        if segments & {"files", "download", "upload"}:
             return "files"
         return "global"
 

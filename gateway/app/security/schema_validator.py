@@ -883,36 +883,3 @@ class SchemaValidator:
                 )
 
         return violations
-
-    async def refresh_spec_from_target(self, client: Any | None = None) -> bool:
-        """Fetches live OpenAPI specification from target API upstream with TTL cache and fallback."""
-        now = time.time()
-        if self._last_fetch and (now - self._last_fetch) < self.cache_ttl_seconds:
-            return True
-
-        close_client = False
-        if client is None:
-            import httpx
-
-            client = httpx.AsyncClient(timeout=3.0)
-            close_client = True
-
-        try:
-            for endpoint in ["/api/schema/", "/openapi.json", "/api/v1/schema/"]:
-                url = f"{self.target_api_url}{endpoint}"
-                try:
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        if isinstance(data, dict) and "paths" in data:
-                            self.set_spec(data)
-                            logger.info(f"Refreshed OpenAPI spec from {url}")
-                            return True
-                except Exception:
-                    continue
-        except Exception as err:
-            logger.warning(f"Failed to refresh OpenAPI spec from target upstream: {err}")
-        finally:
-            if close_client:
-                await client.aclose()
-        return False

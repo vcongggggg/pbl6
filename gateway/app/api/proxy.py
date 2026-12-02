@@ -1,19 +1,26 @@
 import hashlib
-import html
 import json
 import logging
+import queue
 import threading
 import time
 from typing import Any
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
-from sqlalchemy import event
+from sqlalchemy import event, func
 from sqlalchemy.orm import sessionmaker
 
+from app.api.proxy_responses import (
+    attach_debug_waf_headers as _attach_debug_waf_headers,
+    build_block_response,
+    build_risk_rate_limit_response,
+    is_browser_html_request as _is_browser_html_request,
+    render_waf_block_html as _render_waf_block_html,
+)
 from app.core.config import Settings, get_settings
 from app.core.request_id import resolve_request_id
-from app.db.models import WafConfigModel
+from app.db.models import RequestLog, SecurityEvent, WafConfigModel
 from app.db.session import SessionLocal, engine
 from app.security.anomaly import AnomalyDetector, get_anomaly_detector
 from app.security.bola_detector import BOLADetector
@@ -267,9 +274,8 @@ def _run_security_inspection(
     )
 
 
-# Leader-Follower Group Commit prevents SQLite WAL lock contention under C=50 concurrency
+# Single dedicated SQLite writer thread fed by bounded queue (A-38)
 _QUEUE_LOCK = threading.Lock()
-_DB_WRITE_LOCK = threading.Lock()
 _PENDING_WRITES: dict[
     int,
     list[
@@ -282,7 +288,109 @@ _PENDING_WRITES: dict[
         ]
     ],
 ] = {}
+_BIND_CACHE: dict[int, Any] = {}
 _SESSION_FACTORY_CACHE: dict[int, sessionmaker] = {}
+_WRITE_QUEUE: queue.Queue[int] = queue.Queue(maxsize=2048)
+_WRITER_LOCK = threading.Lock()
+_WRITER_THREAD: threading.Thread | None = None
+_PRUNE_INTERVAL = 250
+_PRUNE_COUNTER = 0
+
+
+def _prune_old_sqlite_rows(bg_db: Any, max_rows: int) -> None:
+    """Keep SQLite tables bounded to latest ``max_rows`` records."""
+    if max_rows <= 0:
+        return
+    for model_cls in (RequestLog, SecurityEvent):
+        total = bg_db.query(func.count(model_cls.id)).scalar() or 0
+        if total > max_rows:
+            cutoff_row = (
+                bg_db.query(model_cls.id)
+                .order_by(model_cls.id.desc())
+                .offset(max_rows - 1)
+                .limit(1)
+                .scalar()
+            )
+            if cutoff_row is not None:
+                bg_db.query(model_cls).filter(model_cls.id < cutoff_row).delete(synchronize_session=False)
+
+
+def _write_det(bg_db: Any, payload: Any) -> None:
+    if payload is None:
+        return
+    items = payload if isinstance(payload, list) else [payload]
+    for det_kw in items:
+        if det_kw is not None:
+            SecurityEventService.record_detection(db=bg_db, commit=False, **det_kw)
+
+
+def _drain_bind_batches(bind_key: int) -> None:
+    global _PRUNE_COUNTER
+    while True:
+        with _QUEUE_LOCK:
+            batch = _PENDING_WRITES.pop(bind_key, [])
+            bind = _BIND_CACHE.get(bind_key) or (batch[0][0] if batch else None)
+        if not batch or bind is None:
+            break
+        session_factory = _SESSION_FACTORY_CACHE.get(bind_key)
+        if session_factory is None:
+            session_factory = sessionmaker(autocommit=False, autoflush=False, bind=bind)
+            _SESSION_FACTORY_CACHE[bind_key] = session_factory
+        with session_factory() as bg_db:
+            try:
+                for _b, d_payload, rl_kw, tr_kw, _ev in batch:
+                    if rl_kw is not None:
+                        SecurityEventService.record_rate_limit(db=bg_db, commit=False, **rl_kw)
+                    _write_det(bg_db, d_payload)
+                    if tr_kw is not None:
+                        TrafficService.record_traffic(db=bg_db, commit=False, **tr_kw)
+                _PRUNE_COUNTER += len(batch)
+                if _PRUNE_COUNTER >= _PRUNE_INTERVAL:
+                    _PRUNE_COUNTER = 0
+                    _prune_old_sqlite_rows(bg_db, get_settings().max_sqlite_log_rows)
+                bg_db.commit()
+            except Exception as err:
+                bg_db.rollback()
+                logger.warning(f"Batch commit failed (batch={len(batch)}), retrying per item: {err}")
+                for _b, d_payload, rl_kw, tr_kw, _ev in batch:
+                    try:
+                        if rl_kw is not None:
+                            SecurityEventService.record_rate_limit(db=bg_db, commit=False, **rl_kw)
+                        _write_det(bg_db, d_payload)
+                        if tr_kw is not None:
+                            TrafficService.record_traffic(db=bg_db, commit=False, **tr_kw)
+                        bg_db.commit()
+                    except Exception as item_err:
+                        bg_db.rollback()
+                        logger.error(f"Per-item background log persistence error: {item_err}")
+            finally:
+                for _b, _d, _r, _t, ev in batch:
+                    ev.set()
+
+
+def _sqlite_writer_loop() -> None:
+    while True:
+        bind_key = _WRITE_QUEUE.get()
+        try:
+            _drain_bind_batches(bind_key)
+        except Exception as exc:
+            logger.error(f"SQLite writer thread error: {exc}")
+        finally:
+            _WRITE_QUEUE.task_done()
+
+
+def _ensure_writer_started() -> None:
+    global _WRITER_THREAD
+    if _WRITER_THREAD is not None and _WRITER_THREAD.is_alive():
+        return
+    with _WRITER_LOCK:
+        if _WRITER_THREAD is None or not _WRITER_THREAD.is_alive():
+            _WRITER_THREAD = threading.Thread(
+                target=_sqlite_writer_loop,
+                name="gateway-sqlite-writer",
+                daemon=True,
+            )
+            _WRITER_THREAD.start()
 
 
 def _persist_background_logs(
@@ -292,7 +400,7 @@ def _persist_background_logs(
     rate_limit_kwargs: dict[str, Any] | None = None,
     traffic_kwargs: dict[str, Any] | None = None,
 ) -> None:
-    """Persists SecurityEvent and RequestLog via Leader-Follower Group Commit off the response path."""
+    """Persists SecurityEvent and RequestLog via single bounded-queue SQLite writer thread."""
     bind_key = id(bind)
     done_event = threading.Event()
     if detection_kwargs is not None and dlp_kwargs is not None:
@@ -300,71 +408,21 @@ def _persist_background_logs(
     else:
         det_payload = detection_kwargs or dlp_kwargs
     with _QUEUE_LOCK:
+        _BIND_CACHE[bind_key] = bind
         # Keep 5-tuple item shape in _PENDING_WRITES so direct queue test callers remain compatible.
-        _PENDING_WRITES.setdefault(bind_key, []).append(
-            (bind, det_payload, rate_limit_kwargs, traffic_kwargs, done_event)
-        )
+        pending = _PENDING_WRITES.setdefault(bind_key, [])
+        if len(pending) >= 2048:
+            dropped = pending.pop(0)
+            dropped[-1].set()
+        pending.append((bind, det_payload, rate_limit_kwargs, traffic_kwargs, done_event))
 
-    def _write_det(bg_db: Any, payload: Any) -> None:
-        if payload is None:
-            return
-        items = payload if isinstance(payload, list) else [payload]
-        for det_kw in items:
-            if det_kw is not None:
-                SecurityEventService.record_detection(db=bg_db, commit=False, **det_kw)
-
-    while not done_event.is_set():
-        if _DB_WRITE_LOCK.acquire(blocking=False):
-            try:
-                while True:
-                    with _QUEUE_LOCK:
-                        batch = _PENDING_WRITES.pop(bind_key, [])
-                    if not batch:
-                        break
-                    session_factory = _SESSION_FACTORY_CACHE.get(bind_key)
-                    if session_factory is None:
-                        session_factory = sessionmaker(autocommit=False, autoflush=False, bind=bind)
-                        _SESSION_FACTORY_CACHE[bind_key] = session_factory
-                    with session_factory() as bg_db:
-                        try:
-                            for _b, d_payload, rl_kw, tr_kw, _ev in batch:
-                                if rl_kw is not None:
-                                    SecurityEventService.record_rate_limit(
-                                        db=bg_db, commit=False, **rl_kw
-                                    )
-                                _write_det(bg_db, d_payload)
-                                if tr_kw is not None:
-                                    TrafficService.record_traffic(
-                                        db=bg_db, commit=False, **tr_kw
-                                    )
-                            bg_db.commit()
-                        except Exception as err:
-                            bg_db.rollback()
-                            logger.warning(
-                                f"Batch commit failed (batch={len(batch)}), retrying per item: {err}"
-                            )
-                            for _b, d_payload, rl_kw, tr_kw, _ev in batch:
-                                try:
-                                    if rl_kw is not None:
-                                        SecurityEventService.record_rate_limit(
-                                            db=bg_db, commit=False, **rl_kw
-                                        )
-                                    _write_det(bg_db, d_payload)
-                                    if tr_kw is not None:
-                                        TrafficService.record_traffic(
-                                            db=bg_db, commit=False, **tr_kw
-                                        )
-                                    bg_db.commit()
-                                except Exception as item_err:
-                                    bg_db.rollback()
-                                    logger.error(f"Per-item background log persistence error: {item_err}")
-                        finally:
-                            for _b, _d, _r, _t, ev in batch:
-                                ev.set()
-            finally:
-                _DB_WRITE_LOCK.release()
-        else:
-            done_event.wait(timeout=0.005)
+    _ensure_writer_started()
+    try:
+        _WRITE_QUEUE.put_nowait(bind_key)
+    except queue.Full:
+        # Drain happens as existing queued signals complete
+        pass
+    done_event.wait(timeout=5.0)
 
 
 def get_schema_validator() -> SchemaValidator:
@@ -418,41 +476,10 @@ def get_decision_engine(settings: object = Depends(get_settings)) -> DecisionEng
 def get_rate_limiter(settings: object = Depends(get_settings)) -> SlidingWindowRateLimiter:
     """Dependency injecting the in-memory sliding window rate limiter instance."""
     cfg = settings if isinstance(settings, Settings) else get_settings()
-    with _rate_limiter._lock:
-        if _rate_limiter.default_limit != cfg.rate_limit_per_minute:
+    if _rate_limiter.default_limit != cfg.rate_limit_per_minute:
+        with _rate_limiter._lock:
             _rate_limiter.default_limit = cfg.rate_limit_per_minute
     return _rate_limiter
-
-
-def _attach_debug_waf_headers(
-    headers: Any,
-    *,
-    settings: Settings,
-    action_label: str,
-    decision_action: str,
-    risk_score: float,
-    rule_score: float,
-    active_waf_mode: str,
-    api_protocol: ApiProtocol,
-    ml_result: Any = None,
-    anomaly_result: Any = None,
-) -> None:
-    """Attach internal WAF telemetry headers only when expose_debug_headers=True."""
-    if not getattr(settings, "expose_debug_headers", False):
-        return
-    headers["X-WAF-Action"] = action_label
-    headers["X-WAF-Decision"] = decision_action
-    headers["X-WAF-Risk-Score"] = str(risk_score)
-    headers["X-WAF-Rule-Score"] = str(round(rule_score, 2))
-    headers["X-WAF-Mode"] = active_waf_mode
-    headers["X-WAF-API-Protocol"] = api_protocol.value
-    if ml_result and ml_result.model_loaded:
-        headers["X-WAF-ML-Score"] = str(ml_result.risk_score)
-        headers["X-WAF-ML-Type"] = ml_result.attack_type
-        headers["X-WAF-ML-Latency"] = f"{ml_result.latency_ms}ms"
-    if anomaly_result and anomaly_result.model_loaded:
-        headers["X-WAF-Anomaly-Score"] = str(anomaly_result.anomaly_score)
-        headers["X-WAF-Anomaly-Latency"] = f"{anomaly_result.latency_ms}ms"
 
 
 def get_ml_detector() -> MLDetector:
@@ -463,195 +490,6 @@ def get_ml_detector() -> MLDetector:
 def get_anomaly_detector_dep() -> AnomalyDetector:
     """Dependency injecting the anomaly detection service instance."""
     return _anomaly_detector
-
-
-def _is_browser_html_request(request: Request) -> bool:
-    """Return True only for direct browser page navigations expecting HTML (never API/XHR/curl)."""
-    if request.url.path.startswith("/api/"):
-        return False
-    if request.headers.get("x-requested-with", "").lower() == "xmlhttprequest":
-        return False
-    accept = request.headers.get("accept", "").lower()
-    return "text/html" in accept and "application/json" not in accept
-
-
-def _render_waf_block_html(
-    *,
-    status_code: int,
-    title: str,
-    attack_type: str,
-    risk_score: float,
-    matched_rules: list[str],
-    request_id: str,
-    reason: str,
-    path_display: str,
-) -> bytes:
-    """Render a self-contained dark-themed [SHIELD] WAF HTML block page with escaped fields."""
-    safe_title = html.escape(title)
-    safe_attack = html.escape(attack_type or "THREAT")
-    safe_rules = html.escape(", ".join(matched_rules) if matched_rules else "AI / Behavioral Policy")
-    safe_req_id = html.escape(request_id or "N/A")
-    safe_reason = html.escape(reason or "Request blocked by Web Application Firewall policy.")
-    safe_path = html.escape(path_display or "/")
-    badge_label = "HTTP 429 TOO MANY REQUESTS" if status_code == 429 else "HTTP 403 FORBIDDEN"
-
-    page = f"""<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{badge_label} - [SHIELD] WAF</title>
-  <style>
-    :root {{
-      --bg: #070b14;
-      --card: #0f172a;
-      --border: rgba(248, 113, 113, 0.35);
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --danger: #f87171;
-      --danger-bg: rgba(239, 68, 68, 0.14);
-      --accent: #38bdf8;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-      background: radial-gradient(circle at top, #1e1b4b 0%, var(--bg) 55%);
-      color: var(--text);
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    }}
-    .card {{
-      width: 100%;
-      max-width: 720px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 28px 32px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-    }}
-    .badge {{
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      background: var(--danger-bg);
-      border: 1px solid var(--border);
-      color: var(--danger);
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-    }}
-    h1 {{
-      margin: 16px 0 6px;
-      font-size: 24px;
-      line-height: 1.3;
-    }}
-    .subtitle {{
-      margin: 0 0 22px;
-      color: var(--muted);
-      font-size: 14px;
-    }}
-    .grid {{
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 18px;
-    }}
-    @media (max-width: 600px) {{
-      .grid {{ grid-template-columns: 1fr; }}
-    }}
-    .item {{
-      background: rgba(15, 23, 42, 0.7);
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      border-radius: 10px;
-      padding: 12px 14px;
-    }}
-    .item.full {{ grid-column: 1 / -1; }}
-    .label {{
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      margin-bottom: 4px;
-    }}
-    .value {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 13px;
-      color: var(--text);
-      word-break: break-word;
-    }}
-    .value.danger {{ color: var(--danger); font-weight: 700; }}
-    .actions {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-top: 22px;
-    }}
-    .btn {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 10px 18px;
-      border-radius: 10px;
-      font-size: 14px;
-      font-weight: 600;
-      text-decoration: none;
-      cursor: pointer;
-      border: 1px solid rgba(148, 163, 184, 0.25);
-      background: rgba(30, 41, 59, 0.85);
-      color: var(--text);
-    }}
-    .btn-primary {{
-      background: #dc2626;
-      border-color: #ef4444;
-      color: #fff;
-    }}
-  </style>
-</head>
-<body>
-  <main class="card">
-    <span class="badge">🛡️ {badge_label}</span>
-    <h1>Yêu cầu đã bị chặn bởi [SHIELD] WAF</h1>
-    <p class="subtitle">{safe_title} — Access blocked by Web API Security Platform.</p>
-    <section class="grid">
-      <div class="item">
-        <div class="label">Attack Type</div>
-        <div class="value danger">{safe_attack}</div>
-      </div>
-      <div class="item">
-        <div class="label">Risk Score</div>
-        <div class="value danger">{risk_score:.1f} / 100</div>
-      </div>
-      <div class="item">
-        <div class="label">Matched Rules</div>
-        <div class="value">{safe_rules}</div>
-      </div>
-      <div class="item">
-        <div class="label">Request ID</div>
-        <div class="value">{safe_req_id}</div>
-      </div>
-      <div class="item full">
-        <div class="label">Blocked Path</div>
-        <div class="value">{safe_path}</div>
-      </div>
-      <div class="item full">
-        <div class="label">Reason</div>
-        <div class="value">{safe_reason}</div>
-      </div>
-    </section>
-    <div class="actions">
-      <button type="button" class="btn btn-primary" onclick="if (history.length > 1) {{ history.back(); }} else {{ window.location.href = '/'; }}">← Quay lại Bookie</button>
-      <a class="btn" href="/">Trang chủ Bookie</a>
-    </div>
-  </main>
-</body>
-</html>"""
-    return page.encode("utf-8")
 
 
 @router.api_route(
@@ -757,6 +595,38 @@ async def proxy_endpoint(
 
     # 2. Check active runtime WAF Mode via RAM TTL cache off event loop (PERF-PBL6-001)
     active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
+
+    # A-39: WAF_MODE=OFF bypasses AI/Rule/Schema/BOLA/DLP/RateLimit inspection & SecurityEvent logging.
+    if active_waf_mode == "OFF":
+        response, _upstream_ms, response_size = await proxy_service.forward(
+            request=request,
+            path=path,
+            request_id=request_id,
+            body_bytes=body_bytes,
+        )
+        latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
+        if getattr(settings, "expose_debug_headers", False):
+            response.headers["X-WAF-Mode"] = "OFF"
+            response.headers["X-WAF-Decision"] = "ALLOW"
+        background_tasks.add_task(
+            _persist_background_logs,
+            db_bind,
+            traffic_kwargs={
+                "request_id": request_id,
+                "client_ip": client_ip,
+                "user_agent": user_agent,
+                "method": request.method,
+                "url": str(request.url),
+                "path": path_norm,
+                "headers": req_headers_dict,
+                "query_params": query_str,
+                "body_bytes": body_bytes,
+                "response_status": response.status_code,
+                "response_time_ms": latency_ms,
+                "response_size": response_size,
+            },
+        )
+        return response
 
     # 3. Extract session_id unconditionally & apply Sliding Window Rate Limiting
     session_id = None
@@ -1118,139 +988,55 @@ async def proxy_endpoint(
             primary_family = ml_result.attack_type
         else:
             primary_family = "UNKNOWN"
-        is_html = _is_browser_html_request(request)
-        if is_html:
-            block_content = _render_waf_block_html(
-                status_code=403,
-                title="Forbidden by Web Application Firewall",
-                attack_type=primary_family if getattr(settings, "expose_debug_headers", False) else "SECURITY_POLICY",
-                risk_score=decision.risk_score if getattr(settings, "expose_debug_headers", False) else 0.0,
-                matched_rules=[m.rule_id for m in detection_result.matches] if getattr(settings, "expose_debug_headers", False) else [],
-                request_id=request_id,
-                reason=decision.reason if getattr(settings, "expose_debug_headers", False) else "Request blocked by Web Application Firewall policy.",
-                path_display=path_norm,
-            )
-        else:
-            block_payload: dict[str, Any] = {
-                "type": "https://api.bookie.local/errors/waf-forbidden",
-                "title": "Forbidden by Web Application Firewall",
-                "blocked": True,
-                "status": 403,
-                "error": "WAF_ACCESS_DENIED",
-                "message": "Access blocked by [SHIELD] Web API Security Platform (WAF).",
-                "request_id": request_id,
-            }
-            if getattr(settings, "expose_debug_headers", False):
-                block_payload.update({
-                    "detail": decision.reason,
-                    "instance": f"/api/proxy/{path}",
-                    "decision": decision.action.value,
-                    "action": "BLOCKED",
-                    "attack_type": primary_family,
-                    "risk_score": decision.risk_score,
-                    "threat_score": decision.risk_score,
-                    "matched_rules": [m.rule_id for m in detection_result.matches],
-                    "breakdown": risk_breakdown.to_dict(),
-                    "reason": decision.reason,
-                })
-            block_content = json.dumps(block_payload).encode("utf-8")
-
-        block_headers: dict[str, str] = {"X-Request-ID": request_id}
-        _attach_debug_waf_headers(
-            block_headers,
+        response, response_size = build_block_response(
+            request,
             settings=settings,
-            action_label="BLOCKED",
+            request_id=request_id,
+            path=path,
+            path_norm=path_norm,
+            primary_family=primary_family,
+            matched_rules=[m.rule_id for m in detection_result.matches],
             decision_action=decision.action.value,
-            risk_score=decision.risk_score,
+            decision_risk_score=decision.risk_score,
+            decision_reason=decision.reason,
             rule_score=rule_score,
             active_waf_mode=active_waf_mode,
             api_protocol=api_protocol,
             ml_result=ml_result,
             anomaly_result=anomaly_result,
-        )
-
-        response = Response(
-            content=block_content,
-            status_code=403,
-            media_type="text/html; charset=utf-8" if is_html else "application/json",
-            headers=block_headers,
+            breakdown_dict=risk_breakdown.to_dict(),
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
-        response_size = len(block_content)
     elif decision.is_rate_limited:
-        risk_rl_result = rate_limiter.check_rate_limit(
+        # A-39: Do not re-call rate_limiter.check_rate_limit() (prevents double-count and rate_limit_enabled=False mutation).
+        scope = rate_limit_result.scope if rate_limit_result else rate_limiter.resolve_scope(path_norm)
+        quota_limit = (
+            rate_limit_result.limit
+            if rate_limit_result
+            else rate_limiter.sensitive_limits.get(scope, rate_limiter.default_limit)
+        )
+        quota_current = rate_limit_result.current_count if rate_limit_result else 1
+        retry_after_sec = (
+            rate_limit_result.retry_after
+            if (rate_limit_result and rate_limit_result.retry_after)
+            else 60
+        )
+        response, response_size = build_risk_rate_limit_response(
+            request,
+            settings=settings,
+            request_id=request_id,
+            path=path,
+            path_norm=path_norm,
             client_ip=client_ip,
-            path=path_norm,
-            session_id=session_id,
-            user_agent=user_agent,
-            risk_penalty=True,
-        )
-        retry_after_sec = risk_rl_result.retry_after if risk_rl_result.is_limited else 60
-        quota_limit = risk_rl_result.limit
-        quota_current = risk_rl_result.current_count
-        is_html = _is_browser_html_request(request)
-        debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
-        rate_limit_detail = (
-            f"Request throttled due to elevated risk score ({decision.risk_score:.1f}). "
-            f"Quota restricted for scope '{risk_rl_result.scope}'. Please retry after {retry_after_sec} seconds."
-        )
-        if is_html:
-            rate_limit_body = _render_waf_block_html(
-                status_code=429,
-                title="Too Many Requests: Elevated Risk Throttled",
-                attack_type="RATE_LIMIT_THROTTLED",
-                risk_score=decision.risk_score if debug_exposed else 0.0,
-                matched_rules=[f"scope:{risk_rl_result.scope}"] if debug_exposed else [],
-                request_id=request_id,
-                reason=rate_limit_detail if debug_exposed else f"Request throttled. Please retry after {retry_after_sec}s.",
-                path_display=path_norm,
-            )
-        else:
-            risk_rl_payload: dict[str, Any] = {
-                "type": "https://api.bookie.local/errors/risk-rate-limit-exceeded",
-                "title": "Too Many Requests: Elevated Risk Throttled",
-                "status": 429,
-                "blocked": True,
-                "error": "RISK_RATE_LIMIT_EXCEEDED",
-                "message": "Elevated risk traffic throttled by [SHIELD] Multi-Tier Policy Engine.",
-                "request_id": request_id,
-                "retry_after": retry_after_sec,
-            }
-            if debug_exposed:
-                risk_rl_payload.update({
-                    "detail": rate_limit_detail,
-                    "instance": f"/api/proxy/{path}",
-                    "client_ip": client_ip,
-                    "scope": risk_rl_result.scope,
-                    "limit": quota_limit,
-                    "current_count": quota_current,
-                    "risk_score": decision.risk_score,
-                })
-            rate_limit_body = json.dumps(risk_rl_payload).encode("utf-8")
-
-        risk_rl_headers = {
-            "Retry-After": str(retry_after_sec),
-            "X-RateLimit-Limit": str(quota_limit),
-            "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": str(retry_after_sec),
-            "X-Request-ID": request_id,
-        }
-        if getattr(settings, "expose_debug_headers", False):
-            risk_rl_headers.update({
-                "X-WAF-Action": "RATE_LIMIT",
-                "X-WAF-Decision": "RATE_LIMIT",
-                "X-WAF-Risk-Score": str(decision.risk_score),
-                "X-WAF-Mode": active_waf_mode,
-                "X-WAF-API-Protocol": api_protocol.value,
-            })
-        response = Response(
-            content=rate_limit_body,
-            status_code=429,
-            media_type="text/html; charset=utf-8" if is_html else "application/json",
-            headers=risk_rl_headers,
+            scope=scope,
+            quota_limit=quota_limit,
+            quota_current=quota_current,
+            retry_after_sec=retry_after_sec,
+            risk_score=decision.risk_score,
+            active_waf_mode=active_waf_mode,
+            api_protocol=api_protocol,
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
-        response_size = len(rate_limit_body)
     else:
         # Forward request to upstream target
         response, _upstream_ms, response_size = await proxy_service.forward(
@@ -1391,7 +1177,9 @@ async def _static_asset_passthrough(request: Request, asset_path: str = "") -> R
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    if settings.rate_limit_enabled and (await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)) != "OFF":
+    active_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)
+    static_rl_monitor = False
+    if settings.rate_limit_enabled and active_mode != "OFF":
         client_ip = request.client.host if request.client else "127.0.0.1"
         rl = get_rate_limiter(settings=settings).check_rate_limit(
             client_ip=client_ip,
@@ -1400,12 +1188,15 @@ async def _static_asset_passthrough(request: Request, asset_path: str = "") -> R
             user_agent=request.headers.get("user-agent"),
         )
         if rl.is_limited:
-            return Response(
-                content=json.dumps({"error": "RATE_LIMIT_EXCEEDED", "retry_after": rl.retry_after}),
-                status_code=429,
-                media_type="application/json",
-                headers={"Retry-After": str(rl.retry_after), "X-Request-ID": request_id},
-            )
+            if active_mode in ("MONITOR_ONLY", "MONITOR"):
+                static_rl_monitor = True
+            else:
+                return Response(
+                    content=json.dumps({"error": "RATE_LIMIT_EXCEEDED", "retry_after": rl.retry_after}),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": str(rl.retry_after), "X-Request-ID": request_id},
+                )
 
     proxy_service = get_proxy_service(request=request, settings=settings)
     target_path = request.url.path.lstrip("/")
@@ -1415,6 +1206,8 @@ async def _static_asset_passthrough(request: Request, asset_path: str = "") -> R
         request_id=request_id,
         body_bytes=b"",
     )
+    if static_rl_monitor and getattr(settings, "expose_debug_headers", False):
+        response.headers["X-WAF-Action"] = "MONITOR"
     return response
 
 

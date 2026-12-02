@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+
 def create_notebook():
     cells = []
 

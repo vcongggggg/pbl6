@@ -103,24 +103,65 @@ class ProxyService:
         close_client = self._client is None
         client = self.get_client()
         start_time = time.perf_counter()
+        max_resp_bytes = int(getattr(self.settings, "max_response_body_bytes", 10485760))
+
+        def _too_large_response() -> tuple[Response, float, int]:
+            latency_ms = round((time.perf_counter() - start_time) * 1000.0, 3)
+            resp = JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "error": {
+                        "code": "RESPONSE_TOO_LARGE",
+                        "message": f"Upstream response body exceeded {max_resp_bytes} byte buffer limit.",
+                    },
+                },
+                headers={"X-Request-ID": request_id},
+            )
+            return resp, latency_ms, len(resp.body)
 
         try:
-            upstream_response = await client.request(
-                method=request.method,
-                url=target_url,
-                headers=forward_headers,
-                content=body_bytes if body_bytes else None,
-            )
+            if type(client) is httpx.AsyncClient:
+                async with client.stream(
+                    method=request.method,
+                    url=target_url,
+                    headers=forward_headers,
+                    content=body_bytes if body_bytes else None,
+                ) as upstream_response:
+                    cl_raw = upstream_response.headers.get("content-length")
+                    if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_resp_bytes:
+                        return _too_large_response()
+                    chunks: list[bytes] = []
+                    total_resp_bytes = 0
+                    async for chunk in upstream_response.aiter_bytes():
+                        total_resp_bytes += len(chunk)
+                        if total_resp_bytes > max_resp_bytes:
+                            return _too_large_response()
+                        chunks.append(chunk)
+                    response_content = b"".join(chunks)
+                    resp_status = upstream_response.status_code
+                    resp_header_items = filter_response_header_items(upstream_response.headers)
+            else:
+                upstream_response = await client.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=forward_headers,
+                    content=body_bytes if body_bytes else None,
+                )
+                response_content = upstream_response.content
+                if len(response_content) > max_resp_bytes:
+                    return _too_large_response()
+                resp_status = upstream_response.status_code
+                resp_header_items = filter_response_header_items(upstream_response.headers)
 
             latency_ms = round((time.perf_counter() - start_time) * 1000.0, 3)
-            response_content = upstream_response.content
             response_size = len(response_content)
 
             response = Response(
                 content=response_content,
-                status_code=upstream_response.status_code,
+                status_code=resp_status,
             )
-            for key, value in filter_response_header_items(upstream_response.headers):
+            for key, value in resp_header_items:
                 response.headers.append(key, value)
             response.headers["X-Request-ID"] = request_id
             return response, latency_ms, response_size

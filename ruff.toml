@@ -1,8 +1,8 @@
 line-length = 120
 target-version = "py312"
-exclude = ["vulnerable-api", "venv", ".venv"]
+# Exclude Django target app and executed Jupyter notebooks (multi-cell exploratory setup/imports)
+exclude = ["vulnerable-api", "venv", ".venv", "*.ipynb"]
 
 [lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
-

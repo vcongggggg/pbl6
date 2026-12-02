@@ -43,7 +43,7 @@
 3. **Dọn sạch dữ liệu cũ trên Dashboard (nếu muốn bắt đầu từ 0):**
    Bấm nút **Reset Demo** trên thanh điều khiển Dashboard (`http://localhost:3000`) hoặc gọi qua API có `X-API-Key`:
    ```bash
-   curl -X POST http://127.0.0.1:8000/dashboard/reset-demo -H "X-API-Key: dev-admin-secret-key-change-me"
+   curl -X POST http://127.0.0.1:8000/dashboard/reset-demo -H "X-API-Key: $ADMIN_API_KEY"
    ```
 
 ---
@@ -61,7 +61,7 @@ python scripts/demo_rehearsal.py --auto --interval 0.5
 python attack-lab/agent/recon.py --target http://127.0.0.1:8000
 
 # 4. Bơm sẵn dữ liệu mẫu phong phú (nếu cần trình chiếu biểu đồ lịch sử 60 phút):
-curl -X POST http://127.0.0.1:8000/dashboard/seed-demo -H "X-API-Key: dev-admin-secret-key-change-me"
+curl -X POST http://127.0.0.1:8000/dashboard/seed-demo -H "X-API-Key: $ADMIN_API_KEY"
 
 # 5. Chạy đo hiệu năng chịu tải thực tế C=50 (>= 250 RPS) ngay trước Hội đồng nếu được hỏi:
 python scripts/run_gateway_profiling.py --in-process

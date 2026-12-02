@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "pbl6-gateway"
 version = "0.1.0"
 description = "Web API Security Platform — Gateway Component"
-readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [

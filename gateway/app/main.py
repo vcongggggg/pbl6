@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
         while True:
             try:
                 await asyncio.sleep(300)  # Runs every 5 minutes
-                removed = limiter.cleanup_expired_records(max_idle_seconds=300.0)
+                removed = await asyncio.to_thread(limiter.cleanup_expired_records, max_idle_seconds=300.0)
                 if removed > 0:
                     logger.info(f"RateLimiter periodic cleanup: evicted {removed} stale client records.")
             except asyncio.CancelledError:

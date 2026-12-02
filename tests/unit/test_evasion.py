@@ -16,7 +16,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
-import pytest
 
 # Ensure attack-lab is on sys.path
 attack_lab_path = str(Path(__file__).parents[2] / "attack-lab")

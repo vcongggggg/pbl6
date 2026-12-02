@@ -9,6 +9,10 @@ MAX_INPUT_LENGTH = 16384  # 16 KB max length per input string
 
 _JSON_UNICODE_ASCII_RE = re.compile(r"\\u00([2-7][0-9a-fA-F])")
 _HEX_ASCII_ESCAPE_RE = re.compile(r"\\x([2-7][0-9a-fA-F])")
+_CTRL_CHARS_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+_SQL_INLINE_COMMENT_RE = re.compile(r"/\*.*?\*/", flags=re.DOTALL)
+_MULTISPACE_RE = re.compile(r"\s+")
 
 
 def _decode_printable_ascii_hex(match: re.Match[str]) -> str:
@@ -58,14 +62,14 @@ class InputNormalizer:
 
         # 4. Remove null bytes, non-printable control characters, and zero-width characters (SEC-PBL6-006)
         current = current.replace("\x00", "")
-        current = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", "", current)
-        current = re.sub(r"[\u200b-\u200f\ufeff]", "", current)
+        current = _CTRL_CHARS_RE.sub("", current)
+        current = _ZERO_WIDTH_RE.sub("", current)
 
         # 4.1 Strip inline SQL comments (/*...*/) including multiline (/*\n...*/) to defeat obfuscation (SEC-PBL6-006)
-        current = re.sub(r"/\*.*?\*/", " ", current, flags=re.DOTALL)
+        current = _SQL_INLINE_COMMENT_RE.sub(" ", current)
 
         # 5. Normalize multiple whitespace sequences to a single space
-        current = re.sub(r"\s+", " ", current)
+        current = _MULTISPACE_RE.sub(" ", current)
 
         return current.strip()
 

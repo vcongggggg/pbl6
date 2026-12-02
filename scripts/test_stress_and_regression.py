@@ -5,12 +5,12 @@ and automated regression test suite verification (88/88 test cases).
 """
 
 import asyncio
-import os
+import subprocess
 import sys
 import time
-import subprocess
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import Any, Dict
+
 import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent

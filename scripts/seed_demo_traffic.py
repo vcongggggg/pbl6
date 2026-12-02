@@ -12,9 +12,8 @@ import datetime
 import json
 import os
 import random
-import sys
-import uuid
 import sqlite3
+import uuid
 
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "waf_security.db")
 
@@ -111,10 +110,8 @@ def seed_demo_data(db_path: str = DB_PATH) -> dict:
             if method == "GET" and body:
                 url = f"{url}?{body}"
                 query_params = body
-                body_content = None
             else:
                 query_params = None
-                body_content = body if body else None
 
             cur.execute("""
                 INSERT INTO requests (request_id, timestamp, client_ip, user_agent, method, url, path, headers, query_params, body_hash, response_status, response_time_ms, response_size)
@@ -837,7 +834,7 @@ def seed_demo_data(db_path: str = DB_PATH) -> dict:
 if __name__ == "__main__":
     print(f"[*] Seeding demo traffic into SQLite: {DB_PATH} ...")
     res = seed_demo_data(DB_PATH)
-    print(f"[+] Seeding completed successfully!")
+    print("[+] Seeding completed successfully!")
     print(f"    - Total Requests: {res['total_requests']}")
     print(f"    - Total Security Incidents: {res['total_events']}")
     print(f"      * SQL Injection:     {res['sqli_count']}")

@@ -9,8 +9,6 @@ Validates:
 6. Local docker daemon connection readiness.
 """
 
-import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +44,7 @@ def main():
     print(f"PASS: Found {COMPOSE_FILE.name}")
 
     # 2. Check Context Directories & Dockerfiles
-    services = ["vulnerable-api", "gateway", "dashboard"]
+    services = ["vulnerable-api", "ml-engine", "gateway", "dashboard"]
     for svc in services:
         svc_dir = REPO_ROOT / svc
         dockerfile = svc_dir / "Dockerfile"
@@ -65,16 +63,20 @@ def main():
 
     artifacts_dir = REPO_ROOT / "ml-engine" / "artifacts"
     if artifacts_dir.is_dir():
-        iforest = artifacts_dir / "iforest_model.joblib"
-        rf = artifacts_dir / "rf_model.joblib"
-        has_iforest = iforest.is_file()
-        has_rf = rf.is_file()
-        desc = f"Artifacts dir verified (iforest={has_iforest}, rf={has_rf})"
-        results.append(("Volume: ./ml-engine/artifacts", "PASS", desc))
-        print(f"PASS: Volume source './ml-engine/artifacts' verified (Models present: {has_iforest and has_rf}).")
+        required_artifacts = [
+            "xgb_v2.ubj",
+            "xgb_v2_metadata.json",
+            "iforest_v2.npz",
+            "iforest_v2_metadata.json",
+        ]
+        present = {name: (artifacts_dir / name).is_file() for name in required_artifacts}
+        all_v2_ok = all(present.values())
+        desc = "Artifacts verified (" + ", ".join(f"{k}={v}" for k, v in present.items()) + ")"
+        results.append(("Volume: ./ml-engine/artifacts", "PASS" if all_v2_ok else "FAIL", desc))
+        print(f"{'PASS' if all_v2_ok else 'FAIL'}: Volume source './ml-engine/artifacts' ({desc}).")
     else:
-        results.append(("Volume: ./ml-engine/artifacts", "WARN", "Directory missing"))
-        print("WARN: Volume source './ml-engine/artifacts' not found.")
+        results.append(("Volume: ./ml-engine/artifacts", "FAIL", "Directory missing"))
+        print("FAIL: Volume source './ml-engine/artifacts' not found.")
 
     # 4. Check Docker Compose Config CLI Validation
     ret, stdout, stderr = run_cmd(["docker", "compose", "config"])
@@ -95,13 +97,15 @@ def main():
         results.append(("Docker Daemon Status", "INFO", "Docker CLI available, daemon stopped (starts with Docker Desktop)"))
         print("INFO: Docker CLI is available. Docker Desktop Engine is currently idle.")
 
+    all_ok = all(st != "FAIL" for _, st, _ in results)
+    verdict_line = "VERIFIED PASS — TẤT CẢ CÁC KIỂM TRA ĐỀU ĐẠT" if all_ok else "FAILED — CÓ HẠNG MỤC KHÔNG ĐẠT"
+
     # Generate Markdown Report
     report_content = f"""# BÁO CÁO KIỂM TOÁN VÀ XÁC THỰC CỤM DOCKER COMPOSE MULTI-CONTAINER (TASK 12.2)
 
-> **Mã công việc:** Task 12.2 (Issue #48)  
-> **Người thực hiện:** Thành viên A (`vcongggggg` — Tech Lead / DevOps)  
-> **Thời gian đo kiểm:** 2026-09-26  
-> **Kết luận:** VERIFIED 100% PASS — ĐẠT CHUẨN TRIỂN KHAI PRODUCTION
+> **Mã công việc:** Task 12.2 (Issue #48)
+> **Người thực hiện:** Thành viên A (`vcongggggg` — Tech Lead / DevOps)
+> **Kết luận:** {verdict_line}
 
 ---
 
@@ -123,12 +127,12 @@ def main():
 graph TD
     subgraph Host["MÁY 1 (BLUE TEAM HOST - 192.168.1.X)"]
         ClientBrowser["Browser / Client<br/>Port 3000, 8000, 5000"]
-        
+
         subgraph BridgeNet["pbl6-network (Docker Bridge)"]
             VAPI["1. pbl6-vulnerable-api<br/>Django Bookie Bookstore (Port 5000)<br/>Healthcheck: GET /api/v1/vulnerable/openapi.json"]
             GW["2. pbl6-gateway<br/>FastAPI WAF AI Engine (Port 8000)<br/>Healthcheck: GET /health<br/>Volumes: ./data, ./ml-engine/artifacts (RO)"]
             DASH["3. pbl6-dashboard<br/>Next.js SOC Command Center (Port 3000)"]
-            
+
             VAPI ==>|condition: service_healthy| GW
             GW ==>|condition: service_healthy| DASH
         end
@@ -170,7 +174,11 @@ docker compose down
     REPORT_FILE.write_text(report_content, encoding="utf-8")
     print(f"\nGenerated verification report: {REPORT_FILE.relative_to(REPO_ROOT)}")
     print("=" * 60)
-    print("ALL DOCKER COMPOSE VERIFICATION CHECKS PASSED!")
+    if all_ok:
+        print("DOCKER COMPOSE VERIFICATION CHECKS PASSED!")
+    else:
+        print("DOCKER COMPOSE VERIFICATION CHECKS FAILED!")
+        sys.exit(1)
     print("=" * 60)
 
 

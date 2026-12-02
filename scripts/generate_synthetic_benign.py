@@ -18,7 +18,6 @@ Tích hợp Rule Engine Self-Validation để đảm bảo 0% False Positive đ�
 import argparse
 import csv
 import json
-import os
 import random
 import sys
 from pathlib import Path
@@ -226,7 +225,7 @@ def gen_search_lookup() -> dict:
     keyword = random.choice(SEARCH_KEYWORDS)
     method = "GET"
     body = ""
-    
+
     # Query parameters with keyword
     params = [f"q={keyword.replace(' ', '+')}"]
     if random.random() < 0.4:
@@ -526,7 +525,7 @@ def generate_benign_dataset(total_count: int = 10000, seed: int = 42) -> list[di
     - Auth/System API: 5%
     """
     random.seed(seed)
-    
+
     count_catalog = int(total_count * 0.35)
     count_search = int(total_count * 0.25)
     count_reviews = int(total_count * 0.15)
@@ -535,7 +534,7 @@ def generate_benign_dataset(total_count: int = 10000, seed: int = 42) -> list[di
     count_auth = total_count - (count_catalog + count_search + count_reviews + count_docs + count_cart)
 
     samples = []
-    
+
     for _ in range(count_catalog):
         samples.append(gen_catalog_browsing())
     for _ in range(count_search):
@@ -604,7 +603,7 @@ def main():
     args = parser.parse_args()
 
     print("=" * 70)
-    print(f"🚀 PBL6 Synthetic Benign Traffic Generator (Task 4.1)")
+    print("🚀 PBL6 Synthetic Benign Traffic Generator (Task 4.1)")
     print(f"• Số lượng mục tiêu : {args.count:,} samples")
     print(f"• Random Seed       : {args.seed}")
     print(f"• File đích         : {args.output}")
@@ -642,7 +641,7 @@ def main():
 
     file_size_kb = output_path.stat().st_size / 1024
     print("\n" + "=" * 70)
-    print(f"🎉 Hoàn thành xuất tập dữ liệu Benign thành công!")
+    print("🎉 Hoàn thành xuất tập dữ liệu Benign thành công!")
     print(f"• File path : {output_path}")
     print(f"• Dung lượng: {file_size_kb:,.1f} KB")
     print(f"• Tổng dòng : {len(samples) + 1:,} lines (bao gồm header)")

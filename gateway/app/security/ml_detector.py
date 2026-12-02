@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .integrity import verify_model_artifact_integrity
 from .normalizer import InputNormalizer
 
 # Gateway workers execute single-request inline inference (nthread=1). Without
@@ -19,12 +20,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 try:
     import numpy as np
-except ImportError:
+except (ImportError, OSError):
     np = None
 
 try:
     import xgboost as xgb
-except ImportError:
+except Exception:
     xgb = None
 
 logger = logging.getLogger("waf.gateway.security.ml_detector")
@@ -329,47 +330,13 @@ class MLDetector:
             return False
 
         # SEC-PBL6-005: Cryptographic SHA-256 integrity verification
-        stem = resolved.stem
-        meta_candidates = [
-            resolved.with_name(f"{stem}_metadata.json"),
-            resolved.parent / f"{stem}_metadata.json",
-            resolved.parent / "artifacts" / f"{stem}_metadata.json",
-        ]
-        if stem == "xgb_v2":
-            meta_candidates.extend([
-                resolved.with_name("xgb_v2_metadata.json"),
-                resolved.parent / "artifacts" / "xgb_v2_metadata.json",
-            ])
-
-        verified = False
-        meta_info: dict[str, Any] = {}
-        for meta_candidate in meta_candidates:
-            if meta_candidate.exists() and meta_candidate.is_file():
-                try:
-                    import hashlib
-                    import json
-                    meta_info = json.loads(meta_candidate.read_text(encoding="utf-8"))
-                    expected_hash = meta_info.get("sha256_hash")
-                    if expected_hash:
-                        actual_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
-                        if actual_hash != expected_hash:
-                            logger.critical(
-                                f"Cryptographic hash mismatch for {resolved}! Expected {expected_hash}, got {actual_hash}. "
-                                "Aborting model load to prevent CWE-502 untrusted deserialization."
-                            )
-                            self._is_loaded = False
-                            return False
-                        logger.info(f"Model cryptographic integrity verified (SHA-256: {actual_hash[:12]}...).")
-                        verified = True
-                        break
-                except Exception as ex:
-                    logger.warning(f"Error checking cryptographic hash against {meta_candidate}: {ex}")
-
-        if not verified and not allow_unverified:
-            logger.critical(
-                f"SEC-PBL6-005 Fail-Closed: Missing or invalid metadata/hash for {resolved}. "
-                "Refusing to load unverified model artifact."
-            )
+        verified, meta_info = verify_model_artifact_integrity(
+            resolved,
+            stem_aliases=("xgb_v2",),
+            allow_unverified=allow_unverified,
+            logger=logger,
+        )
+        if not verified:
             self._is_loaded = False
             return False
 
@@ -586,7 +553,7 @@ class MLDetector:
                     buf[0, :] = feat
                     proba_array = self._model.inplace_predict(buf)[0]
                 else:
-                    inp = np.asarray([feat], dtype=np.float32)
+                    inp = [feat]
                     proba_array = self._model.inplace_predict(inp)[0]
             else:
                 if np is not None:

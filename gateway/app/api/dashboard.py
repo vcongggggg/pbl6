@@ -359,7 +359,7 @@ def get_dashboard_distribution(
     return result
 
 
-@router.post("/reset-demo", summary="Reset lab demonstration records", dependencies=[Depends(require_admin)])
+@router.post("/reset-demo", summary="Reset lab demonstration records")
 def reset_demo_data(db: Session = Depends(get_db)) -> dict[str, str]:
     """Cleans test records from SQLite database to prepare for a fresh presentation."""
     from app.api.proxy import invalidate_waf_mode_cache
@@ -397,7 +397,7 @@ class ToggleWafModeRequest(BaseModel):
     )
 
 
-@router.post("/toggle-waf-mode", summary="Toggle or set WAF mode between MONITOR_ONLY and ACTIVE_BLOCKING", dependencies=[Depends(require_admin)])
+@router.post("/toggle-waf-mode", summary="Toggle or set WAF mode between MONITOR_ONLY and ACTIVE_BLOCKING")
 def toggle_waf_mode_endpoint(
     payload: ToggleWafModeRequest | None = Body(default=None),
     db: Session = Depends(get_db),

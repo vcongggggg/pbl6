@@ -10,6 +10,9 @@ jobs:
   backend-checks:
     name: Backend Lint & Tests (Python 3.12)
     runs-on: ubuntu-latest
+    env:
+      NO_PROXY: 127.0.0.1,localhost,::1
+      no_proxy: 127.0.0.1,localhost,::1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,19 +27,36 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e gateway/
-          pip install pytest pytest-asyncio pytest-cov respx ruff joblib numpy scikit-learn pandas xgboost python-docx python-pptx
+          pip install -r vulnerable-api/requirements.txt
+          pip install pytest pytest-asyncio pytest-cov respx ruff joblib numpy scikit-learn pandas xgboost python-docx python-pptx websockets
+
+      - name: Validate Docker Compose Configuration
+        run: |
+          docker compose config -q
 
       - name: Run Ruff Linter (Full Codebase)
         run: |
-          ruff check gateway/ ml-engine/ attack-lab/
+          ruff check gateway/ ml-engine/ attack-lab/ tests/ scripts/
 
       - name: Run Pytest Test Suites with Coverage (Gateway, Unit & ML Engine)
         run: |
           python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/ --cov=gateway/app/security --cov=gateway/app/api --cov-fail-under=80
 
-      - name: Verify Quality Gates (PBL6 v3.2 Phase D5)
+      - name: Run Attack Lab Test Suite
+        run: |
+          python -m pytest attack-lab/tests/
+
+      - name: Run Vulnerable API Django Checks & Tests
+        run: |
+          cd vulnerable-api
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          python manage.py test
+
+      - name: Verify Quality Gates & Reconciliation Matrix
         run: |
           python scripts/verify_quality_gates.py
+          git diff --exit-code docs/reports/THESIS_ARTIFACT_RECONCILIATION_MATRIX.md
 
   frontend-checks:
     name: Frontend Lint, Typecheck & Build (Node.js 20)
@@ -66,6 +86,11 @@ jobs:
         run: |
           cd dashboard
           npx tsc --noEmit
+
+      - name: Run Frontend Unit Tests
+        run: |
+          cd dashboard
+          npm test
 
       - name: Build Next.js Application
         run: |

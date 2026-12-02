@@ -29,7 +29,7 @@ from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = Path(__file__).resolve().parents[2]
 REPORTS_DIR = ROOT_DIR / "docs" / "reports"
 FIGURES_DIR = REPORTS_DIR / "figures"
 OUT_PPTX = REPORTS_DIR / "PBL6_Academic_Defense_Slides.pptx"

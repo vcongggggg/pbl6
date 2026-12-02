@@ -298,9 +298,6 @@ def test_logic_004_schema_validator_path_params_content_type_and_additional_prop
     )
     assert any(v.violation_type == "ADDITIONAL_PROPERTY_NOT_ALLOWED" and v.field == "unexpected_field" for v in v_extra)
 
-    # 5. refresh_spec_from_target coroutine exists
-    assert callable(getattr(validator, "refresh_spec_from_target", None))
-
 
 # ---------------------------------------------------------------------------
 # LOGIC-PBL6-005: Session Correlation, N+1 SQL Elimination & Timeline

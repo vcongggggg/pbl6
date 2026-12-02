@@ -35,16 +35,13 @@ import argparse
 import hashlib
 import json
 import logging
-import os
 import random
-import re
 import sys
 import time
 import urllib.parse
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
 
 # Ensure UTF-8 stdout encoding on Windows
 if sys.platform == "win32":
@@ -55,11 +52,12 @@ if sys.platform == "win32":
         pass
 
 # Add gateway to sys.path for ApiProtocolDetector
-GATEWAY_DIR = Path(r"C:\Study\HocKy6\PBL6\gateway")
+ROOT_DIR = Path(__file__).resolve().parent.parent
+GATEWAY_DIR = ROOT_DIR / "gateway"
 if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
-from app.security.protocol_detector import ApiProtocol, ApiProtocolDetector
+from app.security.protocol_detector import ApiProtocol, ApiProtocolDetector  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -768,7 +766,7 @@ def main() -> None:
     parser.add_argument(
         "--repo-dir",
         type=Path,
-        default=Path(r"C:\Study\HocKy6\PBL6"),
+        default=ROOT_DIR,
         help="Path to PBL6 repository root",
     )
     parser.add_argument(

@@ -1,9 +1,11 @@
 import io
 import json
+import os
 import subprocess
 import urllib.request
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.test import Client, TestCase
 from django.urls import reverse
@@ -15,6 +17,7 @@ from books.vnpay import VNPay
 
 class VulnerableAPITestCase(TestCase):
     def setUp(self):
+        os.makedirs(settings.BASE_DIR / "media", exist_ok=True)
         self.client = Client()
         self.user = User.objects.create_superuser(
             username="admin",

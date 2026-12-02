@@ -171,14 +171,7 @@ class UniversalPayloadExtractor:
         body_text = ""
         if body_bytes:
             try:
-                body_str = body_bytes.decode("utf-8", errors="replace")
-                # Attempt to extract recursive JSON text leaves
-                try:
-                    parsed = json.loads(body_str)
-                    leaves = cls._flatten_json_leaves(parsed)
-                    body_text = " ".join(leaves)
-                except Exception:
-                    body_text = body_str
+                body_text = body_bytes.decode("utf-8", errors="replace")
             except Exception:
                 pass
 

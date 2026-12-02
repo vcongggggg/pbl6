@@ -129,7 +129,7 @@ class TrafficService:
             timestamp = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
         safe_headers_json = sanitize_headers(headers)
-        body_hash, _ = sanitize_body(body_bytes)
+        body_hash = hashlib.sha256(body_bytes).hexdigest() if body_bytes else None
 
         log_entry = RequestLog(
             request_id=request_id,
