@@ -187,11 +187,21 @@ class DNSCallbackServer:
         self.host = host
         self._requested_port = port
         self.domain = domain.rstrip(".").lower()
+        # Một listener UDP phục vụ được nhiều domain cùng lúc (mỗi stream
+        # SSE có thể dùng domain khác trên cùng cổng — bind 2 lần cùng
+        # cổng sẽ làm query chỉ tới 1 socket). _extract_token() thử mọi
+        # domain đã đăng ký; dns_name(token, domain) sinh tên đúng domain.
+        self.domains: set[str] = {self.domain}
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._hits: dict[str, list[dict[str, Any]]] = {}
+
+    def add_domain(self, domain: str) -> None:
+        """Đăng ký thêm 1 domain cho listener đang chạy (không restart)."""
+        with self._lock:
+            self.domains.add(domain.rstrip(".").lower())
 
     # -- vòng đời ---------------------------------------------------------
     def start(self) -> str:
@@ -296,13 +306,21 @@ class DNSCallbackServer:
         return None, pos
 
     def _extract_token(self, qname: str) -> str | None:
-        """Token = phần trước domain (vd abc123.oob.pbl6.lab → abc123)."""
+        """Token = phần trước domain (vd abc123.oob.pbl6.lab → abc123).
+
+        Thử mọi domain đã đăng ký (listener dùng chung 1 cổng cho nhiều
+        stream khác domain): token khớp domain nào thì lấy phần trước
+        domain đó.
+        """
         name = qname.rstrip(".").lower()
-        suffix = "." + self.domain
-        if not name.endswith(suffix):
-            return None
-        token = name[: -len(suffix)]
-        return token or None
+        with self._lock:
+            domains = set(self.domains)
+        for dom in domains:
+            suffix = "." + dom
+            if name.endswith(suffix):
+                token = name[: -len(suffix)]
+                return token or None
+        return None
 
     # -- token & hit ------------------------------------------------------
     def new_token(self, label: str = "") -> str:
@@ -311,8 +329,14 @@ class DNSCallbackServer:
         suffix = secrets.token_hex(6)
         return f"{safe_label}-{suffix}" if safe_label else suffix
 
-    def dns_name(self, token: str) -> str:
-        return f"{token}.{self.domain}"
+    def dns_name(self, token: str, domain: str | None = None) -> str:
+        """Tên miền đầy đủ cho token; domain=None dùng domain chính.
+
+        Stream dùng domain khác domain chính của listener (dùng chung cổng)
+        phải truyền đúng domain của mình, nếu không target sẽ phân giải
+        nhầm domain và query không khớp token.
+        """
+        return f"{token}.{(domain or self.domain).rstrip('.').lower()}"
 
     def hits(self, token: str) -> list[dict[str, Any]]:
         with self._lock:

@@ -609,7 +609,7 @@ def test_poc_multipart_form_command_and_script() -> None:
         request_type="multipart-form",
         extra_fields={"description": "d1"},
     )
-    assert "-F" in curl
+    assert "--form-string" in curl
     assert "title=1" in curl and "description=d1" in curl
     assert "-G" not in curl
     script = PoCGenerator.generate_python_script(

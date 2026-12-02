@@ -65,7 +65,11 @@ _CAPTURE_STORE = TrafficCaptureStore()
 _STEALTH_RNG = random.Random()
 _OOB_SERVER: OOBCallbackServer | None = None
 _OOB_LOCK = threading.Lock()
-_DNS_OOB_SERVER: DNSCallbackServer | None = None
+# Bảng listener DNS OOB theo (host, port): 1 cổng chỉ có 1 listener UDP
+# (bind 2 lần cùng cổng sẽ làm query chỉ tới 1 socket), listener phục vụ
+# nhiều domain cùng lúc. KHÔNG stop() server đang chạy khi stream khác
+# mở — stream trước có thể đang wait_for_hit(); dọn khi process thoát.
+_DNS_OOB_SERVERS: dict[tuple[str, int], DNSCallbackServer] = {}
 _DNS_OOB_LOCK = threading.Lock()
 
 # Phiên đăng nhập của console (RAM, không ghi đĩa/log): POST /api/auth/login
@@ -84,9 +88,29 @@ def _prune_auth_sessions() -> None:
             _AUTH_SESSIONS.pop(sid, None)
 
 
+def _get_dns_oob_server(domain: str, port: int) -> DNSCallbackServer:
+    """Lấy (hoặc tạo) DNS OOB listener cho (host, port).
+
+    Stream khác domain nhưng cùng cổng dùng chung 1 listener (đăng ký
+    domain thêm qua add_domain()); stream khác cổng có listener riêng.
+    Không bao giờ stop() listener đang chạy ở đây — stream khác có thể
+    đang wait_for_hit() trên nó; dọn dẹp khi process thoát (_stop_oob_server).
+    """
+    host = "0.0.0.0"
+    with _DNS_OOB_LOCK:
+        srv = _DNS_OOB_SERVERS.get((host, port))
+        if srv is None or not srv.is_running:
+            srv = DNSCallbackServer(host=host, port=port, domain=domain)
+            srv.start()
+            _DNS_OOB_SERVERS[(host, port)] = srv
+        else:
+            srv.add_domain(domain)
+        return srv
+
+
 def _stop_oob_server() -> None:
     """Dừng OOB callback server khi console tắt (hook atexit)."""
-    global _OOB_SERVER, _DNS_OOB_SERVER
+    global _OOB_SERVER
     with _OOB_LOCK:
         if _OOB_SERVER is not None:
             try:
@@ -95,12 +119,12 @@ def _stop_oob_server() -> None:
                 pass
             _OOB_SERVER = None
     with _DNS_OOB_LOCK:
-        if _DNS_OOB_SERVER is not None:
+        for _srv in list(_DNS_OOB_SERVERS.values()):
             try:
-                _DNS_OOB_SERVER.stop()
+                _srv.stop()
             except Exception:
                 pass
-            _DNS_OOB_SERVER = None
+        _DNS_OOB_SERVERS.clear()
 
 
 atexit.register(_stop_oob_server)
@@ -1117,19 +1141,13 @@ async def attack_stream(
                 # cần NS trỏ về listener, nếu không thì không hit được.
                 if oob_dns_domain and not case_bypassed and family.upper() in ("SSRF", "XXE"):
                     try:
-                        global _DNS_OOB_SERVER
-                        # Giữ tham chiếu local trong lock: stream B yêu cầu
-                        # domain khác không được stop() server của stream A
-                        # đang wait_for_hit() (race cũ ở dòng này).
-                        with _DNS_OOB_LOCK:
-                            if _DNS_OOB_SERVER is None or _DNS_OOB_SERVER.domain != oob_dns_domain.strip().lower():
-                                if _DNS_OOB_SERVER is not None:
-                                    _DNS_OOB_SERVER.stop()
-                                _DNS_OOB_SERVER = DNSCallbackServer(host="0.0.0.0", port=oob_dns_port, domain=oob_dns_domain.strip())
-                                _DNS_OOB_SERVER.start()
-                            dns_srv = _DNS_OOB_SERVER
+                        # Listener dùng chung theo (host, port): stream B mở
+                        # domain/port khác không được stop() server của
+                        # stream A đang wait_for_hit() (race cũ ở đây).
+                        dns_domain = oob_dns_domain.strip().lower()
+                        dns_srv = _get_dns_oob_server(dns_domain, oob_dns_port)
                         dns_token = dns_srv.new_token(family.lower())
-                        dns_name = dns_srv.dns_name(dns_token)
+                        dns_name = dns_srv.dns_name(dns_token, dns_domain)
                         dns_payload = build_dns_oob_payload(family, dns_name)
                         d_m, d_u, d_p, d_j, d_f, d_files, d_content, d_theaders = _build_http_request_parts(target, case, dns_payload)
                         await client.request(
@@ -1943,7 +1961,7 @@ _CONSOLES_HTML = """<!doctype html>
       ];
       const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\\n```sh\\n" + r.poc_curl + "\\n```");
       if (rep.blind_oob && rep.blind_oob.length) {
-        lines.push("", "## Blind / OOB verification", "", ...rep.blind_oob.map(b => "- " + (b.kind === "blind" ? `Blind ${b.family} ${b.endpoint}: ${b.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${b.baseline_ms} ms)` : `OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.callback_url : "no hit"}`)));
+        lines.push("", "## Blind / OOB verification", "", ...rep.blind_oob.map(b => "- " + (b.kind === "blind" ? `Blind ${b.family} ${b.endpoint}: ${b.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${b.baseline_ms} ms)` : b.kind === "dns_oob" ? `DNS OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.dns_name : "no hit"}` : `OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.callback_url : "no hit"}`)));
       }
       if (pocLines.length) lines.push("", "## Proof-of-Concept (curl)", "", ...pocLines);
       downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");

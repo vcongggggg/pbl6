@@ -1308,6 +1308,20 @@ def run_campaign(
             resumed_from=resumed_from,
         )
         logger.info("Created campaign run %s in store %s", _run_id, output_path.parent / "runs.db")
+        # Resume lần 2: chép sẵn kết quả của run cũ vào run mới ngay sau
+        # create_run() — nếu lần resume này lại bị ngắt trước update_run()
+        # thì kết quả cũ vẫn còn trong runs.db, không phải chạy lại từ đầu.
+        if resumed_results:
+            _copied = 0
+            for _old_res in resumed_results:
+                _old_idx = _saved_case_index.get(result_key(_old_res))
+                if _old_idx is not None:
+                    try:
+                        _store.save_result(_run_id, _old_idx, _old_res)
+                        _copied += 1
+                    except Exception as exc:
+                        logger.debug("Không chép được kết quả cũ vào run mới: %s", exc)
+            _saved_count[0] = _copied
     except Exception as exc:
         logger.warning("Không tạo được run trong store: %s", exc)
         _store = None
@@ -1345,6 +1359,10 @@ def run_campaign(
                 except Exception as exc:
                     logger.debug("Không lưu được kết quả case vào store: %s", exc)
         return res
+
+    # Cờ hoàn thành: chỉ True khi khối try chạy hết (không Ctrl-C/crash).
+    # finally: chỉ ghi "interrupted" + đóng store khi campaign bị ngắt.
+    _run_completed = False
 
     try:
         # Concurrency: >1 thì chạy các case song song bằng thread pool (kết quả
@@ -1432,6 +1450,7 @@ def run_campaign(
             except Exception as exc:
                 logger.warning("sqlmap step failed: %s", exc)
                 sqlmap_report = [{"error": str(exc)}]
+        _run_completed = True
     finally:
         dispatcher.close()
         if oob_server is not None:
@@ -1440,12 +1459,20 @@ def run_campaign(
             dns_server.stop()
         # Campaign bị ngắt (Ctrl-C/crash): để lại summary tiến độ đã chạy
         # được — các kết quả đã xong vẫn nằm trong runs.db nhờ save_result().
-        if _store is not None and _run_id is not None:
+        # Chỉ ghi "interrupted" + đóng store khi CHƯA xong: chạy xong bình
+        # thường thì update_run()/close() ở dưới lo; còn khi bị ngắt mà
+        # không close() sẽ để sót handle SQLite mở (rò kết nối, nhất là
+        # trên Windows).
+        if _store is not None and _run_id is not None and not _run_completed:
             try:
                 _store.update_summary(
                     _run_id,
                     {"status": "interrupted", "results_saved": _saved_count[0], "total_cases": len(_saved_cases)},
                 )
+            except Exception:
+                pass
+            try:
+                _store.close()
             except Exception:
                 pass
 

@@ -32,8 +32,11 @@ class PoCGenerator:
           (payload là toàn bộ body XML thô, không đóng gói JSON).
         - graphql: ``-H 'Content-Type: application/json' --data
           '{"query": "<câu query>", "variables": {...}}'``.
-        - multipart-form: ``-F "field=<giá trị>"`` từng field (form
-          multipart tổng quát, khác "multipart" là upload file).
+        - multipart-form: ``--form-string "field=<giá trị>"`` từng field
+          (form multipart tổng quát, khác "multipart" là upload file;
+          ``--form-string`` gửi đúng chuỗi gốc kể cả khi giá trị bắt đầu
+          bằng ``<`` hoặc ``@`` — ``-F`` sẽ hiểu chúng là đường dẫn file
+          trên đĩa và báo lỗi curl (26)).
         - path: payload đã nằm trong URL; extra fields (nếu có) gửi dạng JSON.
         - multipart: ``printf %s '<nội dung file>' | curl ... -F "file=@-;
           filename=<tên file>;type=..."`` — nội dung file đi qua stdin
@@ -60,7 +63,10 @@ class PoCGenerator:
                     shlex.quote(f"{param_name}=@-;filename={payload};type=application/octet-stream"),
                 ]
             for key, value in extras.items():
-                parts += ["-F", shlex.quote(f"{key}={value}")]
+                # Field chữ thường đi kèm upload: --form-string gửi đúng
+                # chuỗi gốc; -F sẽ hiểu giá trị bắt đầu bằng < hoặc @ là
+                # đường dẫn file trên đĩa và báo lỗi curl (26).
+                parts += ["--form-string", shlex.quote(f"{key}={value}")]
             # Nội dung file qua stdin (printf | curl -F "file=@-..."): dùng
             # "=<nội dung>" sẽ bị curl hiểu là đường dẫn file trên đĩa.
             return f"printf %s {shlex.quote(content)} | " + " ".join(parts)
@@ -78,9 +84,12 @@ class PoCGenerator:
         elif request_type == "multipart-form":
             parts.append(shlex.quote(url))
             if param_name:
-                parts += ["-F", shlex.quote(f"{param_name}={payload}")]
+                # --form-string thay cho -F: giá trị bắt đầu bằng < hoặc @
+                # (vd <hello>, @admin) phải gửi đúng chuỗi gốc, không phải
+                # đường dẫn file trên đĩa (curl (26) nếu dùng -F).
+                parts += ["--form-string", shlex.quote(f"{param_name}={payload}")]
             for key, value in extras.items():
-                parts += ["-F", shlex.quote(f"{key}={value}")]
+                parts += ["--form-string", shlex.quote(f"{key}={value}")]
         elif request_type not in ("form", "json", "path"):
             # query (mặc định): payload đi qua --data-urlencode; request_type
             # lạ cũng về nhánh này thay vì lặp lại cùng code ở else.
