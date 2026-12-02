@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -675,3 +676,49 @@ class ToolRegistry:
     def has(self, name: str) -> bool:
         """Check if a tool is registered."""
         return name in self._tools
+
+
+async def probe_websocket(url: str, payload: str, timeout: float = 5.0) -> dict[str, Any]:
+    """Probe WebSocket tối thiểu: bắt tay, gửi payload text, đọc 1 phản hồi.
+
+    Cần gói ``websockets`` (>= 17, đã có trong venv audit). Trả về dict:
+    {"connected": bool, "echoed": bool, "response": str | None,
+    "error": str | None}. "echoed" = True khi response chứa nguyên văn
+    payload (server echo lại). Không raise khi kết nối thất bại hay
+    timeout — lỗi ghi vào "error". Chưa nối vào campaign (chỉ có probe
+    + test): endpoint ws:// cần được recon phát hiện trước (việc sau).
+    """
+    try:
+        import websockets
+    except ImportError:
+        return {
+            "connected": False,
+            "echoed": False,
+            "response": None,
+            "error": "websockets chưa cài đặt (pip install websockets>=17)",
+        }
+    try:
+        async with websockets.connect(url, open_timeout=timeout) as ws:
+            await ws.send(payload)
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+            except TimeoutError:
+                return {"connected": True, "echoed": False, "response": None, "error": "timeout chờ phản hồi"}
+            response = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+            return {
+                "connected": True,
+                "echoed": payload in response,
+                "response": response,
+                "error": None,
+            }
+    except Exception as exc:  # noqa: BLE001 - probe thất bại là kết quả, không phải lỗi
+        return {"connected": False, "echoed": False, "response": None, "error": str(exc)[:300]}
+
+
+def probe_websocket_sync(url: str, payload: str, timeout: float = 5.0) -> dict[str, Any]:
+    """Bản đồng bộ của probe_websocket (dùng asyncio.run).
+
+    Không gọi được từ trong event loop đang chạy — khi đó dùng trực tiếp
+    probe_websocket (await).
+    """
+    return asyncio.run(probe_websocket(url, payload, timeout=timeout))

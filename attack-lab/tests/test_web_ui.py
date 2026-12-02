@@ -217,7 +217,7 @@ def test_html_js_crawl_fallback_when_openapi_absent() -> None:
     assert form_cases, f"Expected POST form case for /login, got: {cases}"
     assert all(c["param_name"] == "username" for c in form_cases)
 
-    method, req_url, params, json_data, form_data, files_data = web_ui._build_http_request_parts(
+    method, req_url, params, json_data, form_data, files_data, content_data, header_data = web_ui._build_http_request_parts(
         "https://target.example",
         form_cases[0],
         "' OR 1=1--",
@@ -225,6 +225,7 @@ def test_html_js_crawl_fallback_when_openapi_absent() -> None:
     assert method == "POST"
     assert req_url == "https://target.example/login"
     assert params is None and json_data is None and files_data is None
+    assert content_data is None and header_data is None
     assert form_data == {"username": "' OR 1=1--"}
 
 

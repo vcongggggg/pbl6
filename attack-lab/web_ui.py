@@ -198,11 +198,18 @@ def _build_http_request_parts(
     base_url: str,
     case: dict[str, Any],
     payload_value: str,
-) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Build URL, query params, JSON body, form body và files cho một case.
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, str | None, dict[str, str] | None]:
+    """Build URL, query params, JSON body, form body, files, raw content và headers cho một case.
 
     request_type "multipart" (file upload): files={param: (tên file, nội dung
     file, content-type)}, form_data mang các field còn lại.
+    request_type "multipart-form": multipart tổng quát (không phải upload
+    file) — payload là giá trị 1 field thường, files={param: (None, payload)}
+    ép httpx dùng multipart/form-data.
+    request_type "xml": content là toàn bộ body XML thô + header
+    Content-Type: application/xml (payload không đóng gói JSON).
+    request_type "graphql": json_data={"query": payload} (+ "variables" từ
+    extra_fields nếu có) — payload là toàn bộ câu query GraphQL.
     """
     endpoint = str(case.get("endpoint") or "/")
     method = str(case.get("method") or "GET").upper()
@@ -215,13 +222,26 @@ def _build_http_request_parts(
     json_data: dict[str, Any] | None = None
     form_data: dict[str, Any] | None = None
     files: dict[str, Any] | None = None
+    content: str | None = None
+    headers: dict[str, str] | None = None
 
     if request_type == "multipart":
-        content = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
         content_type = case.get("upload_content_type") or "application/octet-stream"
         if param_name:
-            files = {param_name: (str(payload_value), content, content_type)}
+            files = {param_name: (str(payload_value), content_multipart, content_type)}
         form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "multipart-form":
+        form_data = dict(extra_fields) if extra_fields else None
+        if param_name:
+            files = {param_name: (None, str(payload_value))}
+    elif request_type == "xml":
+        content = str(payload_value)
+        headers = {"Content-Type": "application/xml"}
+    elif request_type == "graphql":
+        json_data = {"query": str(payload_value)}
+        if extra_fields:
+            json_data["variables"] = dict(extra_fields)
     elif request_type == "path":
         placeholder = f"{{{param_name}}}" if param_name else ""
         if placeholder and placeholder in target_path:
@@ -245,7 +265,7 @@ def _build_http_request_parts(
         if not params:
             params = None
 
-    return method, f"{base_url}{target_path}", params, json_data, form_data, files
+    return method, f"{base_url}{target_path}", params, json_data, form_data, files, content, headers
 
 
 def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -601,15 +621,20 @@ async def attack_stream(
                 return headers
 
             async def _request_with_auth_retry(
-                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None
+                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None, content: Any = None, content_headers: dict[str, str] | None = None
             ) -> httpx.Response:
                 # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ,
                 # mặc định 1 lần — param ?retries= trên stream).
+                # content_headers (vd Content-Type: application/xml của case
+                # request_type xml) gộp vào headers trước mỗi lần gửi.
+                def _merged(h: dict[str, str]) -> dict[str, str]:
+                    return {**(content_headers or {}), **h}
+
                 last_exc: Exception | None = None
                 for attempt in range(retries + 1):
                     try:
                         resp = await client.request(
-                            method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
+                            method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
                         )
                     except Exception as exc:
                         last_exc = exc
@@ -629,7 +654,7 @@ async def attack_stream(
                     ):
                         headers = _with_auth(dict(headers))
                         resp = await client.request(
-                            method=method, url=url, params=params, json=json_data, data=form_data, headers=headers, files=files
+                            method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
                         )
                     return resp
                 raise last_exc if last_exc is not None else RuntimeError("request failed")
@@ -659,14 +684,14 @@ async def attack_stream(
 
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
-                b_method, b_url, b_params, b_json, b_form, b_files = _build_http_request_parts(target, case, benign_val)
+                b_method, b_url, b_params, b_json, b_form, b_files, b_content, b_theaders = _build_http_request_parts(target, case, benign_val)
                 b_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
                 for hk, hv in (case.get("replay_headers") or {}).items():
                     b_headers[str(hk)] = str(hv)
                 baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
                 try:
                     b_resp = await _request_with_auth_retry(
-                        b_method, b_url, b_params, b_json, b_form, b_headers, b_files
+                        b_method, b_url, b_params, b_json, b_form, b_headers, b_files, b_content, b_theaders
                     )
                     b_txt = b_resp.text[:2000]
                     baseline_obs = {
@@ -761,7 +786,7 @@ async def attack_stream(
                         jitter = random.uniform(0, jitter_ms) if jitter_ms > 0 else 0.0
                         await asyncio.sleep((delay_ms + jitter) / 1000.0)
 
-                    method, req_url, params, json_data, form_data, files_data = _build_http_request_parts(target, case, current_payload)
+                    method, req_url, params, json_data, form_data, files_data, req_content, req_theaders = _build_http_request_parts(target, case, current_payload)
                     t0 = time.perf_counter()
                     status_code = 0
                     body_text = ""
@@ -771,7 +796,7 @@ async def attack_stream(
                         for hk, hv in (case.get("replay_headers") or {}).items():
                             req_headers[str(hk)] = str(hv)
                         resp = await _request_with_auth_retry(
-                            method, req_url, params, json_data, form_data, req_headers, files_data
+                            method, req_url, params, json_data, form_data, req_headers, files_data, req_content, req_theaders
                         )
                         status_code = int(resp.status_code)
                         content_type = resp.headers.get("content-type", "")
@@ -877,11 +902,11 @@ async def attack_stream(
                         benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
                         baseline_samples: list[float] = []
                         for _ in range(2):
-                            b_m, b_u, b_p, b_j, b_f, b_files = _build_http_request_parts(target, case, benign_payload)
+                            b_m, b_u, b_p, b_j, b_f, b_files, b_content, b_theaders = _build_http_request_parts(target, case, benign_payload)
                             tb0 = time.perf_counter()
                             await client.request(
-                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f, files=b_files,
-                                headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
+                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f, files=b_files, content=b_content,
+                                headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(b_theaders or {})},
                             )
                             baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
                         baseline_samples.sort()
@@ -891,11 +916,11 @@ async def attack_stream(
                         blind_confirmed = False
                         for template in DELAY_PAYLOADS.get("SQL_INJECTION", []):
                             probe_payload = template.format(delay=int(delay_s))
-                            p_m, p_u, p_p, p_j, p_f, p_files = _build_http_request_parts(target, case, probe_payload)
+                            p_m, p_u, p_p, p_j, p_f, p_files, p_content, p_theaders = _build_http_request_parts(target, case, probe_payload)
                             tp0 = time.perf_counter()
                             await client.request(
-                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f, files=p_files,
-                                headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
+                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f, files=p_files, content=p_content,
+                                headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(p_theaders or {})},
                             )
                             probe_ms = (time.perf_counter() - tp0) * 1000.0
                             verdict_b = time_based_verdict(baseline_ms, probe_ms, delay_s)
@@ -928,10 +953,10 @@ async def attack_stream(
                                 _OOB_SERVER.start()
                         token = _OOB_SERVER.new_token("ssrf")
                         callback = _OOB_SERVER.callback_url(token)
-                        o_m, o_u, o_p, o_j, o_f, o_files = _build_http_request_parts(target, case, callback)
+                        o_m, o_u, o_p, o_j, o_f, o_files, o_content, o_theaders = _build_http_request_parts(target, case, callback)
                         await client.request(
-                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f, files=o_files,
-                            headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
+                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f, files=o_files, content=o_content,
+                            headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(o_theaders or {})},
                         )
                         hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
                         yield ("oob",
@@ -961,10 +986,10 @@ async def attack_stream(
                         dns_token = _DNS_OOB_SERVER.new_token(family.lower())
                         dns_name = _DNS_OOB_SERVER.dns_name(dns_token)
                         dns_payload = build_dns_oob_payload(family, dns_name)
-                        d_m, d_u, d_p, d_j, d_f, d_files = _build_http_request_parts(target, case, dns_payload)
+                        d_m, d_u, d_p, d_j, d_f, d_files, d_content, d_theaders = _build_http_request_parts(target, case, dns_payload)
                         await client.request(
-                            method=d_m, url=d_u, params=d_p, json=d_j, data=d_f, files=d_files,
-                            headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
+                            method=d_m, url=d_u, params=d_p, json=d_j, data=d_f, files=d_files, content=d_content,
+                            headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(d_theaders or {})},
                         )
                         dns_hits = await asyncio.to_thread(_DNS_OOB_SERVER.wait_for_hit, dns_token, 5.0)
                         yield ("dns_oob",

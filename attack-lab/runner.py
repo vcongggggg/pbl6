@@ -453,8 +453,14 @@ def _request_parts_for_payload(
     đường gửi payload đi qua cùng một cách đóng gói theo request_type.
     request_type "multipart" (file upload): files={param: (tên file,
     nội dung file, content-type)}, form_data mang các field còn lại.
+    request_type "multipart-form": multipart tổng quát (không phải
+    upload file) — payload là giá trị 1 field thường, files={param:
+    (None, payload)} ép httpx dùng multipart/form-data (files={} rỗng
+    thì httpx vẫn gửi application/x-www-form-urlencoded).
     request_type "xml": content là toàn bộ body XML thô + header
     Content-Type: application/xml (payload không đóng gói JSON).
+    request_type "graphql": json_data={"query": payload} (+ "variables"
+    từ extra_fields nếu có) — payload là toàn bộ câu query GraphQL.
     """
     endpoint = case["endpoint"]
     param_name = case["param_name"]
@@ -476,6 +482,14 @@ def _request_parts_for_payload(
     elif request_type == "xml":
         content = str(payload)
         headers = {"Content-Type": "application/xml"}
+    elif request_type == "graphql":
+        json_data = {"query": str(payload)}
+        if extra_fields:
+            json_data["variables"] = dict(extra_fields)
+    elif request_type == "multipart-form":
+        form_data = dict(extra_fields) if extra_fields else None
+        if param_name:
+            files = {param_name: (None, str(payload))}
     elif request_type == "query":
         params = {}
         if param_name:

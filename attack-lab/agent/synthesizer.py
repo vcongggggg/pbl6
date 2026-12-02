@@ -353,7 +353,7 @@ class SynthesizedTestCase:
     family: str
     campaign: str
     param_name: str
-    request_type: str  # query, json, path, form, multipart, xml
+    request_type: str  # query, json, path, form, multipart, multipart-form, xml, graphql
     baseline_payload: Any
     extra_fields: dict[str, Any] = field(default_factory=dict)
     bypass_keywords: list[str] = field(default_factory=list)
@@ -562,6 +562,17 @@ class OpenAPIPayloadSynthesizer:
                         path_p = [p for p in params if p.get("location") == "path"]
                         primary_param = path_p[0].get("name", "id") if path_p else "id"
 
+                # Multipart tổng quát (không phải upload file): endpoint khai
+                # content-type multipart/form-data nhưng vuln không phải
+                # FILE_UPLOAD — payload là giá trị 1 field thường, gửi dạng
+                # multipart (request_type "multipart-form", khác "multipart"
+                # là upload file: payload = tên file, upload_content = thân file).
+                elif "multipart" in (req_body.get("content_type") or "").lower():
+                    req_type = "multipart-form"
+                    baseline = cfg.get("json") or cfg.get("query")
+                    if not primary_param and body_fields:
+                        primary_param = body_fields[0].get("name", "")
+
                 # XML body (XXE): payload là toàn bộ body XML thô, gửi với
                 # Content-Type: application/xml — không đóng gói JSON (lỗi
                 # đợt 2: payload XXE bị gửi dạng {"data": "<xml...>"}).
@@ -634,6 +645,26 @@ class OpenAPIPayloadSynthesizer:
                                 upload_content_type=upload_ctype,
                             ).to_dict()
                         )
+
+            # GraphQL: endpoint /graphql (POST) — thêm case introspection
+            # gửi {"query": "{ __schema ... }"} qua request_type "graphql"
+            # (transport mới đợt 2.5). Injection qua argument GraphQL cần
+            # build câu query theo schema nên chưa làm ở đợt này.
+            if "graphql" in path.lower() and method == "POST":
+                _gql_cfg = CANONICAL_FAMILY_PAYLOADS["EXCESSIVE_DATA_EXPOSURE"]
+                cases.append(
+                    SynthesizedTestCase(
+                        endpoint=path,
+                        method=method,
+                        family="EXCESSIVE_DATA_EXPOSURE",
+                        campaign=_gql_cfg["campaign"],
+                        param_name="query",
+                        request_type="graphql",
+                        baseline_payload="{ __schema { queryType { name } } }",
+                        extra_fields={},
+                        bypass_keywords=["__schema", "queryType"],
+                    ).to_dict()
+                )
 
             # 2. Process implicit endpoints (e.g. user directory list)
             if not pot_vulns and ep.get("primary_category") == "INFORMATIONAL":
