@@ -359,10 +359,13 @@ class HttpDispatcher:
         headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
         files: dict[str, Any] | None = None,
+        content: Any = None,
     ) -> DispatchResult:
         """Send an HTTP request via the WAF proxy endpoint and parse security telemetry.
 
         files: multipart file đính kèm, dạng httpx {field: (filename, content, content_type)}.
+        content: body thô (str/bytes, vd XML) — gửi qua httpx ``content=``
+        thay vì ``data=`` (httpx deprecated data dạng str).
         """
         normalized_path = path.lstrip("/")
         if self.proxy_prefix:
@@ -389,6 +392,7 @@ class HttpDispatcher:
             req_headers=req_headers,
             bypass_detection_keywords=bypass_detection_keywords,
             files=files,
+            content=content,
         )
         # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
         if (
@@ -407,6 +411,7 @@ class HttpDispatcher:
                     req_headers=req_headers,
                     bypass_detection_keywords=bypass_detection_keywords,
                     files=files,
+                    content=content,
                 )
         return result
 
@@ -420,6 +425,7 @@ class HttpDispatcher:
         req_headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
         files: dict[str, Any] | None = None,
+        content: Any = None,
     ) -> DispatchResult:
         """Một lần gửi request (kèm jitter) + parse telemetry, không retry."""
         req_headers = dict(req_headers or {})
@@ -442,6 +448,7 @@ class HttpDispatcher:
                     params=params,
                     json=json_data,
                     data=data,
+                    content=content,
                     headers=req_headers,
                     files=files,
                 )

@@ -292,6 +292,7 @@ class DryRunDispatcher:
         headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
         files: dict[str, Any] | None = None,
+        content: Any = None,
     ) -> DispatchResult:
         self.call_count += 1
 
@@ -312,6 +313,9 @@ class DryRunDispatcher:
                     break
             if not payload:
                 payload = str(next(iter(json_data.values()), ""))
+        if not payload and content:
+            # Body thô (vd XML): payload là toàn bộ body.
+            payload = str(content)
 
         is_mutated = any(
             marker in payload
@@ -442,13 +446,15 @@ def filter_test_cases(campaign: str, test_cases: list[dict[str, Any]] | None = N
 def _request_parts_for_payload(
     case: dict[str, Any],
     payload: str,
-) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Build (target_path, params, json_data, form_data, files) cho một payload.
+) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, str | None, dict[str, str] | None]:
+    """Build (target_path, params, json_data, form_data, files, content, headers) cho một payload.
 
     Dùng chung cho vòng đột biến chính, kiểm chứng blind và probe OOB để mọi
     đường gửi payload đi qua cùng một cách đóng gói theo request_type.
     request_type "multipart" (file upload): files={param: (tên file,
     nội dung file, content-type)}, form_data mang các field còn lại.
+    request_type "xml": content là toàn bộ body XML thô + header
+    Content-Type: application/xml (payload không đóng gói JSON).
     """
     endpoint = case["endpoint"]
     param_name = case["param_name"]
@@ -458,13 +464,18 @@ def _request_parts_for_payload(
     json_data: dict[str, Any] | None = None
     form_data: dict[str, Any] | None = None
     files: dict[str, Any] | None = None
+    content: str | None = None
+    headers: dict[str, str] | None = None
     target_path = endpoint
 
     if request_type == "multipart":
-        content = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
         content_type = case.get("upload_content_type") or "application/octet-stream"
-        files = {param_name: (str(payload), content, content_type)} if param_name else None
+        files = {param_name: (str(payload), content_multipart, content_type)} if param_name else None
         form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "xml":
+        content = str(payload)
+        headers = {"Content-Type": "application/xml"}
     elif request_type == "query":
         params = {}
         if param_name:
@@ -498,7 +509,7 @@ def _request_parts_for_payload(
             json_data.update(extra_fields)
         if not json_data:
             json_data = None
-    return target_path, params, json_data, form_data, files
+    return target_path, params, json_data, form_data, files, content, headers
 
 
 def _save_poc_files(
@@ -603,7 +614,7 @@ def execute_endpoint_test(
     effective_rounds = 1 if mode == "replay" else max_rounds
 
     for attempt in range(1, effective_rounds + 1):
-        target_path, params, json_data, form_data, files = _request_parts_for_payload(case, current_payload)
+        target_path, params, json_data, form_data, files, content, req_headers = _request_parts_for_payload(case, current_payload)
 
         try:
             dispatch_res = dispatcher.dispatch(
@@ -612,6 +623,8 @@ def execute_endpoint_test(
                 params=params,
                 json_data=json_data,
                 data=form_data,
+                content=content,
+                headers=req_headers,
                 bypass_detection_keywords=bypass_keywords,
                 files=files,
             )
@@ -752,13 +765,15 @@ def execute_endpoint_test(
             # mốc baseline_ms sẽ thấp giả tạo. Khớp với web_ui.
             benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
             probe_payload = benign_payload if payload is None else payload
-            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, probe_payload)
+            t_path, t_params, t_json, t_form, t_files, t_content, t_headers = _request_parts_for_payload(case, probe_payload)
             res = dispatcher.dispatch(
                 method=method,
                 path=t_path,
                 params=t_params,
                 json_data=t_json,
                 data=t_form,
+                content=t_content,
+                headers=t_headers,
                 bypass_detection_keywords=bypass_keywords,
                 files=t_files,
             )
@@ -773,7 +788,7 @@ def execute_endpoint_test(
                     win_payload = last_attempts[-1]["payload"]
                     current_technique = f"blind_time_based:{win_payload[:40]}"
                     current_payload = win_payload
-                    win_path, _, _, _, _ = _request_parts_for_payload(case, win_payload)
+                    win_path, _, _, _, _, _, _ = _request_parts_for_payload(case, win_payload)
                     poc_files = _save_poc_files(
                         method=method,
                         target_path=win_path,
@@ -792,13 +807,15 @@ def execute_endpoint_test(
         token = oob_server.new_token("ssrf")
         callback = oob_server.callback_url(token)
         try:
-            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, callback)
+            t_path, t_params, t_json, t_form, t_files, t_content, t_headers = _request_parts_for_payload(case, callback)
             dispatcher.dispatch(
                 method=method,
                 path=t_path,
                 params=t_params,
                 json_data=t_json,
                 data=t_form,
+                content=t_content,
+                headers=t_headers,
                 bypass_detection_keywords=bypass_keywords,
                 files=t_files,
             )
@@ -808,7 +825,7 @@ def execute_endpoint_test(
                 bypassed = True
                 current_technique = "oob_callback_hit"
                 current_payload = callback
-                oob_path, _, _, _, _ = _request_parts_for_payload(case, callback)
+                oob_path, _, _, _, _, _, _ = _request_parts_for_payload(case, callback)
                 poc_files = _save_poc_files(
                     method=method,
                     target_path=oob_path,
@@ -832,13 +849,15 @@ def execute_endpoint_test(
         dns_name = dns_server.dns_name(dns_token)
         dns_payload = build_dns_oob_payload(family, dns_name)
         try:
-            t_path, t_params, t_json, t_form, t_files = _request_parts_for_payload(case, dns_payload)
+            t_path, t_params, t_json, t_form, t_files, t_content, t_headers = _request_parts_for_payload(case, dns_payload)
             dispatcher.dispatch(
                 method=method,
                 path=t_path,
                 params=t_params,
                 json_data=t_json,
                 data=t_form,
+                content=t_content,
+                headers=t_headers,
                 bypass_detection_keywords=bypass_keywords,
                 files=t_files,
             )
@@ -916,7 +935,7 @@ def run_sqlmap_scans(
     for case in sqli_cases:
         payload = str(case.get("baseline_payload") or "")
         try:
-            t_path, t_params, t_json, t_form, _t_files = _request_parts_for_payload(case, payload)
+            t_path, t_params, t_json, t_form, _t_files, t_content, _t_headers = _request_parts_for_payload(case, payload)
         except Exception as exc:
             findings.append({"endpoint": case.get("endpoint"), "error": str(exc)})
             continue
@@ -928,6 +947,8 @@ def run_sqlmap_scans(
             options["data"] = json.dumps(t_json)
         elif t_form:
             options["data"] = _urlparse.urlencode(t_form)
+        elif t_content:
+            options["data"] = t_content
         task_id = wrapper.create_task()
         if task_id is None:
             findings.append({"endpoint": case.get("endpoint"), "error": "sqlmapapi task creation failed"})

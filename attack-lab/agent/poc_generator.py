@@ -28,6 +28,8 @@ class PoCGenerator:
         - query: ``curl -G <url> --data-urlencode "param=payload"``
         - form: ``--data-urlencode`` từng field (form-urlencoded).
         - json: ``-H 'Content-Type: application/json' --data '{...}'``.
+        - xml: ``-H 'Content-Type: application/xml' --data '<xml...>'``
+          (payload là toàn bộ body XML thô, không đóng gói JSON).
         - path: payload đã nằm trong URL; extra fields (nếu có) gửi dạng JSON.
         - multipart: ``-F "file=<content>;filename=<tên file>;type=..."`` (tên
           file là payload, nội dung file là canary PBL6_UPLOAD mặc định).
@@ -52,6 +54,10 @@ class PoCGenerator:
                 ]
             for key, value in extras.items():
                 parts += ["-F", shlex.quote(f"{key}={value}")]
+        elif request_type == "xml":
+            parts += ["-H", shlex.quote("Content-Type: application/xml")]
+            parts.append(shlex.quote(url))
+            parts += ["--data", shlex.quote(str(payload))]
         elif request_type not in ("form", "json", "path"):
             # query (mặc định): payload đi qua --data-urlencode; request_type
             # lạ cũng về nhánh này thay vì lặp lại cùng code ở else.
@@ -120,6 +126,9 @@ def run_repro() -> None:
     if REQUEST_TYPE == "json":
         if fields:
             kwargs["json"] = fields
+    elif REQUEST_TYPE == "xml":
+        HEADERS["Content-Type"] = "application/xml"
+        kwargs["content"] = PAYLOAD
     elif REQUEST_TYPE == "form":
         if fields:
             kwargs["data"] = fields

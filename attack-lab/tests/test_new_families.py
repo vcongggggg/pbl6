@@ -228,9 +228,10 @@ def test_request_parts_multipart_upload():
         "upload_content": '<?php echo "PBL6_UPLOAD"; ?>',
         "upload_content_type": "application/octet-stream",
     }
-    path, params, json_data, form_data, files = _request_parts_for_payload(case, "pbl6_shell.php.jpg")
+    path, params, json_data, form_data, files, content, headers = _request_parts_for_payload(case, "pbl6_shell.php.jpg")
     assert path == "/api/files/upload/"
     assert params is None and json_data is None
+    assert content is None and headers is None
     assert form_data == {"note": "x"}
     assert files["file"][0] == "pbl6_shell.php.jpg"
     assert "PBL6_UPLOAD" in files["file"][1]
