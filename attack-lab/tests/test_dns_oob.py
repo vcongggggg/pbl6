@@ -7,8 +7,10 @@ trường oob_dns trong report (dry-run: probe bị bỏ qua, dns_oob=None).
 """
 from __future__ import annotations
 
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -163,5 +165,32 @@ def test_dns_real_udp_roundtrip() -> None:
         except PermissionError:
             pytest.skip("VM chặn sendto UDP — test logic đã cover bằng _deliver")
         assert len(server.wait_for_hit(token, timeout=2.0)) == 1
+    finally:
+        server.stop()
+
+
+def test_dns_real_query_recorded_via_dig() -> None:
+    """Listener ghi nhận query DNS thật (qua `dig`).
+
+    Trên VM này sendto UDP từ Python bị chặn (PermissionError) nên
+    test_dns_real_udp_roundtrip phải skip — nhưng `dig` gửi được query
+    tới listener và listener ghi nhận hit. Với DNS OOB, chỉ phía ghi
+    nhận mới quan trọng (runner chờ hit, không cần câu trả lời DNS);
+    `dig` sẽ timeout vì listener không trả lời được (sendto từ Python
+    cũng bị chặn) — test chỉ assert phía ghi nhận, bỏ qua exit code
+    và output của dig. Skip khi không có `dig` trên máy.
+    """
+    dig = shutil.which("dig")
+    if dig is None:
+        pytest.skip("không có dig trên máy")
+    server = DNSCallbackServer(host="127.0.0.1", port=0, domain="oob.pbl6.lab")
+    server.start()
+    try:
+        token = server.new_token("ssrf")
+        subprocess.run(
+            [dig, "@127.0.0.1", "-p", str(server.port), server.dns_name(token), "+time=2", "+tries=1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        assert len(server.wait_for_hit(token, timeout=5.0)) >= 1
     finally:
         server.stop()
