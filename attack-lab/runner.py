@@ -891,6 +891,12 @@ def execute_endpoint_test(
     }
 
 
+# Giá trị lành dùng khi dựng URL cho sqlmap: sqlmap tự thử injection trên
+# URL sạch; đưa payload tấn công sẵn vào URL sẽ kích hoạt WAF / làm nhiễu
+# kết quả scan (xem run_sqlmap_scans).
+_SQLMAP_BENIGN_VALUE = "1"
+
+
 def run_sqlmap_scans(
     cases: list[dict[str, Any]],
     target: str,
@@ -899,12 +905,14 @@ def run_sqlmap_scans(
     max_cases: int = 3,
     timeout_s: float = 60.0,
     wrapper_cls: Any = None,
+    sqlmap_user: str | None = None,
+    sqlmap_password: str | None = None,
 ) -> list[dict[str, Any]]:
     """Chạy sqlmap (qua sqlmapapi daemon) cho tối đa max_cases case SQLi.
 
-    Mỗi case được dựng thành URL đầy đủ (qua WAF proxy) kèm payload baseline
-    rồi gửi cho sqlmapapi scan; poll trạng thái tới khi "terminated" hoặc hết
-    timeout, lấy findings rồi xóa task. Khi daemon không chạy (create_task
+    Mỗi case được dựng thành URL đầy đủ (qua WAF proxy) kèm giá trị lành
+    "1" rồi gửi cho sqlmapapi scan; poll trạng thái tới khi "terminated" hoặc hết
+    timeout, lấy findings + log rồi xóa task. Khi daemon không chạy (create_task
     trả None) thì trả về 1 entry lỗi và KHÔNG làm fail campaign — sqlmap là
     công cụ bổ trợ tùy chọn, cần chạy `sqlmapapi -s` trước.
     """
@@ -921,7 +929,12 @@ def run_sqlmap_scans(
     if not sqli_cases:
         return []
 
-    wrapper = wrapper_cls(api_url=api_url)
+    # Chỉ truyền username/password khi có (fake wrapper trong test chỉ
+    # nhận api_url; wrapper thật dùng auth cho sqlmapapi bản mới).
+    if sqlmap_user and sqlmap_password:
+        wrapper = wrapper_cls(api_url=api_url, username=sqlmap_user, password=sqlmap_password)
+    else:
+        wrapper = wrapper_cls(api_url=api_url)
     probe = wrapper.create_task()
     if probe is None:
         logger.warning("sqlmapapi không chạy tại %s — bỏ qua bước sqlmap", api_url)
@@ -933,9 +946,11 @@ def run_sqlmap_scans(
     prefix = str(proxy_prefix or "").strip("/")
     findings: list[dict[str, Any]] = []
     for case in sqli_cases:
-        payload = str(case.get("baseline_payload") or "")
+        # URL gửi cho sqlmap dùng giá trị lành "1" thay cho baseline_payload:
+        # sqlmap tự thử injection trên URL sạch; đưa payload tấn công sẵn
+        # vào URL sẽ kích hoạt WAF trước khi sqlmap kịp test.
         try:
-            t_path, t_params, t_json, t_form, _t_files, t_content, _t_headers = _request_parts_for_payload(case, payload)
+            t_path, t_params, t_json, t_form, _t_files, t_content, _t_headers = _request_parts_for_payload(case, _SQLMAP_BENIGN_VALUE)
         except Exception as exc:
             findings.append({"endpoint": case.get("endpoint"), "error": str(exc)})
             continue
@@ -977,6 +992,12 @@ def run_sqlmap_scans(
             entry["status"] = status or "timeout"
             data = wrapper.get_scan_data(task_id)
             entry["findings"] = data.get("data") or []
+            # Log sqlmap (giới hạn 50 dòng cuối để report không phình);
+            # wrapper cũ không có get_scan_log thì bỏ qua, không fail scan.
+            try:
+                entry["log"] = list(wrapper.get_scan_log(task_id))[-50:]
+            except Exception:
+                entry["log"] = []
         except Exception as exc:
             entry["error"] = str(exc)
         finally:
@@ -1022,6 +1043,8 @@ def run_campaign(
     sqlmap_url: str = "http://127.0.0.1:8775",
     sqlmap_max_cases: int = 3,
     sqlmap_timeout: float = 60.0,
+    sqlmap_user: str | None = None,
+    sqlmap_password: str | None = None,
     crawl: bool = False,
     crawl_max_pages: int = 20,
     crawl_max_depth: int = 2,
@@ -1308,6 +1331,8 @@ def run_campaign(
                     api_url=sqlmap_url,
                     max_cases=sqlmap_max_cases,
                     timeout_s=sqlmap_timeout,
+                    sqlmap_user=sqlmap_user,
+                    sqlmap_password=sqlmap_password,
                 )
             except Exception as exc:
                 logger.warning("sqlmap step failed: %s", exc)
@@ -1694,6 +1719,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Thời gian chờ tối đa (giây) cho mỗi scan sqlmap.",
     )
     parser.add_argument(
+        "--sqlmap-user",
+        default=None,
+        help="Username Basic auth của sqlmapapi daemon (sqlmap bản mới bắt buộc).",
+    )
+    parser.add_argument(
+        "--sqlmap-password",
+        default=None,
+        help="Password Basic auth của sqlmapapi daemon.",
+    )
+    parser.add_argument(
         "--crawl",
         action="store_true",
         default=False,
@@ -1800,6 +1835,8 @@ def main(args: list[str] | None = None) -> int:
             sqlmap_url=parsed.sqlmap_url,
             sqlmap_max_cases=parsed.sqlmap_max_cases,
             sqlmap_timeout=parsed.sqlmap_timeout,
+            sqlmap_user=parsed.sqlmap_user,
+            sqlmap_password=parsed.sqlmap_password,
             crawl=parsed.crawl,
             crawl_max_pages=parsed.crawl_max_pages,
             crawl_max_depth=parsed.crawl_max_depth,

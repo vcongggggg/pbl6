@@ -557,12 +557,27 @@ class HttpDispatcher:
 
 
 class SqlmapApiWrapper:
-    """REST Client for sqlmapapi daemon (e.g. running at localhost:8775)."""
+    """REST Client for sqlmapapi daemon (e.g. running at localhost:8775).
 
-    def __init__(self, api_url: str = "http://localhost:8775", timeout: float = 5.0) -> None:
+    sqlmap bản mới bắt buộc Basic auth cho REST API server
+    (``sqlmapapi -s --username ... --password ...``) — truyền username
+    + password vào đây để wrapper gửi kèm mọi request; không truyền thì
+    gọi không xác thực như trước (tương thích daemon cũ / fake test).
+    """
+
+    def __init__(
+        self,
+        api_url: str = "http://localhost:8775",
+        timeout: float = 5.0,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
-        self._client = httpx.Client(timeout=timeout)
+        self.username = username
+        self.password = password
+        auth = (username, password) if username and password else None
+        self._client = httpx.Client(timeout=timeout, auth=auth)
 
     def create_task(self) -> str | None:
         """Create a new SQLMap scanning task."""
@@ -614,6 +629,19 @@ class SqlmapApiWrapper:
         except Exception as exc:
             logger.debug("Failed to fetch SQLMap data on task %s: %s", task_id, exc)
         return {"data": [], "success": False}
+
+    def get_scan_log(self, task_id: str) -> list[dict[str, Any]]:
+        """Fetch sqlmap log lines for a task (``/scan/<taskid>/log``).
+
+        Trả về [] khi daemon không trả log (lỗi mạng / task đã xóa).
+        """
+        try:
+            resp = self._client.get(f"{self.api_url}/scan/{task_id}/log")
+            if resp.status_code == 200:
+                return list(resp.json().get("log") or [])
+        except Exception as exc:
+            logger.debug("Failed to fetch SQLMap log on task %s: %s", task_id, exc)
+        return []
 
     def delete_task(self, task_id: str) -> bool:
         """Release and delete a task."""
