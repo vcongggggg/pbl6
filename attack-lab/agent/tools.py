@@ -239,7 +239,15 @@ class AuthSession:
         return {}
 
     def _store_login_response(self, resp: Any) -> bool:
-        """Ghi nhận kết quả login: trích token JSON nếu có; cookie do client giữ."""
+        """Ghi nhận kết quả login: trích token JSON nếu có; cookie do client giữ.
+
+        Token LUÔN phản ánh lần login thành công mới nhất: có token thì cập
+        nhật, không có (app chỉ dùng cookie) thì xóa token cũ — nếu giữ
+        token hết hạn của lần trước, request sau sẽ gửi kèm Bearer hết hạn
+        dù cookie phiên đã đúng. Login thất bại thì không đụng tới token
+        (trả False sớm ở trên), để request đang chạy song song không bị
+        mất header giữa chừng.
+        """
         if getattr(resp, "status_code", 0) < 200 or getattr(resp, "status_code", 0) >= 300:
             return False
         try:
@@ -247,8 +255,7 @@ class AuthSession:
         except Exception:
             data = None
         found = _extract_token_from_json(data)
-        if found:
-            self.token = found
+        self.token = found
         self.logged_in = True
         return True
 
@@ -267,10 +274,12 @@ class AuthSession:
             )
         except Exception as exc:
             logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            self.logged_in = False
             return False
         ok = self._store_login_response(resp)
         if not ok:
             logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+            self.logged_in = False
         return ok
 
     async def login_async(self, client: httpx.AsyncClient) -> bool:
@@ -288,22 +297,26 @@ class AuthSession:
             )
         except Exception as exc:
             logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            self.logged_in = False
             return False
         ok = self._store_login_response(resp)
         if not ok:
             logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+            self.logged_in = False
         return ok
 
     def refresh(self, client: httpx.Client) -> bool:
-        """Login lại sau khi token hết hạn (gọi khi gặp 401)."""
-        self.logged_in = False
-        self.token = None
+        """Login lại sau khi token hết hạn (gọi khi gặp 401).
+
+        KHÔNG xóa token trước khi gọi login: request khác đang chạy song
+        song sẽ đọc auth_headers() giữa chừng và gửi đi không kèm token.
+        Token chỉ được cập nhật khi login mới thành công (xem
+        _store_login_response); login thất bại thì giữ nguyên token cũ.
+        """
         return self.login(client)
 
     async def refresh_async(self, client: httpx.AsyncClient) -> bool:
-        """Login lại (bản async)."""
-        self.logged_in = False
-        self.token = None
+        """Login lại (bản async) — xem refresh(): không xóa token trước await."""
         return await self.login_async(client)
 
 
@@ -431,6 +444,7 @@ class HttpDispatcher:
             self.last_user_agent = req_headers["User-Agent"]
 
         old_token = self.auth.token if self.auth is not None else None
+        old_attempts = self.auth.login_attempts if self.auth is not None else 0
         result = self._request_once(
             method=method,
             target_url=target_url,
@@ -444,20 +458,30 @@ class HttpDispatcher:
         )
         # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
         # Double-checked locking: thread khác có thể đã login lại trong lúc
-        # thread này chờ khóa — khi đó token đã đổi thì dùng token mới gửi
-        # lại, khỏi login lần nữa (tránh spam login / khóa tài khoản).
+        # thread này chờ khóa — khi đó dùng phiên mới gửi lại, khỏi login
+        # lần nữa (tránh spam login / khóa tài khoản). App chỉ dùng cookie
+        # (token luôn None) thì nhận biết qua login_attempts tăng + logged_in.
         if (
             result.status_code == 401
             and self.auth is not None
             and (self.auth.username or self.auth.password)
         ):
+            _refreshed = False
             with self._auth_lock:
-                if self.auth.token is not None and self.auth.token != old_token:
+                if (self.auth.token is not None and self.auth.token != old_token) or (
+                    self.auth.login_attempts != old_attempts and self.auth.logged_in
+                ):
                     req_headers.update(self.auth.auth_headers())
+                    _refreshed = True
                 elif self.auth.login(self._client):
                     req_headers.update(self.auth.auth_headers())
+                    _refreshed = True
                 else:
                     return result
+            # Gửi lại request đích NGOÀI khóa: _request_once() retry kèm
+            # sleep jitter/backoff — giữ khóa trong lúc đó sẽ chặn mọi
+            # thread khác (nhất là khi request đích chậm).
+            if _refreshed:
                 result = self._request_once(
                     method=method,
                     target_url=target_url,

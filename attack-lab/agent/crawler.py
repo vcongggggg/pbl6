@@ -55,6 +55,34 @@ class CrawlStats:
     errors: list[str] = field(default_factory=list)
 
 
+def _read_capped_text(resp: httpx.Response) -> str:
+    """Đọc tối đa _MAX_FETCH_BYTES từ response đang stream rồi dừng.
+
+    iter_bytes() trên stream đang mở chỉ tải đúng số chunk cần thiết —
+    chunk chưa đọc sẽ không bao giờ tải về (khác resp.text là decode toàn
+    bộ body trước rồi mới cắt). Charset lấy từ header Content-Type, không
+    dùng resp.charset_encoding (nó có thể đọc toàn bộ body để đoán encoding).
+    """
+    chunks: list[bytes] = []
+    remaining = _MAX_FETCH_BYTES
+    # next() tường minh thay cho for: dừng đúng lúc đủ byte, không kéo
+    # thêm 1 chunk thừa sau khi đã đủ (for sẽ pull chunk kế rồi mới break).
+    stream = iter(resp.iter_bytes(65536))
+    while remaining > 0:
+        try:
+            chunk = next(stream)
+        except StopIteration:
+            break
+        take = chunk[:remaining]
+        chunks.append(take)
+        remaining -= len(take)
+    raw = b"".join(chunks)
+    ctype = resp.headers.get("content-type", "")
+    match = re.search(r"charset=([^\s;\"']+)", ctype, re.IGNORECASE)
+    encoding = match.group(1) if match else "utf-8"
+    return raw.decode(encoding, errors="replace")
+
+
 class Crawler:
     """BFS spider cùng host: fetch HTML -> parse form/link/JS -> ReconReport."""
 
@@ -90,16 +118,22 @@ class Crawler:
 
     def _fetch_text(self, url: str) -> str | None:
         try:
-            resp = self._client.get(url, headers=self._headers(), timeout=self.timeout, follow_redirects=True)
-            self._last_transport_error = False
-            if resp.status_code != 200:
-                return None
-            ctype = resp.headers.get("content-type", "")
-            text = resp.text[:_MAX_FETCH_BYTES]
+            with self._client.stream("GET", url, headers=self._headers(), timeout=self.timeout, follow_redirects=True) as resp:
+                self._last_transport_error = False
+                if resp.status_code != 200:
+                    return None
+                ctype = resp.headers.get("content-type", "")
+                text = _read_capped_text(resp)
             if "text/html" not in ctype and "<html" not in text[:500].lower():
                 return None
             return text
         except httpx.TransportError as exc:
+            self._last_transport_error = True
+            self.stats.errors.append(f"{url}: {exc}")
+            return None
+        except httpx.StreamError as exc:
+            # Lỗi giữa chừng khi đang đọc stream (kết nối rớt): coi như
+            # lỗi transport để fast-fail host chết như trước.
             self._last_transport_error = True
             self.stats.errors.append(f"{url}: {exc}")
             return None
@@ -110,12 +144,16 @@ class Crawler:
 
     def _fetch_any_text(self, url: str) -> str | None:
         try:
-            resp = self._client.get(url, headers=self._headers(), timeout=self.timeout, follow_redirects=True)
-            self._last_transport_error = False
-            if resp.status_code != 200:
-                return None
-            return resp.text[:_MAX_FETCH_BYTES]
+            with self._client.stream("GET", url, headers=self._headers(), timeout=self.timeout, follow_redirects=True) as resp:
+                self._last_transport_error = False
+                if resp.status_code != 200:
+                    return None
+                return _read_capped_text(resp)
         except httpx.TransportError as exc:
+            self._last_transport_error = True
+            self.stats.errors.append(f"{url}: {exc}")
+            return None
+        except httpx.StreamError as exc:
             self._last_transport_error = True
             self.stats.errors.append(f"{url}: {exc}")
             return None

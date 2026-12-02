@@ -19,20 +19,25 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 ATTACK_LAB_DIR = Path(__file__).resolve().parents[1]
 if str(ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(ATTACK_LAB_DIR))
 
 import web_ui  # noqa: E402
+from agent.crawler import _MAX_FETCH_BYTES, Crawler  # noqa: E402
 from agent.poc_generator import PoCGenerator  # noqa: E402
 from agent.store import RunStore  # noqa: E402
-
+from agent.tools import AuthSession, HttpDispatcher  # noqa: E402
 
 # =============================================================================
 # Đợt 3 mục 1: PoC multipart-form --form-string (giá trị bắt đầu < / @)
@@ -329,3 +334,201 @@ def test_export_md_dns_oob_renders_hit_and_no_hit() -> None:
     assert "OOB SSRF /z: HIT http://127.0.0.1:9/tok" in out
     assert "Blind SQL_INJECTION /w: CONFIRMED" in out
     assert "undefined" not in out
+
+
+# =============================================================================
+# Đợt 3 mục 5: lock refresh 401 — login_attempts + token chỉ đổi khi login mới OK
+# =============================================================================
+
+def test_dispatcher_401_refresh_logs_in_once_for_cookie_only_apps() -> None:
+    """App chỉ dùng cookie (token luôn None): 2 thread cùng gặp 401 vẫn
+    chỉ login lại 1 lần (nhận biết qua login_attempts + logged_in)."""
+    login_calls = [0]
+    test_calls = [0]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login":
+            login_calls[0] += 1
+            # Cookie-only: Set-Cookie, không có token JSON.
+            return httpx.Response(200, json={}, headers={"Set-Cookie": "sessionid=abc; Path=/"})
+        test_calls[0] += 1
+        if test_calls[0] <= 2:
+            return httpx.Response(401, text="expired")
+        return httpx.Response(200, text='{"results":[]}')
+
+    auth = AuthSession(base_url="http://127.0.0.1:9", login_path="/login", username="u", password="p", proxy_prefix="")
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    dispatcher = HttpDispatcher(base_url="http://127.0.0.1:9", proxy_prefix="", client=client, auth=auth)
+
+    def _go() -> None:
+        dispatcher.dispatch("GET", "/api/books/search", params={"q": "1"})
+
+    threads = [threading.Thread(target=_go) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert login_calls[0] == 1
+    assert auth.token is None
+    assert auth.logged_in is True
+
+
+def test_refresh_keeps_old_token_when_login_fails() -> None:
+    """refresh() khi login lại thất bại phải giữ nguyên token cũ (không
+    xóa trước await) và đánh dấu logged_in False."""
+    auth = AuthSession(base_url="http://127.0.0.1:9", login_path="/login", username="u", password="p", proxy_prefix="")
+    auth.token = "old-tok"
+    auth.logged_in = True
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="no")
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    assert auth.refresh(client) is False
+    assert auth.token == "old-tok"
+    assert auth.logged_in is False
+
+
+def test_refresh_updates_token_only_on_successful_login() -> None:
+    """Login mới thành công có token -> cập nhật; thành công không token
+    (app cookie-only) -> xóa token cũ, không giữ Bearer hết hạn."""
+    auth = AuthSession(base_url="http://127.0.0.1:9", login_path="/login", username="u", password="p", proxy_prefix="")
+    auth.token = "old-tok"
+    auth.logged_in = True
+
+    def _no_token_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(_no_token_handler))
+    assert auth.refresh(client) is True
+    assert auth.token is None
+    assert auth.logged_in is True
+
+    auth.token = "old-tok"
+
+    def _new_token_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"access_token": "fresh-tok"})
+
+    client2 = httpx.Client(transport=httpx.MockTransport(_new_token_handler))
+    assert auth.refresh(client2) is True
+    assert auth.token == "fresh-tok"
+
+
+# =============================================================================
+# Đợt 3 mục 6: Recon nhận auth_session_id (crawl dùng chung phiên login)
+# =============================================================================
+
+def test_recon_uses_auth_session_when_provided() -> None:
+    """POST /api/recon với auth_session_id hợp lệ phải truyền AuthSession +
+    cookies vào _synthesize_cases (crawl sau login); session sai -> 401,
+    session thuộc target khác -> 400."""
+    auth = AuthSession(base_url="http://127.0.0.1:8000", username="u", password="p", token="tok")
+    auth.logged_in = True
+    sid = "recon-test-sid-round3b"
+    web_ui._AUTH_SESSIONS[sid] = {
+        "auth": auth,
+        "cookies": None,
+        "target": "http://127.0.0.1:8000",
+        "logged_in": True,
+        "created_at": time.monotonic(),
+    }
+    try:
+        with patch.object(web_ui, "_synthesize_cases", return_value=({}, [])) as synth:
+            client = TestClient(web_ui.app)
+            r = client.post(
+                "/api/recon",
+                json={"target_url": "http://127.0.0.1:8000", "auth_session_id": sid},
+            )
+            assert r.status_code == 200
+            args = synth.call_args[0]
+            assert args[5] is auth
+            assert args[6] is None
+            # Không có session id -> chạy ẩn danh như cũ (auth None).
+            r2 = client.post("/api/recon", json={"target_url": "http://127.0.0.1:8000"})
+            assert r2.status_code == 200
+            assert synth.call_args[0][5] is None
+            # Session id sai -> 401; session thuộc target khác -> 400.
+            r3 = client.post(
+                "/api/recon",
+                json={"target_url": "http://127.0.0.1:8000", "auth_session_id": "nope"},
+            )
+            assert r3.status_code == 401
+            web_ui._AUTH_SESSIONS[sid]["target"] = "http://127.0.0.1:9999"
+            r4 = client.post(
+                "/api/recon",
+                json={"target_url": "http://127.0.0.1:8000", "auth_session_id": sid},
+            )
+            assert r4.status_code == 400
+    finally:
+        web_ui._AUTH_SESSIONS.pop(sid, None)
+
+
+def test_console_recon_shares_login_step_with_attack() -> None:
+    """Nút Recon Target và Launch Attack dùng chung helper loginIfNeeded;
+    recon gửi auth_session_id lên /api/recon."""
+    html = web_ui._CONSOLES_HTML
+    assert "async function loginIfNeeded(target_url)" in html
+    assert "loginIfNeeded(target_url)" in html
+    assert "auth_session_id})" in html
+    # Helper được định nghĩa trước cả 2 nút dùng nó (so với lệnh gán onclick,
+    # không phải lần getElementById đầu tiên — setAttackRunning đã chạm
+    # btn-recon từ trước).
+    assert html.index("async function loginIfNeeded") < html.index('document.getElementById("btn-recon").onclick')
+    assert html.index("async function loginIfNeeded") < html.index('document.getElementById("btn-attack").onclick')
+
+
+# =============================================================================
+# Đợt 3 mục 7: crawler stream theo chunk (cap 300 KB không tải hết body)
+# =============================================================================
+
+class _CountingByteStream(httpx.SyncByteStream):
+    """Stream giả đếm số byte thực sự bị đọc (kéo lazy theo từng chunk)."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.bytes_read = 0
+
+    def __iter__(self):
+        for i in range(0, len(self._data), 65536):
+            chunk = self._data[i:i + 65536]
+            self.bytes_read += len(chunk)
+            yield chunk
+
+    def close(self) -> None:
+        pass
+
+
+def test_crawler_streaming_stops_at_300kb() -> None:
+    """Trang 5 MB: crawler chỉ đọc ~300 KB rồi dừng, không tải hết body."""
+    big_html = ("<html><body>" + "x" * 5_000_000 + "</body></html>").encode()
+    stream = _CountingByteStream(big_html)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, stream=stream)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    crawler = Crawler(base_url="http://127.0.0.1:9", client=client)
+    text = crawler._fetch_text("http://127.0.0.1:9/")
+    assert text is not None
+    assert len(text) == _MAX_FETCH_BYTES
+    assert text.startswith("<html><body>")
+    # Chỉ đọc ~300 KB + tối đa 1 chunk thừa, không phải 5 MB.
+    assert stream.bytes_read <= _MAX_FETCH_BYTES + 65536
+    assert stream.bytes_read < len(big_html)
+
+
+def test_crawler_streaming_caps_js_bundle() -> None:
+    """Bundle JS lớn qua _fetch_any_text cũng chỉ đọc tới cap."""
+    big_js = b"var x = '" + b"y" * 2_000_000 + b"';"
+    stream = _CountingByteStream(big_js)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "application/javascript"}, stream=stream)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    crawler = Crawler(base_url="http://127.0.0.1:9", client=client)
+    text = crawler._fetch_any_text("http://127.0.0.1:9/app.js")
+    assert text is not None
+    assert len(text) == _MAX_FETCH_BYTES
+    assert stream.bytes_read <= _MAX_FETCH_BYTES + 65536
+    assert stream.bytes_read < len(big_js)

@@ -150,6 +150,10 @@ class ReconRequest(BaseModel):
     campaign: str = Field(default="all", max_length=32)
     payload_variants: int = Field(default=1, ge=1, le=5)
     crawl: bool = Field(default=False)
+    # Phiên đăng nhập tạo trước bằng POST /api/auth/login (trả session_id),
+    # giống /api/attack/stream — để crawl trong recon dùng chung cookie/
+    # token thay vì chạy ẩn danh dù người dùng đã điền auth.
+    auth_session_id: str | None = Field(default=None, max_length=64)
 
 
 class CaptureTargetRequest(BaseModel):
@@ -489,7 +493,21 @@ async def ws_probe(req: WsProbeRequest) -> dict[str, Any]:
 async def run_recon(req: ReconRequest) -> dict[str, Any]:
     target = validate_http_url(req.target_url)
     spec = validate_http_url(req.spec_url) if req.spec_url and req.spec_url.strip() else None
-    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants, req.crawl)
+    # Giải mã phiên đăng nhập giống /api/attack/stream: crawl trong recon
+    # dùng chung AuthSession + cookie jar, khỏi chạy ẩn danh.
+    auth_session: AuthSession | None = None
+    login_cookies: Any = None
+    if req.auth_session_id:
+        _prune_auth_sessions()
+        with _AUTH_SESSIONS_LOCK:
+            _sess = _AUTH_SESSIONS.get(req.auth_session_id)
+        if _sess is None:
+            raise HTTPException(status_code=401, detail="auth_session_id không tồn tại hoặc đã hết hạn — gọi POST /api/auth/login trước.")
+        if _sess["target"] != target:
+            raise HTTPException(status_code=400, detail="auth_session_id thuộc target khác — đăng nhập lại cho target này.")
+        auth_session = _sess["auth"]
+        login_cookies = _sess["cookies"]
+    meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants, req.crawl, auth_session, login_cookies)
     return {**meta, "cases": cases}
 
 
@@ -769,6 +787,7 @@ async def attack_stream(
                 last_exc: Exception | None = None
                 for attempt in range(retries + 1):
                     old_token = auth_session.token if auth_session is not None else None
+                    old_attempts = auth_session.login_attempts if auth_session is not None else 0
                     try:
                         resp = await client.request(
                             method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
@@ -787,20 +806,31 @@ async def attack_stream(
                     # nên nếu dùng lại nó ở đây thì request gửi lại vẫn mang
                     # token CŨ đã hết hạn (header đã có sẵn Authorization).
                     # Khóa asyncio: coroutine khác có thể đã login lại trong
-                    # lúc coroutine này chờ khóa — khi đó token đã đổi thì
-                    # dùng token mới gửi lại, khỏi login lần nữa.
+                    # lúc coroutine này chờ khóa — khi đó dùng phiên mới gửi
+                    # lại, khỏi login lần nữa. App chỉ dùng cookie (token
+                    # luôn None) thì nhận biết qua login_attempts tăng +
+                    # logged_in.
                     if (
                         resp.status_code == 401
                         and auth_session is not None
                         and (auth_session.username or auth_session.password)
                     ):
+                        _refreshed = False
                         async with auth_lock:
-                            if auth_session.token is not None and auth_session.token != old_token:
+                            if (auth_session.token is not None and auth_session.token != old_token) or (
+                                auth_session.login_attempts != old_attempts and auth_session.logged_in
+                            ):
                                 headers.update(auth_session.auth_headers())
+                                _refreshed = True
                             elif await auth_session.refresh_async(client):
                                 headers.update(auth_session.auth_headers())
+                                _refreshed = True
                             else:
                                 return resp
+                        # Gửi lại request đích NGOÀI khóa: giữ khóa cả lúc
+                        # gửi lại sẽ chặn mọi coroutine khác (nhất là khi
+                        # request đích chậm).
+                        if _refreshed:
                             resp = await client.request(
                                 method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
                             )
@@ -1638,6 +1668,38 @@ _CONSOLES_HTML = """<!doctype html>
       return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
     }
 
+    // Đăng nhập trước (nếu điền auth) rồi trả về session_id; null khi
+    // không điền auth; ném lỗi (đã báo lên UI) khi login thất bại.
+    // Dùng chung cho nút Recon Target và Launch Attack — trước đây chỉ
+    // Launch Attack login nên Recon crawl ẩn danh dù đã điền auth.
+    async function loginIfNeeded(target_url) {
+      const auth_user = document.getElementById("auth_user").value.trim();
+      const auth_pass = document.getElementById("auth_pass").value;
+      const auth_token = document.getElementById("auth_token").value.trim();
+      if (!auth_user && !auth_pass && !auth_token) return null;
+      const login_path = document.getElementById("auth_login").value.trim() || "/api/v1/vulnerable/auth/login/";
+      const proxy_prefix = document.getElementById("auth_proxy_prefix").value.trim();
+      let lres, ld;
+      try {
+        lres = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({target_url, login_path, username: auth_user, password: auth_pass, token: auth_token || null, proxy_prefix})
+        });
+        ld = await lres.json();
+      } catch (err) {
+        document.getElementById("run-state").textContent = "Login error";
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+        throw err;
+      }
+      if (!lres.ok) {
+        document.getElementById("run-state").textContent = "Login failed";
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(ld.detail || "Login failed")}</div>`;
+        throw new Error("Login failed");
+      }
+      return ld.session_id;
+    }
+
     document.getElementById("btn-recon").onclick = async () => {
       const target_url = document.getElementById("target_url").value.trim();
       const spec_url = document.getElementById("spec_url").value.trim();
@@ -1647,10 +1709,13 @@ _CONSOLES_HTML = """<!doctype html>
       runState.textContent = "Reconning...";
       btnRecon.disabled = true;
       try {
+        // Đăng nhập trước (nếu điền auth) để crawl trong recon dùng chung
+        // phiên — giống nút Launch Attack.
+        const auth_session_id = await loginIfNeeded(target_url);
         const res = await fetch("/api/recon", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign, crawl: document.getElementById("crawl").checked, payload_variants: parseInt(document.getElementById("payload_variants").value || "1", 10)})
+          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign, crawl: document.getElementById("crawl").checked, payload_variants: parseInt(document.getElementById("payload_variants").value || "1", 10), auth_session_id})
         });
         const rawText = await res.text();
         let d = {};
@@ -1696,30 +1761,10 @@ _CONSOLES_HTML = """<!doctype html>
       // Đăng nhập trước (nếu điền auth): POST /api/auth/login, lấy
       // session_id. Mật khẩu/token KHÔNG đi qua URL của EventSource.
       let auth_session_id = null;
-      const auth_user = document.getElementById("auth_user").value.trim();
-      const auth_pass = document.getElementById("auth_pass").value;
-      const auth_token = document.getElementById("auth_token").value.trim();
-      if (auth_user || auth_pass || auth_token) {
-        const login_path = document.getElementById("auth_login").value.trim() || "/api/v1/vulnerable/auth/login/";
-        const proxy_prefix = document.getElementById("auth_proxy_prefix").value.trim();
-        try {
-          const lres = await fetch("/api/auth/login", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({target_url, login_path, username: auth_user, password: auth_pass, token: auth_token || null, proxy_prefix})
-          });
-          const ld = await lres.json();
-          if (!lres.ok) {
-            document.getElementById("run-state").textContent = "Login failed";
-            document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(ld.detail || "Login failed")}</div>`;
-            return;
-          }
-          auth_session_id = ld.session_id;
-        } catch (err) {
-          document.getElementById("run-state").textContent = "Login error";
-          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-          return;
-        }
+      try {
+        auth_session_id = await loginIfNeeded(target_url);
+      } catch (err) {
+        return;
       }
 
       const qs = new URLSearchParams({
