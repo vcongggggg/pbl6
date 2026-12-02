@@ -95,6 +95,14 @@ def _to_utf8_text(value: Any) -> str:
     return str(value)
 
 
+def _serialize_structured_body(val: Any) -> str:
+    """Serializes structured body payloads (dict or list) into JSON text."""
+    try:
+        return json.dumps(val)
+    except Exception:
+        return str(val)
+
+
 def resolve_payload_text(
     payload_or_request: Any = None,
     path: str | None = None,
@@ -120,11 +128,8 @@ def resolve_payload_text(
         if body:
             if isinstance(body, (str, bytes, bytearray)):
                 parts.append(_to_utf8_text(body))
-            elif isinstance(body, Mapping):
-                try:
-                    parts.append(json.dumps(body))
-                except Exception:
-                    parts.append(str(body))
+            elif isinstance(body, (Mapping, list)):
+                parts.append(_serialize_structured_body(body))
         return " ".join(parts).strip()
 
     if isinstance(payload_or_request, str):
@@ -147,11 +152,8 @@ def resolve_payload_text(
         b_str = ""
         if isinstance(req_b, (str, bytes, bytearray)):
             b_str = _to_utf8_text(req_b)
-        elif isinstance(req_b, Mapping):
-            try:
-                b_str = json.dumps(req_b)
-            except Exception:
-                b_str = str(req_b)
+        elif isinstance(req_b, (Mapping, list)):
+            b_str = _serialize_structured_body(req_b)
 
         parts = [p for p in [req_path, q_str, b_str] if p]
         return " ".join(parts).strip()
@@ -637,6 +639,8 @@ class FeatureExtractorPipeline:
         **kwargs: Any,
     ) -> np.ndarray:
         """Extracts a 1D NumPy array of 26 features."""
+        if normalize:
+            raise ValueError("normalize=True is unsupported for 26-D feature vectors")
         feat = self.extract_canonical_features_v2(sample, path=path, query_params=query_params, body=body)
         return feat.to_numpy(dtype=np.float32)
 
@@ -697,15 +701,20 @@ def extract_26_from_http(
     - Computes encoding_layer_depth strictly on raw unnormalized composite HTTP text.
     - Computes the remaining 25 features on the normalized canonical payload.
     """
+    if normalize:
+        raise ValueError("normalize=True is unsupported for 26-D feature vectors")
+
     if isinstance(path, Mapping):
         sample_dict = path
         req_path = _to_utf8_text(sample_dict.get("path", "") or "")
         req_query = sample_dict.get("query_params") if query_params is None else query_params
         req_body = sample_dict.get("body") if body is None else body
+        req_headers = sample_dict.get("headers") if headers is None else headers
     else:
         req_path = _to_utf8_text(path) if path is not None else ""
         req_query = query_params
         req_body = body
+        req_headers = headers
 
     if isinstance(req_query, (bytes, bytearray)):
         req_query = req_query.decode("utf-8", errors="replace")
@@ -713,6 +722,15 @@ def extract_26_from_http(
         req_body = req_body.decode("utf-8", errors="replace")
 
     raw_text = resolve_payload_text(path=req_path, query_params=req_query, body=req_body)
+    if req_headers:
+        header_tokens: list[str] = []
+        lower_headers = {str(k).lower(): v for k, v in req_headers.items()}
+        for hk in ("cookie", "user-agent", "referer"):
+            val = lower_headers.get(hk)
+            if val:
+                header_tokens.append(f"{hk}:{_to_utf8_text(val)}")
+        if header_tokens:
+            raw_text = " ".join([raw_text, *header_tokens]).strip()
     canonical = canonicalize_payload(raw_text)
 
     morph = extract_payload_features(canonical)

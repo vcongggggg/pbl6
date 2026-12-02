@@ -14,6 +14,7 @@ Evaluates:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sys
@@ -172,6 +173,20 @@ def generate_obfuscated_zero_day_payloads() -> list[dict[str, Any]]:
 # 2. EVALUATION PIPELINE RUNNER
 # -----------------------------------------------------------------------------
 
+def _load_verified_joblib(model_path: Path, meta_path: Path) -> Any:
+    """Verifies SHA-256 against metadata before calling joblib.load (fail-closed)."""
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Missing model metadata for verification: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    expected = str(meta.get("sha256_hash", "")).strip().lower()
+    if not expected:
+        raise ValueError(f"Missing sha256_hash in metadata: {meta_path}")
+    actual = hashlib.sha256(model_path.read_bytes()).hexdigest().lower()
+    if actual != expected:
+        raise ValueError(f"SHA-256 mismatch for {model_path.name}: expected {expected}, got {actual}")
+    return joblib.load(model_path)
+
+
 def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
     """Evaluates Rule Engine, Random Forest, Isolation Forest, and 3-Tier Ensemble."""
     logger.info("Starting Multi-Tier Zero-Day & Obfuscated Attack Anomaly Evaluation...")
@@ -182,8 +197,8 @@ def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
         raise FileNotFoundError(f"Model artifacts missing in {ARTIFACTS_DIR}")
 
     t0 = time.perf_counter()
-    if_model = joblib.load(if_path)
-    rf_model = joblib.load(rf_path)
+    if_model = _load_verified_joblib(if_path, ARTIFACTS_DIR / "iforest_metadata.json")
+    rf_model = _load_verified_joblib(rf_path, ARTIFACTS_DIR / "rf_metadata.json")
     rule_engine = RuleEngine()
     pipeline = FeatureExtractorPipeline()
     logger.info(f"All detection engines successfully loaded in {(time.perf_counter() - t0)*1000:.2f}ms.")
@@ -344,7 +359,10 @@ def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
 # 3. REPORT GENERATION
 # -----------------------------------------------------------------------------
 
-def generate_markdown_report(summary: dict[str, Any]) -> Path:
+def generate_markdown_report(
+    summary: dict[str, Any],
+    output_path: str | Path | None = None,
+) -> Path:
     """Generates the comprehensive academic report docs/reports/anomaly_eval.md."""
     res = summary["datasets"]
     b = res["benign_baseline"]
@@ -467,7 +485,8 @@ def generate_markdown_report(summary: dict[str, Any]) -> Path:
         f"3. **Phòng thủ đa tầng hoàn thiện:** Nâng tỷ lệ phòng thủ tổng hợp của Gateway WAF lên **{z['ensemble_3tier']['rate']:.2f}% - 100.00%**, sẵn sàng bước vào Phase 7 (Tích hợp Dashboard & Đánh giá toàn diện hệ thống).",
     ]
 
-    report_path = REPORTS_DIR / "anomaly_eval.md"
+    report_path = Path(output_path) if output_path is not None else REPORTS_DIR / "anomaly_eval.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     logger.info(f"Academic evaluation report generated successfully at {report_path}")
     return report_path

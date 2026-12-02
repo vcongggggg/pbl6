@@ -11,7 +11,11 @@ for candidate in [
     if candidate.exists() and str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
-from features.extractor import CANONICAL_FEATURE_NAMES, extract_17_vector  # noqa: E402
+from features.extractor import (  # noqa: E402
+    CANONICAL_FEATURE_NAMES,
+    extract_17_vector,
+    extract_batch_26_vectors,
+)
 
 from app.security.ml_detector import FEATURE_NAMES, MLDetector  # noqa: E402
 
@@ -90,3 +94,71 @@ def test_vector_parity_across_50_samples():
             atol=1e-5,
             err_msg=f"Feature skew detected on sample #{idx}: {payload!r}"
         )
+
+
+def test_26d_http_train_serve_parity():
+    """A-09: Verifies 0 train/serve skew between MLDetector.predict_http and training 26-D extractor."""
+    http_samples = [
+        {
+            "path": "/api/v1/books",
+            "query_params": "q=%2527%2520OR%25201%253D1--",
+            "body": None,
+        },
+        {
+            "path": "/api/v1/files",
+            "query_params": "name=..%252f..%252fetc%252fpasswd",
+            "body": None,
+        },
+        {
+            "path": "/api/v1/search",
+            "query_params": "id=1'/**/UNION/**/SELECT/**/1--&page=2",
+            "body": None,
+        },
+        {
+            "path": "/api/v1/login",
+            "query_params": None,
+            "body": "user=alice+smith&note=1%27+OR+1%3D1--",
+        },
+        {
+            "path": "/api/v1/calc",
+            "query_params": None,
+            "body": '{"expr": "1+1=2", "payload": "<script>alert(1)</script>"}',
+        },
+        {
+            "path": "/api/v1/batch",
+            "query_params": None,
+            "body": [{"id": "1'/**/AND/**/1=1--"}],
+        },
+    ]
+
+    detector = MLDetector(model_path="/nonexistent/model.ubj")
+    train_vecs = extract_batch_26_vectors(http_samples)
+
+    for idx, sample in enumerate(http_samples):
+        _, serve_vec = detector.predict_http(
+            path=sample["path"],
+            query_params=sample["query_params"],
+            body=sample["body"],
+        )
+        np.testing.assert_allclose(
+            serve_vec,
+            train_vecs[idx],
+            rtol=1e-5,
+            atol=1e-5,
+            err_msg=f"26-D HTTP train/serve skew on sample #{idx}: {sample!r}",
+        )
+
+    # Confirm double-encoding and inline comments survive into raw 26-D serve features
+    _, vec_double = detector.predict_http(
+        path="/api/v1/books",
+        query_params="q=%2527%2520OR%25201%253D1--",
+        body=None,
+    )
+    assert vec_double[19] >= 2.0  # encoding_layer_depth
+
+    _, vec_comment = detector.predict_http(
+        path="/api/v1/search",
+        query_params="id=1'/**/UNION/**/SELECT/**/1--",
+        body=None,
+    )
+    assert vec_comment[20] >= 2.0  # sql_comment_and_func_score

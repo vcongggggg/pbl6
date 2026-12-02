@@ -19,7 +19,7 @@ from app.security.anomaly import AnomalyDetector, get_anomaly_detector
 from app.security.bola_detector import BOLADetector
 from app.security.decision import DecisionEngine, PolicyAction
 from app.security.engine import RuleEngine
-from app.security.ml_detector import MLDetector, extract_26_from_http, normalize_http_for_ml
+from app.security.ml_detector import MLDetector, extract_26_from_http
 from app.security.models import AttackType, DetectionResult
 from app.security.protocol_detector import (
     ApiProtocol,
@@ -220,15 +220,10 @@ def _run_security_inspection(
 
         if not used_predict_http:
             try:
-                norm_path, norm_query, norm_body = normalize_http_for_ml(
+                feature_vector_26 = extract_26_from_http(
                     path=path_norm,
                     query_params=query_str,
                     body=ml_body,
-                )
-                feature_vector_26 = extract_26_from_http(
-                    path=norm_path,
-                    query_params=norm_query,
-                    body=norm_body,
                 ).tolist()
             except Exception:
                 feature_vector_26 = None
@@ -242,15 +237,10 @@ def _run_security_inspection(
         ml_score = None
         if settings.anomaly_enabled:
             try:
-                norm_path, norm_query, norm_body = normalize_http_for_ml(
+                feature_vector_26 = extract_26_from_http(
                     path=path_norm,
                     query_params=query_str,
                     body=ml_body,
-                )
-                feature_vector_26 = extract_26_from_http(
-                    path=norm_path,
-                    query_params=norm_query,
-                    body=norm_body,
                 ).tolist()
             except Exception:
                 feature_vector_26 = None

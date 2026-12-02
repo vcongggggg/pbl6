@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-NOTEBOOKS_DIR = Path(r"C:\Study\HocKy6\PBL6\ml-engine\notebooks")
+NOTEBOOKS_DIR = Path(__file__).resolve().parent
 
 
 def save_nb(cells, filename):
@@ -94,13 +94,10 @@ nb1_cells = [
             "plt.rcParams['font.sans-serif'] = 'DejaVu Sans'\n",
             "plt.rcParams['figure.dpi'] = 120\n",
             "\n",
-            "repo_root = None\n",
-            "for p in [Path.cwd().resolve(), Path.cwd().resolve().parent, Path.cwd().resolve().parent.parent, Path(r\"C:\\Study\\HocKy6\\PBL6\")]:\n",
-            "    if (p / 'data').exists() and (p / 'ml-engine').exists():\n",
-            "        repo_root = p\n",
-            "        break\n",
+            "cwd = Path.cwd().resolve()\n",
+            "repo_root = next((p for p in [cwd, *cwd.parents] if (p / 'data').exists() and (p / 'ml-engine').exists()), None)\n",
             "if repo_root is None:\n",
-            "    repo_root = Path(r\"C:\\Study\\HocKy6\\PBL6\")\n",
+            "    raise RuntimeError('Cannot locate repository root containing data/ and ml-engine/')\n",
             "\n",
             "ml_dir = repo_root / 'ml-engine'\n",
             "if str(ml_dir) not in sys.path:\n",
@@ -683,13 +680,10 @@ nb2_cells = [
             "plt.rcParams['figure.dpi'] = 120\n",
             "\n",
             "# Tự động định vị thư mục gốc dự án PBL6\n",
-            "repo_root = None\n",
-            "for p in [Path.cwd().resolve(), Path.cwd().resolve().parent, Path.cwd().resolve().parent.parent, Path(r\"C:\\Study\\HocKy6\\PBL6\")]:\n",
-            "    if (p / 'data').exists() and (p / 'gateway').exists():\n",
-            "        repo_root = p\n",
-            "        break\n",
+            "cwd = Path.cwd().resolve()\n",
+            "repo_root = next((p for p in [cwd, *cwd.parents] if (p / 'data').exists() and (p / 'gateway').exists()), None)\n",
             "if repo_root is None:\n",
-            "    repo_root = Path(r\"C:\\Study\\HocKy6\\PBL6\")\n",
+            "    raise RuntimeError('Cannot locate repository root containing data/ and gateway/')\n",
             "\n",
             "ml_dir = repo_root / 'ml-engine'\n",
             "gateway_dir = repo_root / 'gateway'\n",

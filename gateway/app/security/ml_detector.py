@@ -101,15 +101,15 @@ def normalize_http_for_ml(
 
 
 def _extract_http_params(
-    norm_query: str | None,
-    norm_body: str | None,
+    query_params: str | None,
+    body: str | None,
     raw_body: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Extracts (key, value) pairs from normalized query string and body (JSON or form)."""
+    """Extracts raw (key, value) pairs from query string and body (JSON or form)."""
     params: list[tuple[str, str]] = []
 
-    if norm_query:
-        for seg in norm_query.split("&"):
+    if query_params:
+        for seg in query_params.split("&"):
             if not seg:
                 continue
             if "=" in seg:
@@ -118,18 +118,17 @@ def _extract_http_params(
             else:
                 params.append(("", seg))
 
-    if norm_body:
-        stripped = norm_body.lstrip()
+    body_text = body if body is not None else raw_body
+    if body_text:
+        stripped = body_text.lstrip()
         if stripped.startswith(("{", "[")):
             parsed_obj: Any = None
-            need_norm = False
             try:
-                parsed_obj = json.loads(norm_body, object_pairs_hook=list)
+                parsed_obj = json.loads(body_text, object_pairs_hook=list)
             except Exception:
-                if raw_body:
+                if raw_body and raw_body != body_text:
                     try:
                         parsed_obj = json.loads(raw_body, object_pairs_hook=list)
-                        need_norm = True
                     except Exception:
                         parsed_obj = None
             if parsed_obj is not None:
@@ -140,11 +139,10 @@ def _extract_http_params(
                     visited += 1
                     if isinstance(val, str):
                         if val:
-                            v_norm = _INPUT_NORMALIZER.normalize(val) if need_norm else val
-                            params.append((key, v_norm))
-                            if v_norm.lstrip().startswith(("{", "[")):
+                            params.append((key, val))
+                            if val.lstrip().startswith(("{", "[")):
                                 try:
-                                    nested_val = json.loads(v_norm, object_pairs_hook=list)
+                                    nested_val = json.loads(val, object_pairs_hook=list)
                                 except Exception:
                                     nested_val = None
                                 if nested_val is not None:
@@ -160,8 +158,8 @@ def _extract_http_params(
                     elif isinstance(val, list):
                         for item in reversed(val):
                             stack.append((key, item))
-        elif not stripped.startswith("<") and "=" in norm_body:
-            for seg in norm_body.split("&"):
+        elif not stripped.startswith("<") and "=" in body_text:
+            for seg in body_text.split("&"):
                 if not seg:
                     continue
                 if "=" in seg:
@@ -669,42 +667,46 @@ class MLDetector:
         body: str | None = None,
         feature_vector: list[float] | None = None,
     ) -> tuple[MLPredictionResult, list[float]]:
-        """Normalizes HTTP request components and runs global + per-parameter max-pooling inference."""
+        """Runs raw 26-D global inference (matching training) + per-parameter max-pooling."""
         start_time = time.perf_counter()
-        norm_path, norm_query, norm_body = normalize_http_for_ml(
-            path=path,
-            query_params=query_params,
-            body=body,
-        )
         global_vec = (
             list(feature_vector)
             if feature_vector is not None
             else extract_26_from_http(
-                path=norm_path,
-                query_params=norm_query,
-                body=norm_body,
+                path=path,
+                query_params=query_params,
+                body=body,
             ).tolist()
         )
-        payload_text = " ".join(p for p in (norm_path, norm_query, norm_body) if p).strip()
+        body_text = (
+            json.dumps(body)
+            if isinstance(body, (dict, list))
+            else (body if isinstance(body, str) else (str(body) if body is not None else None))
+        )
+        payload_text = " ".join(p for p in (path, query_params, body_text) if p).strip()
         global_res = self.predict(payload_text, feature_vector=global_vec)
 
         if not global_res.model_loaded or global_res.risk_score is None:
             global_res.latency_ms = round((time.perf_counter() - start_time) * 1000, 3)
             return global_res, global_vec
 
-        params = _extract_http_params(norm_query, norm_body, raw_body=body)
-        context_len = (len(norm_query) if norm_query else 0) + (len(norm_body) if norm_body else 0)
+        params = _extract_http_params(query_params, body_text, raw_body=body_text)
+        context_len = (len(query_params) if query_params else 0) + (len(body_text) if body_text else 0)
 
         best_res = global_res
         if len(params) >= 2 or context_len > 40:
             scored_candidates: list[tuple[int, float, str, str]] = []
             for k, v in params:
-                if not v or _BENIGN_PARAM_VALUE_RE.match(v):
+                if not v:
                     continue
-                matches = _SUSPICIOUS_SYNTAX_RE.findall(v)
+                # Decode only for candidate triage; extract_26_from_http expects raw text.
+                v_scan = _INPUT_NORMALIZER.normalize(v.replace("+", " "))
+                if not v_scan or _BENIGN_PARAM_VALUE_RE.match(v_scan):
+                    continue
+                matches = _SUSPICIOUS_SYNTAX_RE.findall(v_scan)
                 if matches:
                     count = len(matches)
-                    density = count / max(1, len(v))
+                    density = count / max(1, len(v_scan))
                     scored_candidates.append((count, density, k, v))
 
             if scored_candidates:
@@ -712,7 +714,7 @@ class MLDetector:
                 for _cnt, _dens, k, v in scored_candidates[:2]:
                     param_query = f"{k}={v}" if k else v
                     param_vec = extract_26_from_http(
-                        path=norm_path,
+                        path=path,
                         query_params=param_query,
                         body=None,
                     ).tolist()

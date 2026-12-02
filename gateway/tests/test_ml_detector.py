@@ -202,9 +202,8 @@ def test_predict_http_per_parameter_max_pooling_diluted_attack():
         "&country=Vietnam&sort=asc&limit=20&offset=0"
         "&filter=%27+UNION+SELECT+username,password+FROM+users--"
     )
-    norm_path, norm_query, norm_body = normalize_http_for_ml("/api/v1/books", diluted_query, None)
-    global_vec = extract_26_from_http(path=norm_path, query_params=norm_query, body=norm_body).tolist()
-    global_only_res = detector.predict(f"{norm_path} {norm_query}", feature_vector=global_vec)
+    global_vec = extract_26_from_http(path="/api/v1/books", query_params=diluted_query, body=None).tolist()
+    global_only_res = detector.predict(f"/api/v1/books {diluted_query}", feature_vector=global_vec)
 
     pooled_res, returned_vec = detector.predict_http("/api/v1/books", query_params=diluted_query, body=None)
     assert len(returned_vec) == 26
