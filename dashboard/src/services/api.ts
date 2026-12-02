@@ -8,21 +8,27 @@ import {
 
 const BFF_BASE = "/api/gateway";
 
-export async function fetchDashboardStats(): Promise<DashboardStats> {
-  const res = await fetch(`${BFF_BASE}/api/dashboard/stats`, { cache: "no-store" });
+export async function fetchDashboardStats(signal?: AbortSignal): Promise<DashboardStats> {
+  const res = await fetch(`${BFF_BASE}/api/dashboard/stats`, {
+    cache: "no-store",
+    signal,
+  });
   if (!res.ok) {
     throw new Error(`Failed to fetch stats: HTTP ${res.status}`);
   }
   return res.json();
 }
 
-export async function fetchDashboardEvents(params: {
-  page?: number;
-  limit?: number;
-  severity?: string;
-  attack_type?: string;
-  q?: string;
-} = {}): Promise<EventsResponse> {
+export async function fetchDashboardEvents(
+  params: {
+    page?: number;
+    limit?: number;
+    severity?: string;
+    attack_type?: string;
+    q?: string;
+  } = {},
+  signal?: AbortSignal
+): Promise<EventsResponse> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", params.page.toString());
   if (params.limit) query.set("limit", params.limit.toString());
@@ -32,6 +38,7 @@ export async function fetchDashboardEvents(params: {
 
   const res = await fetch(`${BFF_BASE}/api/dashboard/events?${query.toString()}`, {
     cache: "no-store",
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch events: HTTP ${res.status}`);
@@ -39,9 +46,13 @@ export async function fetchDashboardEvents(params: {
   return res.json();
 }
 
-export async function fetchDashboardTimeline(minutes: number = 60): Promise<TimelinePoint[]> {
+export async function fetchDashboardTimeline(
+  minutes: number = 60,
+  signal?: AbortSignal
+): Promise<TimelinePoint[]> {
   const res = await fetch(`${BFF_BASE}/api/dashboard/timeline?minutes=${minutes}`, {
     cache: "no-store",
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch timeline: HTTP ${res.status}`);
@@ -49,8 +60,13 @@ export async function fetchDashboardTimeline(minutes: number = 60): Promise<Time
   return res.json();
 }
 
-export async function fetchDashboardDistribution(): Promise<AttackDistributionItem[]> {
-  const res = await fetch(`${BFF_BASE}/api/dashboard/distribution`, { cache: "no-store" });
+export async function fetchDashboardDistribution(
+  signal?: AbortSignal
+): Promise<AttackDistributionItem[]> {
+  const res = await fetch(`${BFF_BASE}/api/dashboard/distribution`, {
+    cache: "no-store",
+    signal,
+  });
   if (!res.ok) {
     throw new Error(`Failed to fetch distribution: HTTP ${res.status}`);
   }
@@ -79,12 +95,15 @@ export async function toggleWafMode(): Promise<{ status: string; waf_mode: strin
   return res.json();
 }
 
-export async function fetchAttackSessions(params: {
-  page?: number;
-  limit?: number;
-  client_ip?: string;
-  stage?: string;
-} = {}): Promise<AttackSessionsResponse> {
+export async function fetchAttackSessions(
+  params: {
+    page?: number;
+    limit?: number;
+    client_ip?: string;
+    stage?: string;
+  } = {},
+  signal?: AbortSignal
+): Promise<AttackSessionsResponse> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", params.page.toString());
   if (params.limit) query.set("limit", params.limit.toString());
@@ -93,6 +112,7 @@ export async function fetchAttackSessions(params: {
 
   const res = await fetch(`${BFF_BASE}/api/dashboard/sessions?${query.toString()}`, {
     cache: "no-store",
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch attack sessions: HTTP ${res.status}`);

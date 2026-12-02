@@ -13,6 +13,7 @@ Cleanly terminates all 3 services upon completion.
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import sys
@@ -25,19 +26,31 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LOG_PATH = ROOT_DIR / "docs" / "reports" / "demo_rehearsal_v3_run.log"
 
 
-def is_service_ready(url: str, timeout: float = 1.0) -> bool:
+def is_service_ready(
+    url: str,
+    timeout: float = 1.0,
+    extra_headers: dict[str, str] | None = None,
+) -> bool:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "PBL6-RehearsalChecker/3.0"})
+        headers = {"User-Agent": "PBL6-RehearsalChecker/3.0"}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status in (200, 304, 404)
     except Exception:
         return False
 
 
-def wait_until_ready(name: str, url: str, max_wait: float = 35.0) -> bool:
+def wait_until_ready(
+    name: str,
+    url: str,
+    max_wait: float = 35.0,
+    extra_headers: dict[str, str] | None = None,
+) -> bool:
     deadline = time.time() + max_wait
     while time.time() < deadline:
-        if is_service_ready(url):
+        if is_service_ready(url, extra_headers=extra_headers):
             print(f"  [READY] {name} is alive at {url}")
             return True
         time.sleep(0.5)
@@ -82,7 +95,8 @@ def main() -> int:
     env["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
     env["PORT"] = "3000"
     env["BACKEND_URL"] = "http://127.0.0.1:8000"
-    env["NEXT_PUBLIC_API_BASE_URL"] = "http://127.0.0.1:8000"
+    env.setdefault("DASHBOARD_ADMIN_USER", "pbl6admin")
+    env.setdefault("DASHBOARD_ADMIN_PASS", "pbl6-soc-local")
 
     procs: list[tuple[str, subprocess.Popen[Any]]] = []
 
@@ -120,7 +134,7 @@ def main() -> int:
         d_env = dict(env)
         npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
         p_dash = subprocess.Popen(
-            [npm_cmd, "run", "start", "--", "-p", "3000"],
+            [npm_cmd, "run", "start", "--", "-H", "127.0.0.1", "-p", "3000"],
             cwd=str(ROOT_DIR / "dashboard"),
             env=d_env,
             stdout=subprocess.DEVNULL,
@@ -130,9 +144,17 @@ def main() -> int:
 
         # Wait for health checks
         print("\nWaiting for all 3 services to respond...")
+        dash_token = base64.b64encode(
+            f"{env['DASHBOARD_ADMIN_USER']}:{env['DASHBOARD_ADMIN_PASS']}".encode("utf-8")
+        ).decode("ascii")
         v_ok = wait_until_ready("Vulnerable API", "http://127.0.0.1:5000/api/v1/vulnerable/openapi.json", 25.0)
         g_ok = wait_until_ready("WAF Gateway", "http://127.0.0.1:8000/health", 25.0)
-        d_ok = wait_until_ready("SOC Dashboard", "http://127.0.0.1:3000", 25.0)
+        d_ok = wait_until_ready(
+            "SOC Dashboard",
+            "http://127.0.0.1:3000",
+            25.0,
+            extra_headers={"Authorization": f"Basic {dash_token}"},
+        )
 
         if not (v_ok and g_ok and d_ok):
             print(f"\n[ERROR] Service health check failed: Vuln={v_ok}, Gateway={g_ok}, Dashboard={d_ok}")

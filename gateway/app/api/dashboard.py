@@ -74,17 +74,18 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
         func.avg(SecurityEvent.rule_score),
         func.avg(SecurityEvent.risk_score),
         func.sum(case((SecurityEvent.action.in_(["BLOCK", "BLOCKED"]), 1), else_=0)),
-        func.sum(
-            case(
-                ((SecurityEvent.action == "RATE_LIMIT") | (SecurityEvent.attack_type == "RATE_LIMIT_EXCEEDED"), 1),
-                else_=0,
-            )
-        ),
+        func.sum(case((SecurityEvent.action.in_(["RATE_LIMIT", "RATE_LIMITED"]), 1), else_=0)),
         func.sum(case((SecurityEvent.action.in_(["MONITOR", "DETECTED"]), 1), else_=0)),
     ).one()
 
     attacks_detected = int(event_agg[0] or 0)
-    safe_requests = max(0, total_requests - attacks_detected)
+    attack_request_ids = db.query(SecurityEvent.request_id).distinct()
+    safe_requests = (
+        db.query(func.count(RequestLog.id))
+        .filter(~RequestLog.request_id.in_(attack_request_ids))
+        .scalar()
+        or 0
+    )
 
     safe_request_rate = (
         round((safe_requests / total_requests) * 100, 1) if total_requests > 0 else 100.0
@@ -294,74 +295,65 @@ def get_dashboard_timeline(
     return timeline
 
 
+_CORE_DISTRIBUTION_SPECS: list[tuple[str, str, str]] = [
+    ("SQL_INJECTION", "SQL Injection", "#3b82f6"),
+    ("XSS", "XSS", "#f43f5e"),
+    ("PATH_TRAVERSAL", "Path Traversal", "#10b981"),
+    ("COMMAND_INJECTION", "Command Injection", "#f59e0b"),
+]
+_DYNAMIC_DISTRIBUTION_COLORS: tuple[str, ...] = (
+    "#8b5cf6",
+    "#06b6d4",
+    "#ec4899",
+    "#6366f1",
+    "#14b8a6",
+    "#f97316",
+    "#84cc16",
+    "#eab308",
+)
+
+
 @router.get("/distribution", summary="Get attack family distribution")
 def get_dashboard_distribution(
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    """Calculates percentage distribution across the 4 core attack families."""
+    """Calculates percentage distribution dynamically across all recorded attack types."""
     rows = (
         db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id))
         .group_by(SecurityEvent.attack_type)
         .all()
     )
 
-    total_attacks = sum(v for _, v in rows)
-    if total_attacks == 0:
-        return [
-            {
-                "name": "SQL Injection",
-                "key": "SQL_INJECTION",
-                "count": 0,
-                "percentage": 0.0,
-                "color": "#3b82f6",
-            },
-            {
-                "name": "XSS",
-                "key": "XSS",
-                "count": 0,
-                "percentage": 0.0,
-                "color": "#f43f5e",
-            },
-            {
-                "name": "Path Traversal",
-                "key": "PATH_TRAVERSAL",
-                "count": 0,
-                "percentage": 0.0,
-                "color": "#10b981",
-            },
-            {
-                "name": "Command Injection",
-                "key": "COMMAND_INJECTION",
-                "count": 0,
-                "percentage": 0.0,
-                "color": "#f59e0b",
-            },
-        ]
+    total_attacks = sum(int(v) for _, v in rows)
+    counts = {str(k): int(v) for k, v in rows if k}
+    core_keys = {k for k, _, _ in _CORE_DISTRIBUTION_SPECS}
 
-    counts = {str(k): int(v) for k, v in rows}
-    color_map = {
-        "SQL_INJECTION": "#3b82f6",
-        "XSS": "#f43f5e",
-        "PATH_TRAVERSAL": "#10b981",
-        "COMMAND_INJECTION": "#f59e0b",
-    }
-    label_map = {
-        "SQL_INJECTION": "SQL Injection",
-        "XSS": "XSS",
-        "PATH_TRAVERSAL": "Path Traversal",
-        "COMMAND_INJECTION": "Command Injection",
-    }
-
-    result = []
-    for key, label in label_map.items():
+    result: list[dict[str, Any]] = []
+    for key, label, color in _CORE_DISTRIBUTION_SPECS:
         cnt = counts.get(key, 0)
-        pct = round((cnt / total_attacks) * 100, 1)
+        pct = round((cnt / total_attacks) * 100, 1) if total_attacks > 0 else 0.0
         result.append({
             "name": label,
             "key": key,
             "count": cnt,
             "percentage": pct,
-            "color": color_map.get(key, "#8b5cf6"),
+            "color": color,
+        })
+
+    extra_items = sorted(
+        ((k, v) for k, v in counts.items() if k not in core_keys and v > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    for idx, (key, cnt) in enumerate(extra_items):
+        label = key.replace("_", " ").title()
+        color = _DYNAMIC_DISTRIBUTION_COLORS[idx % len(_DYNAMIC_DISTRIBUTION_COLORS)]
+        pct = round((cnt / total_attacks) * 100, 1) if total_attacks > 0 else 0.0
+        result.append({
+            "name": label,
+            "key": key,
+            "count": cnt,
+            "percentage": pct,
+            "color": color,
         })
 
     return result
@@ -501,13 +493,16 @@ def get_attack_sessions(
         .count()
     )
 
-    # Batch-fetch all session events in a single query to eliminate N+1 SQL (LOGIC-PBL6-005)
+    # Batch-fetch matching session events in a single query with the same filters (LOGIC-PBL6-005 / A-17)
     session_ids = [row.session_id for row in session_rows if row.session_id]
+    events_query = db.query(SecurityEvent).filter(SecurityEvent.session_id.in_(session_ids))
+    if client_ip and client_ip.strip():
+        events_query = events_query.filter(SecurityEvent.client_ip == client_ip.strip())
+    if stage and stage.strip() and stage.upper() != "ALL":
+        events_query = events_query.filter(SecurityEvent.kill_chain_stage == stage.strip().upper())
+
     all_events = (
-        db.query(SecurityEvent)
-        .filter(SecurityEvent.session_id.in_(session_ids))
-        .order_by(SecurityEvent.timestamp.asc())
-        .all()
+        events_query.order_by(SecurityEvent.timestamp.asc()).all()
     ) if session_ids else []
 
     events_by_session: dict[str, list[SecurityEvent]] = {}
@@ -540,7 +535,7 @@ def get_attack_sessions(
                 "attack_type": ev.attack_type,
                 "severity": ev.severity,
                 "action": ev.action,
-                "risk_score": ev.risk_score,
+                "risk_score": ev.risk_score if ev.risk_score is not None else 0.0,
                 "kill_chain_stage": stage_name,
             })
 

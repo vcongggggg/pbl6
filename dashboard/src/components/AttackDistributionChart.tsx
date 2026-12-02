@@ -10,28 +10,15 @@ interface AttackDistributionChartProps {
   compact?: boolean;
 }
 
-export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = ({
-  data,
-  compact = false,
-}) => {
+export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = ({ data }) => {
   const totalAttacks = data.reduce((acc, curr) => acc + curr.count, 0);
 
   return (
-    <div
-      className={
-        compact
-          ? "w-full h-full flex flex-col min-h-0 overflow-hidden"
-          : "bg-slate-900/70 backdrop-blur-md border border-slate-800/80 rounded-xl p-5 shadow-lg flex flex-col h-[340px]"
-      }
-    >
-      <div className={`flex items-center justify-between ${compact ? "mb-1.5" : "mb-2"}`}>
+    <div className="w-full h-full flex flex-col min-h-0 overflow-hidden">
+      <div className="flex items-center justify-between mb-1.5">
         <div className="flex items-center gap-2 min-w-0">
           <PieIcon className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-          <h2
-            className={`${
-              compact ? "text-xs" : "text-sm"
-            } font-bold tracking-wider uppercase text-slate-200 font-mono truncate`}
-          >
+          <h2 className="text-xs font-bold tracking-wider uppercase text-slate-200 font-mono truncate">
             Attack Distribution
           </h2>
         </div>
@@ -40,7 +27,7 @@ export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = (
         </span>
       </div>
 
-      <div className={`flex-1 w-full flex items-center justify-center ${compact ? "min-h-[120px]" : "min-h-[190px]"}`}>
+      <div className="flex-1 w-full flex items-center justify-center min-h-[120px]">
         {totalAttacks > 0 ? (
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
@@ -48,8 +35,8 @@ export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = (
                 data={data}
                 cx="50%"
                 cy="50%"
-                innerRadius={compact ? 38 : 55}
-                outerRadius={compact ? 58 : 80}
+                innerRadius={38}
+                outerRadius={58}
                 paddingAngle={4}
                 dataKey="count"
               >
@@ -82,7 +69,6 @@ export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = (
         )}
       </div>
 
-      {/* Legend Badges */}
       <div className="grid grid-cols-2 gap-x-3 gap-y-1 mt-1.5 pt-2 border-t border-slate-800/60 text-[11px] font-mono shrink-0">
         {data.map((item) => (
           <div key={item.key} className="flex items-center justify-between min-w-0 pr-1">

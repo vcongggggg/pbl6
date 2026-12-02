@@ -70,14 +70,29 @@ export default function SOCDashboard() {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isResetting, setIsResetting] = useState<boolean>(false);
   const [isTogglingWaf, setIsTogglingWaf] = useState<boolean>(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
   const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchQuery), 300);
     return () => clearTimeout(timer);
   }, [searchQuery]);
+
+  const [debouncedSessionsIp, setDebouncedSessionsIp] = useState<string>("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSessionsIp(sessionsIp), 300);
+    return () => clearTimeout(timer);
+  }, [sessionsIp]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (fetchAbortRef.current) fetchAbortRef.current.abort();
+    };
+  }, []);
 
   const showToast = (message: string, type: "success" | "error" | "info" = "info") => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -87,46 +102,98 @@ export default function SOCDashboard() {
 
   const loadData = useCallback(
     async (showSpinner: boolean = false) => {
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      const { signal } = controller;
+
       if (showSpinner) setIsRefreshing(true);
       try {
-        const statsPromise = fetchDashboardStats().catch(() => null);
         if (activeView === "sessions") {
-          const [statsData, sessionsData] = await Promise.all([
-            statsPromise,
-            fetchAttackSessions({
-              limit: 20,
-              stage: sessionsStage !== "ALL" ? sessionsStage : undefined,
-              client_ip: sessionsIp.trim() || undefined,
-            }).catch(() => ({ items: [], total: 0, page: 1, limit: 20 })),
+          const [statsRes, sessionsRes] = await Promise.allSettled([
+            fetchDashboardStats(signal),
+            fetchAttackSessions(
+              {
+                limit: 20,
+                stage: sessionsStage !== "ALL" ? sessionsStage : undefined,
+                client_ip: debouncedSessionsIp.trim() || undefined,
+              },
+              signal
+            ),
           ]);
-          setStats(statsData);
-          if (Array.isArray(sessionsData.items)) setSessions(sessionsData.items);
+          if (signal.aborted) return;
+
+          const failures: string[] = [];
+          if (statsRes.status === "fulfilled") {
+            setStats(statsRes.value);
+          } else {
+            failures.push(statsRes.reason?.message || "stats error");
+          }
+          if (sessionsRes.status === "fulfilled") {
+            if (Array.isArray(sessionsRes.value.items)) setSessions(sessionsRes.value.items);
+          } else {
+            failures.push(sessionsRes.reason?.message || "sessions error");
+          }
+          setFetchError(failures.length > 0 ? failures[0] : null);
         } else {
-          const [statsData, eventsData, timelineData, distData] = await Promise.all([
-            statsPromise,
-            fetchDashboardEvents({
-              page,
-              limit,
-              severity: severityFilter,
-              attack_type: attackTypeFilter,
-              q: debouncedQuery,
-            }).catch(() => ({ items: [], total: 0, page: 1, limit })),
-            fetchDashboardTimeline(60).catch(() => []),
-            fetchDashboardDistribution().catch(() => []),
+          const [statsRes, eventsRes, timelineRes, distRes] = await Promise.allSettled([
+            fetchDashboardStats(signal),
+            fetchDashboardEvents(
+              {
+                page,
+                limit,
+                severity: severityFilter,
+                attack_type: attackTypeFilter,
+                q: debouncedQuery,
+              },
+              signal
+            ),
+            fetchDashboardTimeline(60, signal),
+            fetchDashboardDistribution(signal),
           ]);
-          setStats(statsData);
-          setEvents(eventsData.items);
-          setTotalEvents(eventsData.total);
-          setTimeline(timelineData);
-          setDistribution(distData);
+          if (signal.aborted) return;
+
+          const failures: string[] = [];
+          if (statsRes.status === "fulfilled") {
+            setStats(statsRes.value);
+          } else {
+            failures.push(statsRes.reason?.message || "stats error");
+          }
+          if (eventsRes.status === "fulfilled") {
+            setEvents(eventsRes.value.items);
+            setTotalEvents(eventsRes.value.total);
+          } else {
+            failures.push(eventsRes.reason?.message || "events error");
+          }
+          if (timelineRes.status === "fulfilled") {
+            setTimeline(timelineRes.value);
+          } else {
+            failures.push(timelineRes.reason?.message || "timeline error");
+          }
+          if (distRes.status === "fulfilled") {
+            setDistribution(distRes.value);
+          } else {
+            failures.push(distRes.reason?.message || "distribution error");
+          }
+          setFetchError(failures.length > 0 ? failures[0] : null);
         }
-      } catch (err) {
-        console.error("Dashboard load error:", err);
+      } catch (err: any) {
+        if (!signal.aborted && err?.name !== "AbortError") {
+          setFetchError(err?.message || "Unable to reach Gateway backend");
+          console.error("Dashboard load error:", err);
+        }
       } finally {
-        if (showSpinner) setIsRefreshing(false);
+        if (fetchAbortRef.current === controller) {
+          fetchAbortRef.current = null;
+        }
+        if (showSpinner && !signal.aborted) {
+          setIsRefreshing(false);
+        }
       }
     },
-    [activeView, page, limit, severityFilter, attackTypeFilter, debouncedQuery, sessionsStage, sessionsIp]
+    [activeView, page, limit, severityFilter, attackTypeFilter, debouncedQuery, sessionsStage, debouncedSessionsIp]
   );
 
   useEffect(() => {
@@ -213,6 +280,23 @@ export default function SOCDashboard() {
       />
 
       {/* Slim KPI Strip & 2-View Switcher */}
+      {fetchError && (
+        <div
+          role="alert"
+          className="px-4 py-1.5 bg-amber-950/90 border-b border-amber-700/70 text-amber-200 text-xs font-mono flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="truncate">
+            Mất kết nối telemetry tạm thời ({fetchError}) — đang giữ nguyên dữ liệu gần nhất.
+          </span>
+          <button
+            type="button"
+            onClick={() => loadData(true)}
+            className="px-2 py-0.5 rounded bg-amber-800/70 hover:bg-amber-700 text-white text-[11px] shrink-0 cursor-pointer"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
       <div className="h-12 shrink-0 bg-slate-900/70 border-b border-slate-800/80 px-4 flex items-center justify-between gap-3 text-xs font-mono whitespace-nowrap overflow-x-auto">
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/70 border border-slate-800">
@@ -380,7 +464,7 @@ export default function SOCDashboard() {
 
                         <div className="flex items-center gap-3 shrink-0">
                           <span className="text-xs font-bold text-amber-400">
-                            Max Risk: {s.max_risk_score.toFixed(1)}
+                            Max Risk: {(s.max_risk_score ?? 0).toFixed(1)}
                           </span>
                           {isOpen ? (
                             <ChevronUp className="w-4 h-4 text-slate-400" />
@@ -408,7 +492,7 @@ export default function SOCDashboard() {
                                 <span className="text-slate-500">#{ev.request_id?.slice(0, 8)}</span>
                               </div>
                               <div className="flex items-center gap-2">
-                                <span className="text-slate-400">Risk: {ev.risk_score.toFixed(1)}</span>
+                                <span className="text-slate-400">Risk: {(ev.risk_score ?? 0).toFixed(1)}</span>
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                                     ev.action === "BLOCKED" || ev.action === "BLOCK"

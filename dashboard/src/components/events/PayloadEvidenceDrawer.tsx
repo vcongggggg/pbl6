@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X, ShieldAlert, Binary, Copy, Check, Network, Laptop, Layers } from "lucide-react";
+import { copyTextSafely } from "@/lib/clipboard";
 import { SecurityEventItem } from "@/types/dashboard";
 
 interface PayloadEvidenceDrawerProps {
@@ -22,21 +23,33 @@ const isLanIp = (ip: string): boolean => {
 export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ event, onClose }) => {
   const [activeTab, setActiveTab] = useState<"decision" | "vector">("decision");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
+  const isOpen = event !== null;
   useEffect(() => {
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   if (!event) return null;
 
   const copy = (text: string, key: string) => {
-    navigator.clipboard.writeText(text);
+    void copyTextSafely(text);
     setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1600);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1600);
   };
 
   const details = event.details || {};

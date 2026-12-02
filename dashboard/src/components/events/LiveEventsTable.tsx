@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Search,
   Filter,
@@ -15,6 +15,7 @@ import {
   Network,
   Laptop,
 } from "lucide-react";
+import { copyTextSafely } from "@/lib/clipboard";
 import { SecurityEventItem } from "@/types/dashboard";
 
 interface LiveEventsTableProps {
@@ -51,6 +52,13 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
   className = "",
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const totalPages = Math.max(1, Math.ceil(totalEvents / limit));
   const hasActiveFilters =
@@ -58,9 +66,10 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
 
   const copyToClipboard = (text: string, key: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(text);
+    void copyTextSafely(text);
     setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1800);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
   };
 
   const getSeverityBadge = (sev: string) => {

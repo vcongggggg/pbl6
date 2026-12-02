@@ -9,7 +9,6 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
-  Legend,
 } from "recharts";
 import { TimelinePoint } from "@/types/dashboard";
 import { Activity } from "lucide-react";
@@ -19,26 +18,16 @@ interface ThreatTimelineChartProps {
   compact?: boolean;
 }
 
-export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data, compact = false }) => {
+export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data }) => {
   const hasData = data && data.length > 0;
 
   return (
-    <div
-      className={
-        compact
-          ? "w-full h-full flex flex-col min-h-0 overflow-hidden"
-          : "bg-slate-900/70 backdrop-blur-md border border-slate-800/80 rounded-xl p-5 shadow-lg flex flex-col h-[340px]"
-      }
-    >
-      <div className={`flex items-center justify-between ${compact ? "mb-1.5" : "mb-4"}`}>
+    <div className="w-full h-full flex flex-col min-h-0 overflow-hidden">
+      <div className="flex items-center justify-between mb-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
           <Activity className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-          <h2
-            className={`${
-              compact ? "text-xs" : "text-sm"
-            } font-bold tracking-wider uppercase text-slate-200 font-mono truncate`}
-          >
-            {compact ? "60m Traffic & Threat" : "Real-time Traffic & Threat Timeline"}
+          <h2 className="text-xs font-bold tracking-wider uppercase text-slate-200 font-mono truncate">
+            60m Traffic &amp; Threat
           </h2>
         </div>
         <div className="flex items-center gap-2.5 text-[10px] font-mono shrink-0">
@@ -51,7 +40,7 @@ export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data, 
         </div>
       </div>
 
-      <div className={compact ? "flex-1 w-full min-h-0" : "flex-1 w-full min-h-[220px]"}>
+      <div className="flex-1 w-full min-h-0">
         {hasData ? (
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={data} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
