@@ -3,10 +3,11 @@ import json
 
 from fastapi.testclient import TestClient
 
+from app.core.config import get_settings
 from app.db.models import RequestLog, SecurityEvent
 from app.db.session import SessionLocal
 
-ADMIN_HEADERS = {'X-API-Key': 'dev-admin-secret-key-change-me'}
+ADMIN_HEADERS = {"X-API-Key": get_settings().admin_api_key}
 
 
 def test_dashboard_stats_empty(client: TestClient):

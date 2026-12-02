@@ -228,9 +228,11 @@ def test_sec_007_x_api_key_stripped_and_multi_set_cookie_preserved(client: TestC
                 ],
             )
         )
+        from app.core.config import get_settings
+
         res = client.get(
             "/api/proxy/api/v1/session/init",
-            headers={"X-API-Key": "dev-admin-secret-key-change-me"},
+            headers={"X-API-Key": get_settings().admin_api_key},
         )
         assert res.status_code == 200
         assert route.called

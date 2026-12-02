@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import urljoin
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -744,150 +744,20 @@ class APIReconAgent:
         return report
 
     def discover_from_html(self) -> ReconReport:
-        """Passive HTML/JS attack surface discovery for targets without public OpenAPI/Swagger."""
+        """Passive HTML/JS attack surface discovery delegating single-page crawl to Crawler (A-30)."""
+        from agent.crawler import Crawler
+
         base = self.target_base_url.rstrip("/")
-        base_netloc = urlparse(base).netloc.lower()
-        html_body = self._http_get_text(f"{base}/") or ""
-        if self._last_transport_error:
-            robots_body = ""
-            sitemap_body = ""
-        else:
-            robots_body = self._http_get_text(f"{base}/robots.txt") or ""
-            sitemap_body = self._http_get_text(f"{base}/sitemap.xml") or ""
-
-        parser = _HTMLSurfaceParser()
-        if html_body:
-            parser.feed(html_body)
-
-        candidates: dict[tuple[str, str], dict[str, Any]] = {}
-
-        def _register(method: str, raw_path: str, param_names: list[str], source: str) -> None:
-            parsed = urlparse(urljoin(base + "/", raw_path))
-            if parsed.netloc and parsed.netloc.lower() != base_netloc:
-                return
-            path = parsed.path or "/"
-            if not path.startswith("/") or any(path.lower().endswith(ext) for ext in (".css", ".png", ".jpg", ".svg", ".ico", ".woff", ".woff2", ".js")):
-                return
-            m = method.upper()
-            entry = candidates.setdefault((m, path), {"params": [], "sources": set()})
-            entry["sources"].add(source)
-            for name in param_names:
-                if name and name not in entry["params"]:
-                    entry["params"].append(name)
-
-        # 1. HTML forms (<form action method> + <input/textarea/select name>)
-        for form in parser.forms:
-            if form["inputs"]:
-                _register(form["method"], form["action"], form["inputs"], "html_form")
-
-        # 2. Links (<a href>) carrying query parameters
-        for href in parser.links:
-            parsed = urlparse(urljoin(base + "/", href))
-            q_params = list(parse_qs(parsed.query, keep_blank_values=True).keys())
-            if q_params:
-                _register("GET", parsed.path or "/", q_params, "html_link")
-
-        # 3. Same-origin JavaScript bundles + inline <script> /api/... route scraping
-        js_chunks = list(parser.inline_scripts)
-        seen_scripts: set[str] = set()
-        for src in parser.script_srcs:
-            abs_js = urljoin(base + "/", src)
-            if urlparse(abs_js).netloc.lower() != base_netloc or abs_js in seen_scripts:
-                continue
-            seen_scripts.add(abs_js)
-            js_txt = self._http_get_text(abs_js)
-            if js_txt:
-                js_chunks.append(js_txt)
-            if len(seen_scripts) >= 6:
-                break
-
-        api_re = re.compile(r"""["'](/api/[a-zA-Z0-9_./{}?=&%-]{2,100})["']""")
-        for chunk in js_chunks:
-            for match in api_re.findall(chunk):
-                parsed_api = urlparse(match)
-                js_params = list(parse_qs(parsed_api.query, keep_blank_values=True).keys()) or ["q"]
-                _register("GET", parsed_api.path or match, js_params, "js_bundle")
-
-        # 4. robots.txt non-wildcard entries & sitemap.xml <loc> URLs
-        for line in robots_body.splitlines():
-            low = line.strip()
-            if low.lower().startswith(("disallow:", "allow:")):
-                rpath = low.split(":", 1)[1].strip()
-                if rpath.startswith("/") and "*" not in rpath:
-                    _register("GET", rpath, ["q"], "robots_txt")
-
-        if sitemap_body:
-            for loc_url in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", sitemap_body, re.IGNORECASE)[:25]:
-                parsed_loc = urlparse(loc_url.strip())
-                if not parsed_loc.netloc or parsed_loc.netloc.lower() == base_netloc:
-                    loc_params = list(parse_qs(parsed_loc.query, keep_blank_values=True).keys()) or ["q"]
-                    _register("GET", parsed_loc.path or "/", loc_params, "sitemap_xml")
-
-        endpoints: list[EndpointProfile] = []
-        category_counts: dict[str, int] = {}
-        vuln_counts: dict[str, int] = {}
-
-        for (method, path), meta in sorted(candidates.items()):
-            param_names: list[str] = meta["params"]
-            parameters: list[ParameterSpec] = []
-            req_body: RequestBodySpec | None = None
-
-            if method in ("POST", "PUT", "PATCH"):
-                req_body = RequestBodySpec(
-                    content_type="application/x-www-form-urlencoded",
-                    required=bool(param_names),
-                    fields=[RequestBodyField(name=p, field_type="string", required=True) for p in param_names],
-                )
-            else:
-                parameters = [ParameterSpec(name=p, location="query", param_type="string") for p in param_names]
-
-            indicators = self._evaluate_vulnerability_indicators(
-                path=path,
-                method=method,
-                summary=f"Discovered via {', '.join(sorted(meta['sources']))}",
-                description="",
-                parameters=parameters,
-                request_body=req_body,
-            )
-            if not indicators and param_names:
-                indicators = [
-                    VulnerabilityIndicator("SQL_INJECTION", "MEDIUM", "Discovered input surface.", [param_names[0]]),
-                    VulnerabilityIndicator("XSS", "MEDIUM", "Discovered input surface.", [param_names[0]]),
-                ]
-
-            primary_category = self._determine_primary_category(indicators, path, method)
-            endpoints.append(
-                EndpointProfile(
-                    path=path,
-                    method=method,
-                    summary=f"Crawled ({', '.join(sorted(meta['sources']))})",
-                    parameters=parameters,
-                    request_body=req_body,
-                    potential_vulnerabilities=indicators,
-                    primary_category=primary_category,
-                )
-            )
-            category_counts[primary_category] = category_counts.get(primary_category, 0) + 1
-            for ind in indicators:
-                vuln_counts[ind.vuln_type] = vuln_counts.get(ind.vuln_type, 0) + 1
-
-        return ReconReport(
-            target_url=base,
-            spec_source=f"html_js_crawl:{base}",
-            scanned_at=datetime.now(timezone.utc).isoformat(),
-            openapi_version="html-crawl",
-            api_title="Discovered Web Surface",
-            api_version="1.0.0",
-            summary={
-                "total_paths": len({ep.path for ep in endpoints}),
-                "total_endpoints": len(endpoints),
-                "vulnerability_breakdown": vuln_counts,
-                "category_breakdown": category_counts,
-                "endpoints_requiring_auth": 0,
-                "endpoints_with_body": sum(1 for ep in endpoints if ep.request_body is not None),
-            },
-            endpoints=endpoints,
+        crawler = Crawler(
+            base_url=base,
+            timeout=self.timeout,
+            max_pages=1,
+            max_depth=0,
+            fetch_text=self._http_get_text,
         )
+        report = crawler.crawl()
+        report.spec_source = f"html_js_crawl:{base}"
+        return report
 
 
 class _HTMLSurfaceParser(HTMLParser):

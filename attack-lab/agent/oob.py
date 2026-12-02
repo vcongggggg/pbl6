@@ -268,20 +268,21 @@ class DNSCallbackServer:
             return
         qtype, _qclass = struct.unpack(">HH", data[offset:offset + 4])
         token = self._extract_token(qname)
-        if token is not None:
-            hit = {
-                "token": token,
-                "qname": qname,
-                "qtype": qtype,
-                "time": time.time(),
-                "client": addr[0],
-            }
-            with self._lock:
-                self._hits.setdefault(token, []).append(hit)
-                while len(self._hits) > self.MAX_TOKENS:
-                    self._hits.pop(next(iter(self._hits)))
-            logger.info("DNS OOB hit: token=%s qname=%s", token, qname)
-        # Trả lời: echo question + 1 A record 127.0.0.1 (pointer 0xC00C).
+        if token is None:
+            return
+        hit = {
+            "token": token,
+            "qname": qname,
+            "qtype": qtype,
+            "time": time.time(),
+            "client": addr[0],
+        }
+        with self._lock:
+            self._hits.setdefault(token, []).append(hit)
+            while len(self._hits) > self.MAX_TOKENS:
+                self._hits.pop(next(iter(self._hits)))
+        logger.info("DNS OOB hit: token=%s qname=%s", token, qname)
+        # Chỉ phản hồi DNS khi token hợp lệ thuộc domain đã đăng ký (tránh open UDP responder).
         question = data[12:offset + 4]
         header = struct.pack(">HHHHHH", txid, 0x8180, 1, 1, 0, 0)
         answer = struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton("127.0.0.1")

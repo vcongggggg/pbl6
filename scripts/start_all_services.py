@@ -25,9 +25,39 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 
+def _load_dotenv_if_present() -> None:
+    env_file = ROOT_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and not os.environ.get(key):
+            os.environ[key] = val
+
+
+def _require_env(var_names: tuple[str, ...]) -> dict[str, str]:
+    _load_dotenv_if_present()
+    values = {k: os.environ.get(k, "").strip() for k in var_names}
+    missing = [k for k, v in values.items() if not v]
+    if missing:
+        raise SystemExit(
+            f"[ERROR] Missing required environment variable(s): {', '.join(missing)}. "
+            "Configure them in .env or export them in your shell before running."
+        )
+    return values
+
+
 def _dashboard_auth_headers() -> dict[str, str]:
-    user = os.environ.get("DASHBOARD_ADMIN_USER", "pbl6admin")
-    passwd = os.environ.get("DASHBOARD_ADMIN_PASS", "pbl6-soc-local")
+    _load_dotenv_if_present()
+    user = os.environ.get("DASHBOARD_ADMIN_USER", "").strip()
+    passwd = os.environ.get("DASHBOARD_ADMIN_PASS", "")
+    if not user or not passwd:
+        return {}
     token = base64.b64encode(f"{user}:{passwd}".encode("utf-8")).decode("ascii")
     return {"Authorization": f"Basic {token}"}
 
@@ -99,7 +129,8 @@ def start_docker() -> None:
 
 def start_local(prod_dashboard: bool = False) -> None:
     print("\nStarting PBL6 Blue Team v2.0 services as local processes...")
-    admin_key = os.environ.get("ADMIN_API_KEY", "dev-admin-secret-key-change-me")
+    secrets = _require_env(("ADMIN_API_KEY", "DASHBOARD_ADMIN_USER", "DASHBOARD_ADMIN_PASS"))
+    admin_key = secrets["ADMIN_API_KEY"]
     creation_flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
 
     # 1. Vulnerable API (isolated to loopback 127.0.0.1:5000)
@@ -131,8 +162,8 @@ def start_local(prod_dashboard: bool = False) -> None:
     dashboard_env = os.environ.copy()
     dashboard_env["BACKEND_URL"] = "http://127.0.0.1:8000"
     dashboard_env["ADMIN_API_KEY"] = admin_key
-    dashboard_env.setdefault("DASHBOARD_ADMIN_USER", "pbl6admin")
-    dashboard_env.setdefault("DASHBOARD_ADMIN_PASS", "pbl6-soc-local")
+    dashboard_env["DASHBOARD_ADMIN_USER"] = secrets["DASHBOARD_ADMIN_USER"]
+    dashboard_env["DASHBOARD_ADMIN_PASS"] = secrets["DASHBOARD_ADMIN_PASS"]
     npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
     dashboard_cmd = [npm_cmd, "run", "start" if prod_dashboard else "dev", "--", "-H", "127.0.0.1"]
     print(f"Launching SOC Dashboard ({'prod' if prod_dashboard else 'dev'}) in {dashboard_dir}...")

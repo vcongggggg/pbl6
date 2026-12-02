@@ -4,6 +4,7 @@ import datetime
 
 from fastapi.testclient import TestClient
 
+from app.core.config import get_settings
 from app.db.models import SecurityEvent
 from app.db.session import SessionLocal
 from app.services.security import derive_session_id, map_to_kill_chain_stage
@@ -76,7 +77,7 @@ def test_dashboard_sessions_api(client: TestClient):
     # Query GET /dashboard/sessions
     res = client.get(
         f"/dashboard/sessions?client_ip={test_ip}",
-        headers={"X-API-Key": "dev-admin-secret-key-change-me"},
+        headers={"X-API-Key": get_settings().admin_api_key},
     )
     assert res.status_code == 200
     data = res.json()

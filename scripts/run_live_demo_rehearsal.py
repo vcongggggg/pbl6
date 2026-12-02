@@ -74,6 +74,21 @@ def terminate_process(proc: subprocess.Popen[str] | subprocess.Popen[bytes] | No
             pass
 
 
+def _load_dotenv_if_present() -> None:
+    env_file = ROOT_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and not os.environ.get(key):
+            os.environ[key] = val
+
+
 def main() -> int:
     print("\n" + "=" * 78)
     print(" [C5] PBL6 v3.0 LIVE DEMO REHEARSAL ORCHESTRATOR")
@@ -83,20 +98,27 @@ def main() -> int:
     import shutil
     import tempfile
 
+    _load_dotenv_if_present()
+    required = ("ADMIN_API_KEY", "DASHBOARD_ADMIN_USER", "DASHBOARD_ADMIN_PASS")
+    missing = [k for k in required if not os.environ.get(k, "").strip()]
+    if missing:
+        print(
+            f"[ERROR] Missing required environment variable(s): {', '.join(missing)}. "
+            "Set them in .env or export them before running rehearsal."
+        )
+        return 1
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="pbl6_c5_rehearsal_"))
     db_file = tmp_dir / "rehearsal_waf.db"
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
-    env["ADMIN_API_KEY"] = "dev-admin-secret-key-change-me"
     env["TARGET_API_URL"] = "http://127.0.0.1:5000"
     env["WAF_MODE"] = "ACTIVE_BLOCKING"
     env["RATE_LIMIT_ENABLED"] = "true"
     env["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
     env["PORT"] = "3000"
     env["BACKEND_URL"] = "http://127.0.0.1:8000"
-    env.setdefault("DASHBOARD_ADMIN_USER", "pbl6admin")
-    env.setdefault("DASHBOARD_ADMIN_PASS", "pbl6-soc-local")
 
     procs: list[tuple[str, subprocess.Popen[Any]]] = []
 
@@ -172,7 +194,7 @@ def main() -> int:
             "--gateway-url",
             "http://127.0.0.1:8000",
             "--api-key",
-            "dev-admin-secret-key-change-me",
+            env["ADMIN_API_KEY"],
         ]
 
         res = subprocess.run(

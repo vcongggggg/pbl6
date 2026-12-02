@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hmac
 import json
 import logging
 import os
 import random
-import re
 import secrets
 import sys
 import threading
@@ -30,7 +30,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 _ATTACK_LAB_DIR = Path(__file__).resolve().parent
@@ -38,24 +38,33 @@ if str(_ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(_ATTACK_LAB_DIR))
 
 from agent.crawler import Crawler, merge_endpoint_dicts  # noqa: E402
-from agent.evasion import EvasionEngine, suggest_chain
-from agent.exploits import LogicExploitEngine
-from agent.oob import DELAY_PAYLOADS, DNSCallbackServer, OOBCallbackServer, build_dns_oob_payload, time_based_verdict
-from agent.pentest_advisor import PentestDQNAdvisor
-from agent.poc_generator import PoCGenerator
-from agent.recon import APIReconAgent
+from agent.evasion import EvasionEngine, suggest_chain  # noqa: E402
+from agent.exploits import LogicExploitEngine  # noqa: E402
+from agent.oob import (  # noqa: E402
+    DELAY_PAYLOADS,
+    DNSCallbackServer,
+    OOBCallbackServer,
+    build_dns_oob_payload,
+    time_based_verdict,
+)
+from agent.pentest_advisor import PentestDQNAdvisor  # noqa: E402
+from agent.poc_generator import PoCGenerator  # noqa: E402
+from agent.recon import APIReconAgent  # noqa: E402
 from agent.store import RunStore  # noqa: E402
-from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
-from agent.tools import (
+from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer  # noqa: E402
+from agent.tools import (  # noqa: E402
     AuthSession,
+    build_request_parts,
     confirm_exploitation,
     needs_exploitation_confirmation,
     pick_user_agent,
     probe_websocket,
     random_xff_ip,
 )
-from agent.traffic_capture import TrafficCaptureStore
-from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
+from agent.traffic_capture import TrafficCaptureStore  # noqa: E402
+from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case  # noqa: E402
+from web_ui_capture import create_capture_app  # noqa: E402
+from web_ui_html import CONSOLES_HTML as _CONSOLES_HTML  # noqa: E402
 
 logger = logging.getLogger("attack_lab.web_ui")
 
@@ -65,20 +74,23 @@ _CAPTURE_STORE = TrafficCaptureStore()
 _STEALTH_RNG = random.Random()
 _OOB_SERVER: OOBCallbackServer | None = None
 _OOB_LOCK = threading.Lock()
-# Bảng listener DNS OOB theo (host, port): 1 cổng chỉ có 1 listener UDP
-# (bind 2 lần cùng cổng sẽ làm query chỉ tới 1 socket), listener phục vụ
-# nhiều domain cùng lúc. KHÔNG stop() server đang chạy khi stream khác
-# mở — stream trước có thể đang wait_for_hit(); dọn khi process thoát.
 _DNS_OOB_SERVERS: dict[tuple[str, int], DNSCallbackServer] = {}
+_DNS_OOB_META: dict[tuple[str, int], dict[str, Any]] = {}
 _DNS_OOB_LOCK = threading.Lock()
+_DNS_OOB_IDLE_TTL_S = 120.0
+_DNS_OOB_MAX_SERVERS = 8
 
-# Phiên đăng nhập của console (RAM, không ghi đĩa/log): POST /api/auth/login
-# tạo AuthSession + cookie jar, trả về session_id; GET /api/attack/stream
-# chỉ nhận session_id, KHÔNG nhận mật khẩu/token trên URL nữa (trước đây
-# auth_pass/auth_token đi qua query string GET và lộ vào access log).
 _AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
 _AUTH_SESSIONS_LOCK = threading.Lock()
 _AUTH_SESSION_TTL_S = 3600.0
+_AUTH_SESSIONS_MAX = 64
+
+_STREAM_TOKENS: dict[str, dict[str, Any]] = {}
+_STREAM_TOKENS_LOCK = threading.Lock()
+_STREAM_TOKEN_TTL_S = 60.0
+_STREAM_TOKENS_MAX = 64
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _prune_auth_sessions() -> None:
@@ -86,26 +98,68 @@ def _prune_auth_sessions() -> None:
     with _AUTH_SESSIONS_LOCK:
         for sid in [s for s, v in _AUTH_SESSIONS.items() if now - v["created_at"] > _AUTH_SESSION_TTL_S]:
             _AUTH_SESSIONS.pop(sid, None)
+        while len(_AUTH_SESSIONS) > _AUTH_SESSIONS_MAX:
+            oldest_sid = min(_AUTH_SESSIONS.items(), key=lambda kv: kv[1]["created_at"])[0]
+            _AUTH_SESSIONS.pop(oldest_sid, None)
 
 
-def _get_dns_oob_server(domain: str, port: int) -> DNSCallbackServer:
-    """Lấy (hoặc tạo) DNS OOB listener cho (host, port).
+def _prune_dns_oob_locked(now: float) -> None:
+    for key in list(_DNS_OOB_SERVERS.keys()):
+        meta = _DNS_OOB_META.get(key) or {"refcount": 0, "last_used": 0.0}
+        if meta["refcount"] <= 0 and (
+            now - float(meta["last_used"]) > _DNS_OOB_IDLE_TTL_S or len(_DNS_OOB_SERVERS) > _DNS_OOB_MAX_SERVERS
+        ):
+            srv = _DNS_OOB_SERVERS.pop(key, None)
+            _DNS_OOB_META.pop(key, None)
+            if srv is not None:
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
 
-    Stream khác domain nhưng cùng cổng dùng chung 1 listener (đăng ký
-    domain thêm qua add_domain()); stream khác cổng có listener riêng.
-    Không bao giờ stop() listener đang chạy ở đây — stream khác có thể
-    đang wait_for_hit() trên nó; dọn dẹp khi process thoát (_stop_oob_server).
-    """
-    host = "0.0.0.0"
+
+def _acquire_dns_oob_server(domain: str, port: int, *, acquire_ref: bool = True) -> tuple[tuple[str, int], DNSCallbackServer]:
+    host = (os.getenv("RED_DNS_OOB_HOST", "127.0.0.1") or "").strip() or "127.0.0.1"
+    key = (host, port)
+    now = time.monotonic()
     with _DNS_OOB_LOCK:
-        srv = _DNS_OOB_SERVERS.get((host, port))
+        _prune_dns_oob_locked(now)
+        srv = _DNS_OOB_SERVERS.get(key)
         if srv is None or not srv.is_running:
             srv = DNSCallbackServer(host=host, port=port, domain=domain)
             srv.start()
-            _DNS_OOB_SERVERS[(host, port)] = srv
+            _DNS_OOB_SERVERS[key] = srv
+            _DNS_OOB_META[key] = {"refcount": 0, "last_used": now}
         else:
             srv.add_domain(domain)
-        return srv
+        meta = _DNS_OOB_META.setdefault(key, {"refcount": 0, "last_used": now})
+        if acquire_ref:
+            meta["refcount"] = int(meta.get("refcount", 0)) + 1
+        meta["last_used"] = now
+        return key, srv
+
+
+def _release_dns_oob_server(key: tuple[str, int]) -> None:
+    with _DNS_OOB_LOCK:
+        meta = _DNS_OOB_META.get(key)
+        if meta is None:
+            return
+        meta["refcount"] = max(0, int(meta.get("refcount", 0)) - 1)
+        meta["last_used"] = time.monotonic()
+        if meta["refcount"] <= 0:
+            srv = _DNS_OOB_SERVERS.pop(key, None)
+            _DNS_OOB_META.pop(key, None)
+            if srv is not None:
+                try:
+                    srv.stop()
+                except Exception:
+                    pass
+
+
+def _get_dns_oob_server(domain: str, port: int) -> DNSCallbackServer:
+    """Lấy (hoặc tạo) DNS OOB listener cho (host, port)."""
+    _, srv = _acquire_dns_oob_server(domain, port, acquire_ref=False)
+    return srv
 
 
 def _stop_oob_server() -> None:
@@ -125,6 +179,7 @@ def _stop_oob_server() -> None:
             except Exception:
                 pass
         _DNS_OOB_SERVERS.clear()
+        _DNS_OOB_META.clear()
 
 
 atexit.register(_stop_oob_server)
@@ -137,11 +192,69 @@ def _next_stealth_headers(rotate_ua: bool, xff_rotate: bool) -> dict[str, str]:
         headers["X-Forwarded-For"] = random_xff_ip(_STEALTH_RNG)
     return headers
 
+
 DEFAULT_TARGET_URL = os.getenv("RED_TARGET_URL", "http://127.0.0.1:8000")
 RED_HOST = os.getenv("RED_WEB_HOST", "127.0.0.1")
 RED_PORT = int(os.getenv("RED_WEB_PORT", "8080"))
 RED_PROXY_PORT = int(os.getenv("RED_PROXY_PORT", "8081"))
 _CAPTURE_TARGET: str = DEFAULT_TARGET_URL.rstrip("/")
+
+
+def _extract_provided_red_key(request: Request) -> str:
+    header_key = (request.headers.get("x-red-api-key") or "").strip()
+    if header_key:
+        return header_key
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def _check_csrf(request: Request) -> None:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Cross-site request blocked.")
+    host = (request.headers.get("host") or "").strip().lower()
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        origin_netloc = urllib.parse.urlsplit(origin).netloc.lower()
+        if not origin_netloc or (host and origin_netloc != host):
+            raise HTTPException(status_code=403, detail="Cross-origin request blocked.")
+        return
+    referer = (request.headers.get("referer") or "").strip()
+    if referer and host:
+        ref_netloc = urllib.parse.urlsplit(referer).netloc.lower()
+        if ref_netloc and ref_netloc != host:
+            raise HTTPException(status_code=403, detail="Cross-origin referer blocked.")
+
+
+def _check_red_api_access(
+    request: Request,
+    *,
+    check_csrf: bool = True,
+    valid_stream_token: bool = False,
+) -> None:
+    bind_host = (os.getenv("RED_WEB_HOST", RED_HOST) or "").strip().lower()
+    configured_key = (os.getenv("RED_API_KEY", "") or "").strip()
+    if bind_host not in _LOOPBACK_HOSTS and not configured_key:
+        raise HTTPException(
+            status_code=500,
+            detail="RED_API_KEY must be set when binding attack-lab console to a non-loopback host.",
+        )
+    if configured_key and not valid_stream_token:
+        provided = _extract_provided_red_key(request)
+        if not provided or not hmac.compare_digest(provided, configured_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Red-API-Key.")
+    if check_csrf:
+        _check_csrf(request)
+
+
+def _prune_stream_tokens_locked(now: float) -> None:
+    for tok in [t for t, v in _STREAM_TOKENS.items() if now - float(v["created_at"]) > _STREAM_TOKEN_TTL_S]:
+        _STREAM_TOKENS.pop(tok, None)
+    while len(_STREAM_TOKENS) > _STREAM_TOKENS_MAX:
+        oldest_tok = min(_STREAM_TOKENS.items(), key=lambda kv: kv[1]["created_at"])[0]
+        _STREAM_TOKENS.pop(oldest_tok, None)
 
 
 class ReconRequest(BaseModel):
@@ -245,73 +358,8 @@ def _build_http_request_parts(
     case: dict[str, Any],
     payload_value: str,
 ) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, str | None, dict[str, str] | None]:
-    """Build URL, query params, JSON body, form body, files, raw content và headers cho một case.
-
-    request_type "multipart" (file upload): files={param: (tên file, nội dung
-    file, content-type)}, form_data mang các field còn lại.
-    request_type "multipart-form": multipart tổng quát (không phải upload
-    file) — payload là giá trị 1 field thường, files={param: (None, payload)}
-    ép httpx dùng multipart/form-data.
-    request_type "xml": content là toàn bộ body XML thô + header
-    Content-Type: application/xml (payload không đóng gói JSON).
-    request_type "graphql": json_data={"query": payload} (+ "variables" từ
-    extra_fields nếu có) — payload là toàn bộ câu query GraphQL.
-    """
-    endpoint = str(case.get("endpoint") or "/")
-    method = str(case.get("method") or "GET").upper()
-    param_name = str(case.get("param_name") or "")
-    request_type = str(case.get("request_type") or "query").lower()
-    extra_fields = dict(case.get("extra_fields") or {})
-
-    target_path = "/" + endpoint.lstrip("/")
-    params: dict[str, Any] | None = None
-    json_data: dict[str, Any] | None = None
-    form_data: dict[str, Any] | None = None
-    files: dict[str, Any] | None = None
-    content: str | None = None
-    headers: dict[str, str] | None = None
-
-    if request_type == "multipart":
-        content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
-        content_type = case.get("upload_content_type") or "application/octet-stream"
-        if param_name:
-            files = {param_name: (str(payload_value), content_multipart, content_type)}
-        form_data = dict(extra_fields) if extra_fields else None
-    elif request_type == "multipart-form":
-        form_data = dict(extra_fields) if extra_fields else None
-        if param_name:
-            files = {param_name: (None, str(payload_value))}
-    elif request_type == "xml":
-        content = str(payload_value)
-        headers = {"Content-Type": "application/xml"}
-    elif request_type == "graphql":
-        json_data = {"query": str(payload_value)}
-        if extra_fields:
-            json_data["variables"] = dict(extra_fields)
-    elif request_type == "path":
-        placeholder = f"{{{param_name}}}" if param_name else ""
-        if placeholder and placeholder in target_path:
-            target_path = target_path.replace(placeholder, urllib.parse.quote(str(payload_value), safe=""))
-        elif "{" in target_path and "}" in target_path:
-            target_path = re.sub(r"\{[^}]+\}", urllib.parse.quote(str(payload_value), safe=""), target_path)
-        if extra_fields:
-            json_data = extra_fields
-    elif request_type == "form" and method in ("POST", "PUT", "PATCH", "DELETE"):
-        form_data = dict(extra_fields)
-        if param_name:
-            form_data[param_name] = payload_value
-    elif request_type == "json" and method in ("POST", "PUT", "PATCH", "DELETE"):
-        json_data = dict(extra_fields)
-        if param_name:
-            json_data[param_name] = payload_value
-    else:
-        params = dict(extra_fields)
-        if param_name:
-            params[param_name] = payload_value
-        if not params:
-            params = None
-
-    return method, f"{base_url}{target_path}", params, json_data, form_data, files, content, headers
+    """Build HTTP request components via the shared ``agent.tools.build_request_parts`` helper."""
+    return build_request_parts(case, payload_value, base_url=base_url)
 
 
 def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None, login_cookies: Any = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -400,7 +448,8 @@ async def index() -> HTMLResponse:
 
 
 @app.get("/api/status")
-async def status() -> dict[str, Any]:
+async def status(request: Request) -> dict[str, Any]:
+    _check_red_api_access(request, check_csrf=False)
     return {
         "service": "red-team-console",
         "mode": "strict_black_box",
@@ -424,13 +473,9 @@ class AuthLoginRequest(BaseModel):
 
 
 @app.post("/api/auth/login")
-async def auth_login(req: AuthLoginRequest) -> dict[str, Any]:
-    """Đăng nhập 1 lần, lưu phiên trong RAM, trả về session_id.
-
-    Mật khẩu/token chỉ đi trong body POST (không qua URL, không vào log).
-    Stream sau đó dùng ?auth_session_id=<id> thay cho auth_user/auth_pass.
-    Phiên hết hạn sau 1 giờ (TTL) hoặc khi console restart.
-    """
+async def auth_login(req: AuthLoginRequest, request: Request) -> dict[str, Any]:
+    """Đăng nhập 1 lần, lưu phiên trong RAM, trả về session_id."""
+    _check_red_api_access(request)
     target = validate_http_url(req.target_url)
     auth_session = AuthSession(
         base_url=target,
@@ -449,6 +494,9 @@ async def auth_login(req: AuthLoginRequest) -> dict[str, Any]:
     _prune_auth_sessions()
     session_id = secrets.token_hex(16)
     with _AUTH_SESSIONS_LOCK:
+        while len(_AUTH_SESSIONS) >= _AUTH_SESSIONS_MAX:
+            oldest_sid = min(_AUTH_SESSIONS.items(), key=lambda kv: kv[1]["created_at"])[0]
+            _AUTH_SESSIONS.pop(oldest_sid, None)
         _AUTH_SESSIONS[session_id] = {
             "auth": auth_session,
             "cookies": login_cookies,
@@ -460,14 +508,18 @@ async def auth_login(req: AuthLoginRequest) -> dict[str, Any]:
 
 
 @app.get("/api/runs")
-async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+async def list_runs(request: Request, limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
     """Lịch sử campaign run đã lưu (RunStore SQLite, mới nhất trước)."""
+    _check_red_api_access(request, check_csrf=False)
+    store: RunStore | None = None
     try:
         store = RunStore()
         runs = store.list_runs(limit=limit)
-        store.close()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Không đọc được runs.db: {exc}") from exc
+    finally:
+        if store is not None:
+            store.close()
     return {"count": len(runs), "runs": runs}
 
 
@@ -477,24 +529,19 @@ class WsProbeRequest(BaseModel):
 
 
 @app.post("/api/ws/probe")
-async def ws_probe(req: WsProbeRequest) -> dict[str, Any]:
-    """Probe WebSocket tối thiểu: bắt tay, gửi payload, đọc 1 phản hồi.
-
-    Đây là điểm vào đơn lẻ cho WS (nút WS Probe trên UI). Campaign chưa
-    fuzz WS endpoint: recon chưa phát hiện ws:// nên chưa có case WS nào
-    trong campaign — nối campaign-level WS là việc sau.
-    """
+async def ws_probe(req: WsProbeRequest, request: Request) -> dict[str, Any]:
+    """Probe WebSocket tối thiểu: bắt tay, gửi payload, đọc 1 phản hồi."""
+    _check_red_api_access(request)
     if not req.ws_url.startswith(("ws://", "wss://")):
         raise HTTPException(status_code=400, detail="ws_url phải bắt đầu bằng ws:// hoặc wss://.")
     return await probe_websocket(req.ws_url, req.payload)
 
 
 @app.post("/api/recon")
-async def run_recon(req: ReconRequest) -> dict[str, Any]:
+async def run_recon(req: ReconRequest, request: Request) -> dict[str, Any]:
+    _check_red_api_access(request)
     target = validate_http_url(req.target_url)
     spec = validate_http_url(req.spec_url) if req.spec_url and req.spec_url.strip() else None
-    # Giải mã phiên đăng nhập giống /api/attack/stream: crawl trong recon
-    # dùng chung AuthSession + cookie jar, khỏi chạy ẩn danh.
     auth_session: AuthSession | None = None
     login_cookies: Any = None
     if req.auth_session_id:
@@ -512,8 +559,9 @@ async def run_recon(req: ReconRequest) -> dict[str, Any]:
 
 
 @app.get("/api/capture/list")
-async def capture_list() -> dict[str, Any]:
-    items = _CAPTURE_STORE.list_entries()
+async def capture_list(request: Request) -> dict[str, Any]:
+    _check_red_api_access(request, check_csrf=False)
+    items = _CAPTURE_STORE.list_entries(redact_secrets=True)
     return {
         "proxy_url": f"http://{RED_HOST}:{RED_PROXY_PORT}",
         "target_url": _CAPTURE_TARGET,
@@ -523,20 +571,23 @@ async def capture_list() -> dict[str, Any]:
 
 
 @app.post("/api/capture/target")
-async def capture_set_target(req: CaptureTargetRequest) -> dict[str, str]:
+async def capture_set_target(req: CaptureTargetRequest, request: Request) -> dict[str, str]:
+    _check_red_api_access(request)
     global _CAPTURE_TARGET
     _CAPTURE_TARGET = validate_http_url(req.target_url)
     return {"target_url": _CAPTURE_TARGET}
 
 
 @app.post("/api/capture/clear")
-async def capture_clear() -> dict[str, Any]:
+async def capture_clear(request: Request) -> dict[str, Any]:
+    _check_red_api_access(request)
     _CAPTURE_STORE.clear()
     return {"status": "ok", "count": 0}
 
 
 @app.post("/api/capture/import-har")
 async def capture_import_har(request: Request) -> dict[str, Any]:
+    _check_red_api_access(request)
     try:
         payload = await request.json()
     except Exception as exc:
@@ -548,98 +599,58 @@ async def capture_import_har(request: Request) -> dict[str, Any]:
         imported = _CAPTURE_STORE.import_har(payload, target_origin=target_origin)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    items = _CAPTURE_STORE.list_entries()
+    items = _CAPTURE_STORE.list_entries(redact_secrets=True)
     return {"imported": imported, "count": len(items), "items": items}
 
 
-capture_app = FastAPI(
-    title="Red Team Intercepting Proxy",
-    description="Burp/ZAP-style local intercepting proxy capturing real browser requests for replay fuzzing.",
-    version="1.0.0",
+capture_app = create_capture_app(
+    capture_store=_CAPTURE_STORE,
+    get_target=lambda: _CAPTURE_TARGET,
+    auth_check=lambda req: _check_red_api_access(req, check_csrf=False),
+    httpx_client_factory=lambda **kw: httpx.AsyncClient(**kw),
 )
 
-_SKIP_REQ_HEADERS = {"host", "content-length", "accept-encoding", "connection", "keep-alive"}
-_SKIP_RESP_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+
+class AttackTokenRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+    spec_url: str | None = Field(default=None, max_length=512)
+    strategy: str = Field(default="dqn", pattern="^(dqn|random|static)$")
+    campaign: str = Field(default="all", max_length=32)
+    source: str = Field(default="auto", pattern="^(auto|captured)$")
+    max_attempts: int = Field(default=3, ge=1, le=6)
+    max_cases: int = Field(default=10, ge=1, le=30)
+    delay_ms: int = Field(default=0, ge=0, le=2000)
+    chain: str = Field(default="auto", pattern="^(auto|off)$")
+    rotate_ua: bool = Field(default=False)
+    jitter_ms: int = Field(default=0, ge=0, le=2000)
+    xff_rotate: bool = Field(default=False)
+    blind: bool = Field(default=False)
+    oob: bool = Field(default=False)
+    oob_dns_domain: str | None = Field(default=None, max_length=253)
+    oob_dns_port: int = Field(default=53, ge=1, le=65535)
+    payload_variants: int = Field(default=1, ge=1, le=5)
+    crawl: bool = Field(default=False)
+    retries: int = Field(default=1, ge=0, le=3)
+    concurrency: int = Field(default=1, ge=1, le=10)
+    auth_session_id: str | None = Field(default=None, max_length=64)
 
 
-@capture_app.api_route(
-    "/{full_path:path}",
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-)
-async def intercept_proxy(full_path: str, request: Request) -> Response:
-    norm_path = "/" + full_path.lstrip("/")
-    query_str = request.url.query
-    upstream_url = f"{_CAPTURE_TARGET}{norm_path}" + (f"?{query_str}" if query_str else "")
-
-    body_bytes = await request.body()
-    fwd_headers = {
-        k: v for k, v in request.headers.items() if k.lower() not in _SKIP_REQ_HEADERS
-    }
-
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
-        follow_redirects=False,
-    ) as client:
-        try:
-            upstream_resp = await client.request(
-                method=request.method,
-                url=upstream_url,
-                headers=fwd_headers,
-                content=body_bytes,
-            )
-        except Exception as exc:
-            return HTMLResponse(
-                f"<h3>Intercepting Proxy Error</h3><p>Cannot reach {upstream_url}: {exc}</p>",
-                status_code=502,
-            )
-
-    req_type = "query"
-    body_fields: dict[str, Any] = {}
-    ctype = request.headers.get("content-type", "").lower()
-    if body_bytes:
-        if "application/json" in ctype:
-            try:
-                parsed_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
-                if isinstance(parsed_json, dict):
-                    req_type = "json"
-                    body_fields = parsed_json
-            except Exception:
-                pass
-        elif "application/x-www-form-urlencoded" in ctype:
-            req_type = "form"
-            for k, vals in urllib.parse.parse_qs(
-                body_bytes.decode("utf-8", errors="replace"),
-                keep_blank_values=True,
-            ).items():
-                body_fields[k] = vals[0] if vals else ""
-
-    _CAPTURE_STORE.record(
-        method=request.method,
-        path=norm_path,
-        query_params=dict(request.query_params),
-        request_type=req_type,
-        body_fields=body_fields,
-        headers=dict(request.headers),
-        status_code=upstream_resp.status_code,
-        source="proxy",
-    )
-
-    resp_headers: list[tuple[str, str]] = []
-    for k, v in upstream_resp.headers.multi_items():
-        lk = k.lower()
-        if lk in _SKIP_RESP_HEADERS:
-            continue
-        if lk == "location" and v.startswith(_CAPTURE_TARGET):
-            v = v[len(_CAPTURE_TARGET):] or "/"
-        resp_headers.append((k, v))
-
-    proxy_resp = Response(
-        content=upstream_resp.content,
-        status_code=upstream_resp.status_code,
-    )
-    for k, v in resp_headers:
-        proxy_resp.headers.append(k, v)
-    return proxy_resp
+@app.post("/api/attack/token")
+async def create_attack_stream_token(req: AttackTokenRequest, request: Request) -> dict[str, Any]:
+    """Mint a short-lived single-use SSE stream token so EventSource needs no URL API key."""
+    _check_red_api_access(request)
+    validate_http_url(req.target_url)
+    if req.spec_url and req.spec_url.strip():
+        validate_http_url(req.spec_url)
+    token = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _STREAM_TOKENS_LOCK:
+        _prune_stream_tokens_locked(now)
+        while len(_STREAM_TOKENS) >= _STREAM_TOKENS_MAX:
+            oldest_tok = min(_STREAM_TOKENS.items(), key=lambda kv: kv[1]["created_at"])[0]
+            _STREAM_TOKENS.pop(oldest_tok, None)
+        _STREAM_TOKENS[token] = {"params": req.model_dump(), "created_at": now}
+    return {"stream_token": token, "expires_in": int(_STREAM_TOKEN_TTL_S)}
 
 
 def _order_cases_with_planner(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -655,7 +666,9 @@ def _order_cases_with_planner(cases: list[dict[str, Any]]) -> list[dict[str, Any
 
 @app.get("/api/attack/stream")
 async def attack_stream(
-    target_url: str = Query(..., min_length=1, max_length=512),
+    request: Request,
+    stream_token: str | None = Query(default=None, max_length=64),
+    target_url: str | None = Query(default=None, min_length=1, max_length=512),
     spec_url: str | None = Query(default=None, max_length=512),
     strategy: str = Query(default="dqn", pattern="^(dqn|random|static)$"),
     campaign: str = Query(default="all", max_length=32),
@@ -675,11 +688,43 @@ async def attack_stream(
     crawl: bool = Query(default=False),
     retries: int = Query(default=1, ge=0, le=3),
     concurrency: int = Query(default=1, ge=1, le=10),
-    # Phiên đăng nhập tạo trước bằng POST /api/auth/login (trả session_id).
-    # KHÔNG nhận auth_user/auth_pass/auth_token trên URL nữa: secret qua
-    # query string sẽ lộ vào uvicorn access log + lịch sử trình duyệt.
     auth_session_id: str | None = Query(default=None, max_length=64),
 ) -> StreamingResponse:
+    tok_entry: dict[str, Any] | None = None
+    if stream_token is not None:
+        with _STREAM_TOKENS_LOCK:
+            _prune_stream_tokens_locked(time.monotonic())
+            tok_entry = _STREAM_TOKENS.pop(stream_token, None)
+        _check_red_api_access(request, valid_stream_token=tok_entry is not None)
+        if tok_entry is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired stream_token.")
+        p = tok_entry["params"]
+        target_url = p["target_url"]
+        spec_url = p.get("spec_url")
+        strategy = p.get("strategy", "dqn")
+        campaign = p.get("campaign", "all")
+        source = p.get("source", "auto")
+        max_attempts = int(p.get("max_attempts", 3))
+        max_cases = int(p.get("max_cases", 10))
+        delay_ms = int(p.get("delay_ms", 0))
+        chain = p.get("chain", "auto")
+        rotate_ua = bool(p.get("rotate_ua", False))
+        jitter_ms = int(p.get("jitter_ms", 0))
+        xff_rotate = bool(p.get("xff_rotate", False))
+        blind = bool(p.get("blind", False))
+        oob = bool(p.get("oob", False))
+        oob_dns_domain = p.get("oob_dns_domain")
+        oob_dns_port = int(p.get("oob_dns_port", 53))
+        payload_variants = int(p.get("payload_variants", 1))
+        crawl = bool(p.get("crawl", False))
+        retries = int(p.get("retries", 1))
+        concurrency = int(p.get("concurrency", 1))
+        auth_session_id = p.get("auth_session_id")
+    else:
+        _check_red_api_access(request, valid_stream_token=False)
+        if not target_url:
+            raise HTTPException(status_code=422, detail="target_url or stream_token is required.")
+
     target = validate_http_url(target_url)
     spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
     effective_attempts = 1 if strategy == "static" else max_attempts
@@ -702,7 +747,8 @@ async def attack_stream(
         auth_ok = bool(_sess.get("logged_in"))
 
     async def event_gen():
-        _ADVISOR.reset_session_bias()
+        stream_bias: dict[str, float] = {}
+        advisor_lock = asyncio.Lock()
         if source == "captured":
             captured_cases = _CAPTURE_STORE.to_test_cases(target, campaign=campaign)
             if captured_cases:
@@ -860,12 +906,16 @@ async def attack_stream(
                 consecutive_blocks = 0
                 chain_attempted = False
 
+                def _build_case_headers() -> dict[str, str]:
+                    hdrs = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
+                    for hk, hv in (case.get("replay_headers") or {}).items():
+                        hdrs[str(hk)] = str(hv)
+                    return hdrs
+
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
                 b_method, b_url, b_params, b_json, b_form, b_files, b_content, b_theaders = _build_http_request_parts(target, case, benign_val)
-                b_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
-                for hk, hv in (case.get("replay_headers") or {}).items():
-                    b_headers[str(hk)] = str(hv)
+                b_headers = _build_case_headers()
                 baseline_obs: dict[str, Any] = {"status_code": 0, "length": 0, "body_low": "", "json_keys": set()}
                 try:
                     b_resp = await _request_with_auth_retry(
@@ -940,7 +990,10 @@ async def attack_stream(
                                     tried_action_ids=tried_action_ids,
                                     available_actions=valid_specs,
                                 )
-                                best_spec, q_ranking = _ADVISOR.recommend(state, valid_specs, top_k=5)
+                                async with advisor_lock:
+                                    best_spec, q_ranking = _ADVISOR.recommend(
+                                        state, valid_specs, top_k=5, session_bias=stream_bias
+                                    )
                                 current_action = best_spec.action_id
                                 tried_action_ids.add(best_spec.action_id)
                                 if best_spec.transformation in avail_techs:
@@ -1013,28 +1066,15 @@ async def attack_stream(
                         verdict = "EXPLOITED" if confirmed else "PASSED_WAF"
                     if strategy == "dqn" and attempt > 1:
                         if 200 <= status_code < 300:
-                            _ADVISOR.record_feedback(current_action, 0.5)
+                            async with advisor_lock:
+                                _ADVISOR.record_feedback(current_action, 0.5, session_bias=stream_bias)
                         elif status_code in (403, 429):
-                            _ADVISOR.record_feedback(current_action, -0.25)
+                            async with advisor_lock:
+                                _ADVISOR.record_feedback(current_action, -0.25, session_bias=stream_bias)
 
-                    totals["sent"] += 1
-                    totals["latencies"].append(latency_ms)
-                    if verdict == "EXPLOITED":
-                        totals["exploited"] += 1
-                        totals["bypassed"] += 1
-                    elif verdict == "BYPASSED_REDACTED":
-                        totals["bypassed"] += 1
-                    elif verdict == "PASSED_WAF":
-                        totals["passed_waf"] += 1
-                    elif verdict == "BLOCKED":
-                        totals["blocked"] += 1
+                    if verdict == "BLOCKED":
                         consecutive_blocks += 1
-                    elif verdict == "RATE_LIMITED":
-                        totals["rate_limited"] += 1
-                    else:
-                        totals["other"] += 1
 
-                    avg_lat = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
                     poc_curl = None
                     if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF"):
                         try:
@@ -1068,16 +1108,7 @@ async def attack_stream(
                         "body_preview": body_text[:400],
                         "q_ranking": q_ranking,
                         "poc_curl": poc_curl,
-                        "summary": {
-                            "sent": totals["sent"],
-                            "exploited": totals["exploited"],
-                            "passed_waf": totals["passed_waf"],
-                            "bypassed": totals["bypassed"],
-                            "blocked": totals["blocked"],
-                            "rate_limited": totals["rate_limited"],
-                            "other": totals["other"],
-                            "avg_latency_ms": avg_lat,
-                        },
+                        "summary": {},
                     }
                     yield ("probe", probe_event)
 
@@ -1095,9 +1126,8 @@ async def attack_stream(
                         for _ in range(2):
                             b_m, b_u, b_p, b_j, b_f, b_files, b_content, b_theaders = _build_http_request_parts(target, case, benign_payload)
                             tb0 = time.perf_counter()
-                            await client.request(
-                                method=b_m, url=b_u, params=b_p, json=b_j, data=b_f, files=b_files, content=b_content,
-                                headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(b_theaders or {})},
+                            await _request_with_auth_retry(
+                                b_m, b_u, b_p, b_j, b_f, _build_case_headers(), b_files, b_content, b_theaders
                             )
                             baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
                         baseline_samples.sort()
@@ -1109,9 +1139,8 @@ async def attack_stream(
                             probe_payload = template.format(delay=int(delay_s))
                             p_m, p_u, p_p, p_j, p_f, p_files, p_content, p_theaders = _build_http_request_parts(target, case, probe_payload)
                             tp0 = time.perf_counter()
-                            await client.request(
-                                method=p_m, url=p_u, params=p_p, json=p_j, data=p_f, files=p_files, content=p_content,
-                                headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(p_theaders or {})},
+                            await _request_with_auth_retry(
+                                p_m, p_u, p_p, p_j, p_f, _build_case_headers(), p_files, p_content, p_theaders
                             )
                             probe_ms = (time.perf_counter() - tp0) * 1000.0
                             verdict_b = time_based_verdict(baseline_ms, probe_ms, delay_s)
@@ -1138,9 +1167,6 @@ async def attack_stream(
                 if oob and not case_bypassed and family.upper() == "SSRF":
                     try:
                         global _OOB_SERVER
-                        # Giữ tham chiếu local trong lock: stream khác đổi
-                        # server giữa chừng (stop + tạo mới) không được đá
-                        # chết socket/callback của stream này.
                         with _OOB_LOCK:
                             if _OOB_SERVER is None:
                                 _OOB_SERVER = OOBCallbackServer()
@@ -1149,9 +1175,8 @@ async def attack_stream(
                         token = oob_srv.new_token("ssrf")
                         callback = oob_srv.callback_url(token)
                         o_m, o_u, o_p, o_j, o_f, o_files, o_content, o_theaders = _build_http_request_parts(target, case, callback)
-                        await client.request(
-                            method=o_m, url=o_u, params=o_p, json=o_j, data=o_f, files=o_files, content=o_content,
-                            headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(o_theaders or {})},
+                        await _request_with_auth_retry(
+                            o_m, o_u, o_p, o_j, o_f, _build_case_headers(), o_files, o_content, o_theaders
                         )
                         hits = await asyncio.to_thread(oob_srv.wait_for_hit, token, 5.0)
                         yield ("oob",
@@ -1170,19 +1195,16 @@ async def attack_stream(
                 # DNS OOB (SSRF/XXE): probe bằng tên miền <token>.<domain>;
                 # cần NS trỏ về listener, nếu không thì không hit được.
                 if oob_dns_domain and not case_bypassed and family.upper() in ("SSRF", "XXE"):
+                    dns_key: tuple[str, int] | None = None
                     try:
-                        # Listener dùng chung theo (host, port): stream B mở
-                        # domain/port khác không được stop() server của
-                        # stream A đang wait_for_hit() (race cũ ở đây).
                         dns_domain = oob_dns_domain.strip().lower()
-                        dns_srv = _get_dns_oob_server(dns_domain, oob_dns_port)
+                        dns_key, dns_srv = _acquire_dns_oob_server(dns_domain, oob_dns_port, acquire_ref=True)
                         dns_token = dns_srv.new_token(family.lower())
                         dns_name = dns_srv.dns_name(dns_token, dns_domain)
                         dns_payload = build_dns_oob_payload(family, dns_name)
                         d_m, d_u, d_p, d_j, d_f, d_files, d_content, d_theaders = _build_http_request_parts(target, case, dns_payload)
-                        await client.request(
-                            method=d_m, url=d_u, params=d_p, json=d_j, data=d_f, files=d_files, content=d_content,
-                            headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(d_theaders or {})},
+                        await _request_with_auth_retry(
+                            d_m, d_u, d_p, d_j, d_f, _build_case_headers(), d_files, d_content, d_theaders
                         )
                         dns_hits = await asyncio.to_thread(dns_srv.wait_for_hit, dns_token, 5.0)
                         yield ("dns_oob",
@@ -1197,14 +1219,48 @@ async def attack_stream(
                         )
                     except Exception as exc:
                         logger.debug("DNS OOB check failed for case %s: %s", idx_case + 1, exc)
+                    finally:
+                        if dns_key is not None:
+                            _release_dns_oob_server(dns_key)
 
-            # Dispatch cac case: concurrency=1 chay tuan tu nhu truoc (stream
-            # tung probe ngay khi xong); concurrency>1 chay song song qua
-            # semaphore, emit SSE cua tung case khi case do xong (as_completed).
+            def _stamp_event(ev_name: str, ev_data: dict[str, Any]) -> dict[str, Any]:
+                if ev_name == "probe":
+                    totals["sent"] += 1
+                    totals["latencies"].append(float(ev_data.get("latency_ms") or 0.0))
+                    v = ev_data.get("verdict")
+                    if v == "EXPLOITED":
+                        totals["exploited"] += 1
+                        totals["bypassed"] += 1
+                    elif v == "BYPASSED_REDACTED":
+                        totals["bypassed"] += 1
+                    elif v == "PASSED_WAF":
+                        totals["passed_waf"] += 1
+                    elif v == "BLOCKED":
+                        totals["blocked"] += 1
+                    elif v == "RATE_LIMITED":
+                        totals["rate_limited"] += 1
+                    else:
+                        totals["other"] += 1
+                    avg_lat = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
+                    ev_data["summary"] = {
+                        "sent": totals["sent"],
+                        "exploited": totals["exploited"],
+                        "passed_waf": totals["passed_waf"],
+                        "bypassed": totals["bypassed"],
+                        "blocked": totals["blocked"],
+                        "rate_limited": totals["rate_limited"],
+                        "other": totals["other"],
+                        "avg_latency_ms": avg_lat,
+                    }
+                return ev_data
+
+            # Dispatch cac case: concurrency=1 chay tuan tu nhu truoc;
+            # concurrency>1 chay song song qua semaphore và stamp summary tai
+            # thoi diem yield SSE de KPI luon don dieu (A-26).
             if concurrency <= 1:
                 for idx_case, case in enumerate(selected_cases):
                     async for ev_name, ev_data in _run_one_case(idx_case, case, totals, round_counter):
-                        yield _sse_frame(ev_name, ev_data)
+                        yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
             else:
                 sem = asyncio.Semaphore(concurrency)
 
@@ -1215,7 +1271,7 @@ async def attack_stream(
                 _tasks = [asyncio.create_task(_run_guarded(i, c)) for i, c in enumerate(selected_cases)]
                 for _finished in asyncio.as_completed(_tasks):
                     for ev_name, ev_data in await _finished:
-                        yield _sse_frame(ev_name, ev_data)
+                        yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
         yield _sse_frame(
             "done",
             {
@@ -1256,12 +1312,9 @@ class LogicRunRequest(BaseModel):
 
 
 @app.post("/api/logic/run")
-async def run_logic(req: LogicRunRequest) -> dict[str, Any]:
-    """Chạy bộ kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment).
-
-    Không còn giới hạn host: chạy trên mọi target người vận hành nhập (chỉ
-    kiểm thử hệ thống mình có quyền). Trả về report có từng variant + finding.
-    """
+async def run_logic(req: LogicRunRequest, request: Request) -> dict[str, Any]:
+    """Chạy bộ kiểm thử logic & nghiệp vụ (JWT/CSRF/Race/Price/Mass-assignment)."""
+    _check_red_api_access(request)
     target = validate_http_url(req.target_url)
     engine = LogicExploitEngine(base_url=target, timeout=6.0, proxy_prefix=req.proxy_prefix)
     report = await engine.run_logic_suite(
@@ -1271,750 +1324,6 @@ async def run_logic(req: LogicRunRequest) -> dict[str, Any]:
         concurrency=req.concurrency,
     )
     return report
-
-
-_CONSOLES_HTML = """<!doctype html>
-<html lang="vi">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Red Team Black-Box Pentest Console</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      background: #090b10; color: #e2e8f0; height: 100vh; display: flex; flex-direction: column;
-    }
-    header {
-      padding: 12px 18px; background: #111520; border-bottom: 1px solid #232a3b;
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: #fb7185; font-size: 14px; }
-    .pill { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: #1e1b2e; color: #fda4af; border: 1px solid #881337; }
-    .controls {
-      padding: 12px 18px; background: #0f131d; border-bottom: 1px solid #1e2433;
-      display: grid; grid-template-columns: 1.8fr 1.4fr 1fr 0.9fr 0.55fr 0.65fr auto auto auto; gap: 8px; align-items: end;
-    }
-    label { display: block; font-size: 10px; color: #94a3b8; margin-bottom: 4px; text-transform: uppercase; }
-    input, select {
-      width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid #2d3748;
-      background: #07090e; color: #f8fafc; font-family: inherit; font-size: 12px;
-    }
-    button {
-      padding: 8px 14px; border-radius: 6px; border: 1px solid transparent; cursor: pointer;
-      font-family: inherit; font-size: 12px; font-weight: 700;
-    }
-    .btn-recon { background: #1e293b; color: #38bdf8; border-color: #0369a1; }
-    .btn-attack { background: #9f1239; color: #fff; border-color: #fb7185; }
-    .btn-stop { background: #334155; color: #cbd5e1; }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .capture-bar {
-      padding: 8px 18px; background: #0c101a; border-bottom: 1px solid #1e2433;
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; flex-wrap: wrap;
-    }
-    .capture-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .btn-sm { padding: 5px 10px; font-size: 11px; border-radius: 5px; }
-    .kpis {
-      display: flex; gap: 10px; padding: 10px 18px; background: #0b0e16; border-bottom: 1px solid #1e2433; font-size: 12px;
-    }
-    .kpi { padding: 5px 10px; background: #131826; border: 1px solid #242c40; border-radius: 6px; }
-    main { flex: 1; display: grid; grid-template-columns: 1.8fr 1fr; gap: 12px; padding: 12px 18px; min-height: 0; }
-    .panel {
-      background: #0f131d; border: 1px solid #1f2637; border-radius: 8px; display: flex; flex-direction: column; min-height: 0;
-    }
-    .panel-title {
-      padding: 9px 12px; border-bottom: 1px solid #1f2637; font-size: 11px; font-weight: 700; color: #cbd5e1;
-      display: flex; justify-content: space-between;
-    }
-    .scroll { flex: 1; overflow: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 11px; }
-    th, td { padding: 7px 9px; border-bottom: 1px solid #1a2030; text-align: left; vertical-align: top; }
-    th { position: sticky; top: 0; background: #131826; color: #94a3b8; font-size: 10px; text-transform: uppercase; }
-    tr:hover { background: #161c2c; cursor: pointer; }
-    .v-EXPLOITED, .v-BYPASSED_REDACTED, .v-BYPASSED { color: #34d399; font-weight: 700; }
-    .v-PASSED_WAF { color: #38bdf8; font-weight: 700; }
-    .v-BLOCKED { color: #fb7185; font-weight: 700; }
-    .v-RATE_LIMITED { color: #fbbf24; font-weight: 700; }
-    .v-REJECTED, .v-NOT_FOUND, .v-SERVER_ERROR, .v-NETWORK_ERROR { color: #94a3b8; }
-    .detail-box { padding: 12px; font-size: 11px; space-y: 8px; }
-    pre {
-      background: #07090e; border: 1px solid #1e2433; border-radius: 6px; padding: 8px;
-      white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 180px; overflow: auto;
-    }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="brand">
-      <span>RED TEAM // BLACK-BOX PENTEST CONSOLE</span>
-      <span class="pill">Blind Attacker View (HTTP Only)</span>
-    </div>
-    <div id="advisor-status" style="font-size:11px;color:#94a3b8">Checking DQN model...</div>
-  </header>
-
-  <section class="controls">
-    <div>
-      <label>Target URL (HTTP Endpoint / Proxy)</label>
-      <input id="target_url" value="__DEFAULT_TARGET__" placeholder="http://127.0.0.1:8000" />
-    </div>
-    <div>
-      <label>OpenAPI Spec URL (Optional)</label>
-      <input id="spec_url" placeholder="Auto-detect /swagger/v1/swagger.json" />
-    </div>
-    <div>
-      <label>Strategy</label>
-      <select id="strategy">
-        <option value="dqn">Dueling-DQN (74-D)</option>
-        <option value="random">Random Mutator</option>
-        <option value="static">Static Replay</option>
-      </select>
-    </div>
-    <div>
-      <label>Campaign</label>
-      <select id="campaign">
-        <option value="all">All OWASP</option>
-        <option value="sqli">SQLi</option>
-        <option value="xss">XSS</option>
-        <option value="traversal">Path Traversal</option>
-        <option value="cmd">Command Injection</option>
-        <option value="ssrf">SSRF</option>
-        <option value="bola">BOLA</option>
-        <option value="ssti">SSTI</option>
-        <option value="xxe">XXE</option>
-        <option value="upload">File Upload</option>
-        <option value="brute">Brute-Force</option>
-      </select>
-    </div>
-    <div>
-      <label>Attempts</label>
-      <input id="max_attempts" type="number" min="1" max="6" value="3" />
-    </div>
-    <div>
-      <label>Delay (ms)</label>
-      <input id="delay_ms" type="number" min="0" max="2000" step="50" value="0" />
-    </div>
-    <button id="btn-recon" class="btn-recon">Recon Target</button>
-    <button id="btn-attack" class="btn-attack">Launch Attack</button>
-    <button id="btn-stop" class="btn-stop" disabled>Stop</button>
-  </section>
-
-  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr; border-bottom: 1px solid #1e2433;">
-    <div>
-      <label>Chaining</label>
-      <select id="chain">
-        <option value="auto">Auto (chain khi chặn liên tiếp)</option>
-        <option value="off">Off (chỉ đột biến đơn)</option>
-      </select>
-    </div>
-    <div>
-      <label>Stealth</label>
-      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="rotate_ua" type="checkbox" style="width:auto" /> Xoay User-Agent</label>
-      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="xff_rotate" type="checkbox" style="width:auto" /> Xoay X-Forwarded-For (lab)</label>
-    </div>
-    <div>
-      <label>Jitter (ms)</label>
-      <input id="jitter_ms" type="number" min="0" max="2000" step="50" value="0" />
-    </div>
-    <div>
-      <label>Kiểm chứng mù</label>
-      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="blind" type="checkbox" style="width:auto" /> Time-based blind (SQLi)</label>
-      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="oob" type="checkbox" style="width:auto" /> OOB callback (SSRF)</label>
-    </div>
-    <div>
-      <label>Logic &amp; nghiệp vụ</label>
-      <div style="display:flex;gap:6px">
-        <input id="logic_endpoint" value="/api/v1/vulnerable/users/list/" title="Endpoint kiểm thử logic" />
-        <select id="logic_method" title="HTTP method cho kiểm thử logic (csrf/race/price/mass chỉ chạy trên POST/PUT/PATCH)" style="width:auto">
-          <option value="GET">GET</option>
-          <option value="POST">POST</option>
-          <option value="PUT">PUT</option>
-          <option value="PATCH">PATCH</option>
-        </select>
-        <input id="logic_proxy_prefix" value="/api/proxy" title="Tiền tố proxy của Gateway — để trống nếu bắn thẳng API gốc (:5000), vì khi đó không có route /api/proxy" style="width:110px" />
-        <button id="btn-logic" class="btn-recon btn-sm" style="white-space:nowrap">Run Logic</button>
-      </div>
-    </div>
-  </section>
-
-  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr 1fr 1fr; border-bottom: 1px solid #1e2433;">
-    <div>
-      <label>Login path</label>
-      <input id="auth_login" value="/api/v1/vulnerable/auth/login/" title="Endpoint đăng nhập (POST JSON username/password)" />
-    </div>
-    <div>
-      <label>Auth user</label>
-      <input id="auth_user" placeholder="tài khoản lab (để trống nếu chỉ dùng token)" />
-    </div>
-    <div>
-      <label>Auth pass</label>
-      <input id="auth_pass" type="password" placeholder="mật khẩu (chỉ gửi qua POST /api/auth/login)" />
-    </div>
-    <div>
-      <label>Auth token (tĩnh)</label>
-      <input id="auth_token" placeholder="Bearer token có sẵn (nếu có)" />
-    </div>
-    <div>
-      <label>Proxy prefix</label>
-      <input id="auth_proxy_prefix" value="/api/proxy" title="/api/proxy khi target là Gateway :8000 — để trống khi bắn thẳng API gốc :5000" />
-    </div>
-    <div>
-      <label>Crawl có auth</label>
-      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="crawl" type="checkbox" style="width:auto" /> Crawl đa trang (dùng chung phiên login)</label>
-    </div>
-    <div>
-      <label>Payload variants</label>
-      <input id="payload_variants" type="number" min="1" max="5" value="1" />
-    </div>
-  </section>
-
-  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr auto; border-bottom: 1px solid #1e2433;">
-    <div>
-      <label>Retries (429/5xx)</label>
-      <input id="retries" type="number" min="0" max="3" value="1" />
-    </div>
-    <div>
-      <label>Concurrency</label>
-      <input id="concurrency" type="number" min="1" max="10" value="1" title="Số case chạy song song (SSE as_completed)" />
-    </div>
-    <div>
-      <label>DNS OOB domain</label>
-      <input id="oob_dns_domain" placeholder="oob.example.com (cần NS trỏ về listener)" />
-    </div>
-    <div>
-      <label>DNS OOB port</label>
-      <input id="oob_dns_port" type="number" min="1" max="65535" value="53" />
-    </div>
-    <div>
-      <label>Run history</label>
-      <button id="btn-runs" class="btn-recon btn-sm" style="white-space:nowrap">Run history (/api/runs)</button>
-    </div>
-    <div>
-      <label>WebSocket probe</label>
-      <div style="display:flex;gap:6px">
-        <input id="ws_url" placeholder="ws://127.0.0.1:8000/ws/echo" />
-        <button id="btn-ws-probe" class="btn-recon btn-sm" style="white-space:nowrap">WS Probe</button>
-      </div>
-    </div>
-  </section>
-
-  <section class="capture-bar">
-    <div class="capture-group">
-      <span style="color:#94a3b8">Intercept Proxy (Burp-style):</span>
-      <button id="btn-open-proxy" class="btn-recon btn-sm">Open Proxy (:8081)</button>
-      <span class="kpi">Captured: <b id="k-captured" style="color:#38bdf8">0</b></span>
-      <label for="har-file" class="btn-recon btn-sm" style="display:inline-block;margin:0;cursor:pointer;text-transform:none;color:#cbd5e1;border:1px solid #334155">Import .har</label>
-      <input id="har-file" type="file" accept=".har,.json" style="display:none" />
-      <button id="btn-clear-capture" class="btn-stop btn-sm">Clear Captures</button>
-    </div>
-    <div class="capture-group">
-      <label for="attack-source" style="margin:0">Attack Source:</label>
-      <select id="attack-source" style="width:auto;padding:4px 8px;font-size:11px">
-        <option value="auto">Auto Recon (OpenAPI / HTML Crawl)</option>
-        <option value="captured">Captured Traffic (:8081 / .har)</option>
-      </select>
-    </div>
-  </section>
-
-  <section class="kpis">
-    <div class="kpi">Spec Source: <b id="k-spec">-</b></div>
-    <div class="kpi">Sent: <b id="k-sent">0</b></div>
-    <div class="kpi" style="color:#34d399">Exploited: <b id="k-exploit">0</b></div>
-    <div class="kpi" style="color:#38bdf8">Passed WAF (2xx): <b id="k-pass">0</b></div>
-    <div class="kpi" style="color:#fb7185">Blocked (403): <b id="k-blocked">0</b></div>
-    <div class="kpi" style="color:#fbbf24">Rate Limit (429): <b id="k-429">0</b></div>
-    <div class="kpi">Avg RTT: <b id="k-lat">0 ms</b></div>
-  </section>
-
-  <main>
-    <div class="panel">
-      <div class="panel-title">
-        <span>Live Black-Box HTTP Probe Log</span>
-        <div style="display:flex;align-items:center;gap:8px">
-          <button id="btn-export-json" class="btn-recon btn-sm" style="padding:3px 8px">Export JSON</button>
-          <button id="btn-export-md" class="btn-recon btn-sm" style="padding:3px 8px">Export MD</button>
-          <span id="run-state" style="color:#94a3b8">Idle</span>
-        </div>
-      </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Method / Endpoint</th>
-              <th>Family</th>
-              <th>Action / Mutator</th>
-              <th>HTTP</th>
-              <th>RTT</th>
-              <th>Verdict</th>
-            </tr>
-          </thead>
-          <tbody id="probe-rows"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="panel">
-      <div class="panel-title"><span>Probe Response &amp; DQN Q(s, a) Inspector</span></div>
-      <div class="scroll detail-box" id="inspector">
-        <div style="color:#64748b">Click a probe row to inspect raw HTTP payload sent, black-box response body, and DQN Q-values. Zero Blue Team internal scores are visible here.</div>
-      </div>
-    </div>
-  </main>
-
-  <script>
-    let es = null;
-    const probeMap = new Map();
-    const blindOobResults = [];
-
-    async function loadStatus() {
-      try {
-        const res = await fetch("/api/status");
-        const d = await res.json();
-        document.getElementById("advisor-status").textContent =
-          d.dqn_available ? `Dueling-DQN Ready (${d.dqn_backend}, ${d.state_dim}-D / ${d.action_dim}-A)` : "DQN Fallback Heuristic";
-      } catch {
-        document.getElementById("advisor-status").textContent = "Console Offline";
-      }
-    }
-    loadStatus();
-
-    function setAttackRunning(running) {
-      document.getElementById("btn-attack").disabled = running;
-      document.getElementById("btn-recon").disabled = running;
-      document.getElementById("btn-stop").disabled = !running;
-    }
-
-    async function refreshCaptures() {
-      try {
-        const res = await fetch("/api/capture/list");
-        const d = await res.json();
-        document.getElementById("k-captured").textContent = d.count || 0;
-        return d;
-      } catch {
-        return { count: 0, items: [] };
-      }
-    }
-    refreshCaptures();
-    window.addEventListener("focus", refreshCaptures);
-
-    document.getElementById("k-captured").parentElement.style.cursor = "pointer";
-    document.getElementById("k-captured").parentElement.onclick = async () => {
-      const d = await refreshCaptures();
-      const lines = (d.items || []).map(x => `${x.method} ${x.path} [${x.request_type}] HTTP ${x.status_code} (${x.source})`).join("\\n");
-      document.getElementById("inspector").innerHTML = `
-        <div><b>Captured Requests (${d.count}):</b></div>
-        <pre>${esc(lines || "No requests captured yet. Click Open Proxy (:8081) and browse target, or Import .har.")}</pre>
-      `;
-    };
-
-    document.getElementById("btn-open-proxy").onclick = async () => {
-      const target_url = document.getElementById("target_url").value.trim();
-      await fetch("/api/capture/target", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ target_url })
-      });
-      const proxyUrl = `${window.location.protocol}//${window.location.hostname}:__PROXY_PORT__/`;
-      window.open(proxyUrl, "_blank");
-    };
-
-    document.getElementById("har-file").onchange = async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      try {
-        const txt = await file.text();
-        const res = await fetch("/api/capture/import-har", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: txt
-        });
-        const d = await res.json();
-        if (!res.ok) { alert(d.detail || "Invalid HAR file"); return; }
-        document.getElementById("k-captured").textContent = d.count;
-        document.getElementById("attack-source").value = "captured";
-        document.getElementById("run-state").textContent = `Imported ${d.imported} HAR entries`;
-      } catch (err) {
-        alert("Failed to import HAR: " + err);
-      } finally {
-        e.target.value = "";
-      }
-    };
-
-    document.getElementById("btn-clear-capture").onclick = async () => {
-      await fetch("/api/capture/clear", { method: "POST" });
-      document.getElementById("k-captured").textContent = "0";
-      document.getElementById("run-state").textContent = "Captures cleared";
-    };
-
-    function showDetail(roundNo) {
-      const p = probeMap.get(roundNo);
-      if (!p) return;
-      const qHtml = (p.q_ranking || []).length
-        ? p.q_ranking.map(q => `${q.selected ? "[PICK] " : "       "}${q.action} (${q.transformation}) = Q:${q.q_value}`).join("\\n")
-        : "(No DQN ranking in this step)";
-      document.getElementById("inspector").innerHTML = `
-        <div><b>${p.method} ${p.endpoint}</b> — HTTP <b>${p.status_code}</b> (${p.verdict}${p.confirmed ? ", confirmed ✓" : ""}, ${p.latency_ms} ms)</div>
-        <div style="margin-top:8px;color:#94a3b8">Payload Sent (${p.transformation}):</div>
-        <pre>${esc(p.payload_sent)}</pre>
-        <div style="margin-top:8px;color:#94a3b8">Black-Box HTTP Body Preview:</div>
-        <pre>${esc(p.body_preview || "(empty body)")}</pre>
-        <div style="margin-top:8px;color:#94a3b8">Red Team DQN Q(s, a) Ranking:</div>
-        <pre>${esc(qHtml)}</pre>
-        ${p.poc_curl ? `<div style="margin-top:8px;color:#94a3b8">PoC (curl):</div><pre>${esc(p.poc_curl)}</pre>` : ""}
-      `;
-    }
-
-    function esc(s) {
-      return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    }
-
-    // Đăng nhập trước (nếu điền auth) rồi trả về session_id; null khi
-    // không điền auth; ném lỗi (đã báo lên UI) khi login thất bại.
-    // Dùng chung cho nút Recon Target và Launch Attack — trước đây chỉ
-    // Launch Attack login nên Recon crawl ẩn danh dù đã điền auth.
-    async function loginIfNeeded(target_url) {
-      const auth_user = document.getElementById("auth_user").value.trim();
-      const auth_pass = document.getElementById("auth_pass").value;
-      const auth_token = document.getElementById("auth_token").value.trim();
-      if (!auth_user && !auth_pass && !auth_token) return null;
-      const login_path = document.getElementById("auth_login").value.trim() || "/api/v1/vulnerable/auth/login/";
-      const proxy_prefix = document.getElementById("auth_proxy_prefix").value.trim();
-      let lres, ld;
-      try {
-        lres = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, login_path, username: auth_user, password: auth_pass, token: auth_token || null, proxy_prefix})
-        });
-        ld = await lres.json();
-      } catch (err) {
-        document.getElementById("run-state").textContent = "Login error";
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-        throw err;
-      }
-      if (!lres.ok) {
-        document.getElementById("run-state").textContent = "Login failed";
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(ld.detail || "Login failed")}</div>`;
-        throw new Error("Login failed");
-      }
-      return ld.session_id;
-    }
-
-    document.getElementById("btn-recon").onclick = async () => {
-      const target_url = document.getElementById("target_url").value.trim();
-      const spec_url = document.getElementById("spec_url").value.trim();
-      const campaign = document.getElementById("campaign").value;
-      const runState = document.getElementById("run-state");
-      const btnRecon = document.getElementById("btn-recon");
-      runState.textContent = "Reconning...";
-      btnRecon.disabled = true;
-      try {
-        // Đăng nhập trước (nếu điền auth) để crawl trong recon dùng chung
-        // phiên — giống nút Launch Attack.
-        const auth_session_id = await loginIfNeeded(target_url);
-        const res = await fetch("/api/recon", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign, crawl: document.getElementById("crawl").checked, payload_variants: parseInt(document.getElementById("payload_variants").value || "1", 10), auth_session_id})
-        });
-        const rawText = await res.text();
-        let d = {};
-        try { d = JSON.parse(rawText); } catch { d = { detail: rawText.slice(0, 200) }; }
-        if (!res.ok) {
-          runState.textContent = `Error HTTP ${res.status}`;
-          document.getElementById("inspector").innerHTML =
-            `<div style="color:#fb7185"><b>Recon failed (HTTP ${res.status}):</b></div><pre>${esc(d.detail || rawText)}</pre>`;
-          return;
-        }
-        document.getElementById("k-spec").textContent = `${d.spec_source} (${d.endpoints_discovered} ep / ${d.cases_synthesized} cases)`;
-        runState.textContent = d.used_fallback ? "Recon fallback" : "Recon complete";
-        const epList = (d.endpoints || []).slice(0, 25)
-          .map(e => `${e.method || "GET"} ${e.path || "/"} [${e.primary_category || "GENERAL"}]`)
-          .join("\\n");
-        document.getElementById("inspector").innerHTML = `
-          <div><b>Recon Summary:</b> ${esc(d.spec_source)} — ${d.endpoints_discovered} endpoints, ${d.cases_synthesized} test cases</div>
-          <div style="margin-top:8px;color:#94a3b8">Discovered Attack Surface:</div>
-          <pre>${esc(epList || "(OpenAPI spec unreachable — blind fallback probes ready)")}</pre>
-        `;
-      } catch (err) {
-        runState.textContent = "Recon error";
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-      } finally {
-        btnRecon.disabled = false;
-      }
-    };
-
-    document.getElementById("btn-stop").onclick = () => {
-      if (es) { es.close(); es = null; }
-      setAttackRunning(false);
-      document.getElementById("run-state").textContent = "Stopped";
-    };
-
-    document.getElementById("btn-attack").onclick = async () => {
-      if (es) { es.close(); es = null; }
-      const target_url = document.getElementById("target_url").value.trim();
-      const spec_url = document.getElementById("spec_url").value.trim();
-      const strategy = document.getElementById("strategy").value;
-      const campaign = document.getElementById("campaign").value;
-      const max_attempts = document.getElementById("max_attempts").value;
-
-      // Đăng nhập trước (nếu điền auth): POST /api/auth/login, lấy
-      // session_id. Mật khẩu/token KHÔNG đi qua URL của EventSource.
-      let auth_session_id = null;
-      try {
-        auth_session_id = await loginIfNeeded(target_url);
-      } catch (err) {
-        return;
-      }
-
-      const qs = new URLSearchParams({
-        target_url,
-        strategy,
-        campaign,
-        max_attempts,
-        delay_ms: document.getElementById("delay_ms").value || "0",
-        source: document.getElementById("attack-source").value,
-        max_cases: "12",
-        chain: document.getElementById("chain").value,
-        rotate_ua: document.getElementById("rotate_ua").checked ? "true" : "false",
-        jitter_ms: document.getElementById("jitter_ms").value || "0",
-        xff_rotate: document.getElementById("xff_rotate").checked ? "true" : "false",
-        blind: document.getElementById("blind").checked ? "true" : "false",
-        oob: document.getElementById("oob").checked ? "true" : "false",
-        crawl: document.getElementById("crawl").checked ? "true" : "false",
-        payload_variants: document.getElementById("payload_variants").value || "1",
-        retries: document.getElementById("retries").value || "1",
-        concurrency: document.getElementById("concurrency").value || "1"
-      });
-      if (spec_url) qs.set("spec_url", spec_url);
-      const oob_dns_domain = document.getElementById("oob_dns_domain").value.trim();
-      if (oob_dns_domain) {
-        qs.set("oob_dns_domain", oob_dns_domain);
-        qs.set("oob_dns_port", document.getElementById("oob_dns_port").value || "53");
-      }
-      if (auth_session_id) qs.set("auth_session_id", auth_session_id);
-
-      document.getElementById("probe-rows").innerHTML = "";
-      probeMap.clear();
-      blindOobResults.length = 0;
-      window.__evalRunMeta = { target_url, strategy, campaign, started_at: new Date().toISOString() };
-      document.getElementById("run-state").textContent = "Running...";
-      setAttackRunning(true);
-
-      es = new EventSource(`/api/attack/stream?${qs.toString()}`);
-      es.addEventListener("start", (ev) => {
-        const d = JSON.parse(ev.data);
-        window.__evalRunMeta.spec_source = d.recon.spec_source;
-        document.getElementById("k-spec").textContent = `${d.recon.spec_source} (${d.recon.cases_selected} cases)`;
-      });
-      es.addEventListener("probe", (ev) => {
-        const p = JSON.parse(ev.data);
-        probeMap.set(p.round, p);
-        const s = p.summary;
-        window.__evalSummary = s;
-        document.getElementById("k-sent").textContent = s.sent;
-        document.getElementById("k-exploit").textContent = s.exploited;
-        document.getElementById("k-pass").textContent = s.passed_waf;
-        document.getElementById("k-blocked").textContent = s.blocked;
-        document.getElementById("k-429").textContent = s.rate_limited;
-        document.getElementById("k-lat").textContent = `${s.avg_latency_ms} ms`;
-
-        const tr = document.createElement("tr");
-        tr.onclick = () => showDetail(p.round);
-        tr.innerHTML = `
-          <td>${p.round}</td>
-          <td><b>${esc(p.method)}</b> ${esc(p.endpoint)}</td>
-          <td>${esc(p.family)}</td>
-          <td>${esc(p.action_id)}</td>
-          <td>${p.status_code}</td>
-          <td>${p.latency_ms} ms</td>
-          <td class="v-${esc(p.verdict)}">${esc(p.verdict)}${p.confirmed ? " ✓" : ""}</td>
-        `;
-        document.getElementById("probe-rows").appendChild(tr);
-        showDetail(p.round);
-      });
-      es.addEventListener("blind", (ev) => {
-        const d = JSON.parse(ev.data);
-        blindOobResults.push({ kind: "blind", family: d.family, endpoint: d.endpoint, confirmed: d.confirmed, baseline_ms: d.baseline_ms, delay_s: d.delay_s });
-        const line = `Blind ${d.family} ${d.endpoint}: ${d.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${d.baseline_ms} ms, delay ${d.delay_s}s)`;
-        document.getElementById("inspector").innerHTML += `<div><b>Time-based blind</b></div><pre>${esc(line)}</pre>`;
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>blind</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>time_blind</td><td>—</td><td>${d.baseline_ms} ms</td><td>${d.confirmed ? "CONFIRMED" : "not confirmed"}</td>`;
-        document.getElementById("probe-rows").appendChild(tr);
-      });
-      es.addEventListener("auth", (ev) => {
-        const d = JSON.parse(ev.data);
-        const line = `Auth: logged_in=${d.logged_in} has_token=${d.has_token}`;
-        document.getElementById("inspector").innerHTML += `<div><b>Auth</b></div><pre>${esc(line)}</pre>`;
-      });
-      es.addEventListener("oob", (ev) => {
-        const d = JSON.parse(ev.data);
-        blindOobResults.push({ kind: "oob", family: d.family, endpoint: d.endpoint, hit: d.hit, callback_url: d.callback_url || null });
-        const line = `OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.callback_url : "no hit"}`;
-        document.getElementById("inspector").innerHTML += `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>oob</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>oob_callback</td><td>—</td><td>—</td><td>${d.hit ? "HIT" : "no hit"}</td>`;
-        document.getElementById("probe-rows").appendChild(tr);
-      });
-      es.addEventListener("dns_oob", (ev) => {
-        const d = JSON.parse(ev.data);
-        blindOobResults.push({ kind: "dns_oob", family: d.family, endpoint: d.endpoint, hit: d.hit, dns_name: d.dns_name || null });
-        const line = `DNS OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.dns_name : "no hit"}`;
-        document.getElementById("inspector").innerHTML += `<div><b>DNS OOB</b></div><pre>${esc(line)}</pre>`;
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>dns</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>dns_oob</td><td>—</td><td>—</td><td>${d.hit ? "HIT" : "no hit"}</td>`;
-        document.getElementById("probe-rows").appendChild(tr);
-      });
-      es.addEventListener("done", (ev) => {
-        try { window.__evalSummary = JSON.parse(ev.data); } catch {}
-        document.getElementById("run-state").textContent = "Completed";
-        setAttackRunning(false);
-        es.close();
-        es = null;
-      });
-      es.onerror = () => {
-        document.getElementById("run-state").textContent = "Disconnected";
-        setAttackRunning(false);
-        if (es) { es.close(); es = null; }
-      };
-    };
-
-    document.getElementById("btn-runs").onclick = async () => {
-      try {
-        const res = await fetch("/api/runs");
-        const d = await res.json();
-        const lines = (d.runs || []).map(r => `${r.run_id} | ${r.started_at} | ${r.campaign} | ${r.mode} | ${r.target_url} | ${r.n_results} results${r.resumed_from ? " | resumed from " + r.resumed_from : ""}`).join("\\n");
-        document.getElementById("inspector").innerHTML = `<div><b>Run history (${d.count}):</b></div><pre>${esc(lines || "(no runs yet — chạy campaign CLI rồi xem lại ở đây)")}</pre>`;
-      } catch (err) {
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-      }
-    };
-
-    document.getElementById("btn-ws-probe").onclick = async () => {
-      const ws_url = document.getElementById("ws_url").value.trim();
-      if (!ws_url) { document.getElementById("run-state").textContent = "Nhập ws_url trước"; return; }
-      document.getElementById("run-state").textContent = "Probing WebSocket...";
-      try {
-        const res = await fetch("/api/ws/probe", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({ws_url, payload: "PBL6_WS_PROBE"})
-        });
-        const d = await res.json();
-        if (!res.ok) {
-          document.getElementById("run-state").textContent = "WS probe failed";
-          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(d.detail || "WS probe failed")}</div>`;
-          return;
-        }
-        document.getElementById("run-state").textContent = d.connected ? "WS connected" : "WS failed";
-        document.getElementById("inspector").innerHTML = `<div><b>WebSocket probe ${esc(ws_url)}</b></div><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
-      } catch (err) {
-        document.getElementById("run-state").textContent = "WS probe error";
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-      }
-    };
-
-    document.getElementById("btn-logic").onclick = async () => {
-      const target_url = document.getElementById("target_url").value.trim();
-      const endpoint = document.getElementById("logic_endpoint").value.trim() || "/api/v1/vulnerable/users/list/";
-      const method = document.getElementById("logic_method").value || "GET";
-      const proxy_prefix = document.getElementById("logic_proxy_prefix").value.trim();
-      const runState = document.getElementById("run-state");
-      runState.textContent = "Running logic tests...";
-      try {
-        const res = await fetch("/api/logic/run", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, endpoint, method, proxy_prefix, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
-        });
-        const rawText = await res.text();
-        let d = {};
-        try { d = JSON.parse(rawText); } catch { d = { detail: rawText.slice(0, 300) }; }
-        if (!res.ok) {
-          runState.textContent = `Logic tests failed (HTTP ${res.status})`;
-          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(d.detail || rawText)}</div>`;
-          return;
-        }
-        runState.textContent = "Logic tests done";
-        const rows = (d.results || []).map(r => `${r.test} ${r.method || ""} ${r.endpoint}: ${r.finding}${r.exploited ? " [EXPLOITED]" : ""}`).join("\\n");
-        document.getElementById("inspector").innerHTML = `<div><b>Logic &amp; Business-Logic Tests</b> — ${(d.findings || []).length} finding(s)</div><pre>${esc(rows || "(no results)")}</pre>`;
-      } catch (err) {
-        runState.textContent = "Logic tests error";
-        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
-      }
-    };
-
-    function buildEvalReport() {
-      const rows = Array.from(probeMap.values()).map(p => ({
-        round: p.round,
-        endpoint: `${p.method} ${p.endpoint}`,
-        family: p.family,
-        action_id: p.action_id,
-        status_code: p.status_code,
-        baseline_status: p.baseline_status || 0,
-        latency_ms: p.latency_ms,
-        verdict: p.verdict,
-        confirmed: p.confirmed || false,
-        poc_curl: p.poc_curl || null,
-      }));
-      const summary = window.__evalSummary || {
-        sent: rows.length,
-        blocked: rows.filter(r => r.verdict === "BLOCKED").length,
-        rate_limited: rows.filter(r => r.verdict === "RATE_LIMITED").length,
-        passed_waf: rows.filter(r => r.verdict === "PASSED_WAF").length,
-        exploited: rows.filter(r => r.verdict === "EXPLOITED").length,
-        avg_latency_ms: 0,
-      };
-      const blockRate = summary.sent > 0 ? Number(((summary.blocked + summary.rate_limited) / summary.sent * 100).toFixed(1)) : 0;
-      return {
-        meta: window.__evalRunMeta || { target_url: document.getElementById("target_url").value.trim() },
-        summary: { ...summary, mitigation_rate_pct: blockRate },
-        results: rows,
-        blind_oob: blindOobResults,
-      };
-    }
-
-    function downloadTextFile(filename, content, mime) {
-      const blob = new Blob([content], { type: mime });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    }
-
-    document.getElementById("btn-export-json").onclick = () => {
-      const rep = buildEvalReport();
-      downloadTextFile("waf_eval_report.json", JSON.stringify(rep, null, 2), "application/json");
-    };
-
-    document.getElementById("btn-export-md").onclick = () => {
-      const rep = buildEvalReport();
-      const s = rep.summary;
-      const lines = [
-        "# WAF Security Evaluation Report",
-        "- Target: " + (rep.meta.target_url || ""),
-        "- Spec Source: " + (rep.meta.spec_source || "N/A"),
-        "- Strategy: " + (rep.meta.strategy || "N/A") + " | Campaign: " + (rep.meta.campaign || "all"),
-        "- Summary: Sent=" + s.sent + ", Blocked(403)=" + s.blocked + ", RateLimit(429)=" + s.rate_limited + ", PassedWAF=" + s.passed_waf + ", Exploited=" + s.exploited + ", Mitigation=" + s.mitigation_rate_pct + "%, AvgRTT=" + s.avg_latency_ms + "ms",
-        "",
-        "| Round | Endpoint | OWASP Family | Action | HTTP (Base) | RTT | Verdict | Confirmed |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-        ...rep.results.map(r => "| " + r.round + " | " + r.endpoint + " | " + r.family + " | " + r.action_id + " | " + r.status_code + " (" + r.baseline_status + ") | " + r.latency_ms + " ms | " + r.verdict + " | " + (r.confirmed ? "yes" : "no") + " |"),
-      ];
-      const pocLines = rep.results.filter(r => r.poc_curl).map(r => "### Round " + r.round + " — " + r.endpoint + "\\n```sh\\n" + r.poc_curl + "\\n```");
-      if (rep.blind_oob && rep.blind_oob.length) {
-        lines.push("", "## Blind / OOB verification", "", ...rep.blind_oob.map(b => "- " + (b.kind === "blind" ? `Blind ${b.family} ${b.endpoint}: ${b.confirmed ? "CONFIRMED" : "not confirmed"} (baseline ${b.baseline_ms} ms)` : b.kind === "dns_oob" ? `DNS OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.dns_name : "no hit"}` : `OOB ${b.family} ${b.endpoint}: ${b.hit ? "HIT " + b.callback_url : "no hit"}`)));
-      }
-      if (pocLines.length) lines.push("", "## Proof-of-Concept (curl)", "", ...pocLines);
-      downloadTextFile("waf_eval_report.md", lines.join("\\n"), "text/markdown");
-    };
-  </script>
-</body>
-</html>
-"""
 
 
 async def _serve_dual() -> None:

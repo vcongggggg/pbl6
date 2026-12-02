@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from functools import lru_cache
 from typing import Any, Literal
@@ -6,6 +7,9 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("waf.gateway.config")
+
+# Reject empty keys and the retired historical default literal without storing it in plaintext.
+_LEGACY_DEFAULT_ADMIN_KEY_SHA256 = "06be8f2846f47416508dfcd5a1939678fd43ec9dfa6a3a8849524a0ebaa12464"
 
 
 class Settings(BaseSettings):
@@ -18,8 +22,8 @@ class Settings(BaseSettings):
     app_port: int = 8000
     log_level: str = "INFO"
 
-    # Security
-    admin_api_key: str = "dev-admin-secret-key-change-me"
+    # Security (fail-closed: must be injected explicitly via ADMIN_API_KEY env var)
+    admin_api_key: str = ""
     allowed_hosts: list[str] = ["*"]
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
@@ -85,24 +89,19 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_security_settings(self) -> "Settings":
+        key = (self.admin_api_key or "").strip()
+        if not key or hashlib.sha256(key.encode("utf-8")).hexdigest() == _LEGACY_DEFAULT_ADMIN_KEY_SHA256:
+            raise ValueError(
+                "ADMIN_API_KEY is missing or set to the retired default key; set a strong random secret in environment/.env."
+            )
         if self.app_env == "production":
-            if not self.admin_api_key or self.admin_api_key == "dev-admin-secret-key-change-me":
-                raise ValueError(
-                    "In production mode, ADMIN_API_KEY must be set to a strong custom secret."
-                )
             if "*" in self.cors_origins:
                 raise ValueError("In production mode, CORS origins must not include wildcard '*'.")
-        else:
-            if self.admin_api_key == "dev-admin-secret-key-change-me":
-                logger.warning(
-                    "SECURITY WARNING: Using default dev-admin-secret-key-change-me API key in %s environment.",
-                    self.app_env,
-                )
-            if "*" in self.cors_origins:
-                logger.warning(
-                    "CORS WARNING: Wildcard origin '*' is configured in %s environment.",
-                    self.app_env,
-                )
+        elif "*" in self.cors_origins:
+            logger.warning(
+                "CORS WARNING: Wildcard origin '*' is configured in %s environment.",
+                self.app_env,
+            )
         return self
 
 

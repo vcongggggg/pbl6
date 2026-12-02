@@ -435,13 +435,16 @@ def main() -> None:
     parser.add_argument("--gateway-url", default="http://127.0.0.1:8000", help="URL of WAF Gateway")
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("ADMIN_API_KEY", "dev-admin-secret-key-change-me"),
-        help="Admin X-API-Key for toggling WAF mode and reading live stats",
+        default=os.environ.get("ADMIN_API_KEY", ""),
+        help="Admin X-API-Key for toggling WAF mode and reading live stats (or set ADMIN_API_KEY env var)",
     )
     parser.add_argument("--auto", action="store_true", help="Run rehearsal automatically without prompt pauses")
     parser.add_argument("--interactive", action="store_true", help="Run rehearsal interactively (default)")
     parser.add_argument("--interval", type=float, default=1.5, help="Pause interval in seconds for auto mode")
     args = parser.parse_args()
+
+    if not args.api_key or not args.api_key.strip():
+        raise SystemExit("[ERROR] ADMIN_API_KEY is required (--api-key or ADMIN_API_KEY env var).")
 
     auto_mode = args.auto and not args.interactive
     runner = DemoRunner(

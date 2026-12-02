@@ -7,6 +7,7 @@ import random
 import re
 import threading
 import time
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
 
@@ -728,25 +729,87 @@ class SqlmapApiWrapper:
         self._client.close()
 
 
-class ToolRegistry:
-    """Central registry of offensive tools available to the Red Team Agent."""
+def build_request_parts(
+    case: dict[str, Any],
+    payload_value: str,
+    base_url: str | None = None,
+) -> tuple[
+    str,
+    str,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    str | None,
+    dict[str, str] | None,
+]:
+    """Single canonical HTTP request packer shared by runner CLI and web_ui console (A-28).
 
-    def __init__(self) -> None:
-        self._tools: dict[str, Any] = {}
+    Returns:
+        (method, target_url_or_path, params, json_data, form_data, files, content, headers)
+    """
+    endpoint = str(case.get("endpoint") or "/")
+    method = str(case.get("method") or "GET").upper()
+    param_name = str(case.get("param_name") or "")
+    request_type = str(case.get("request_type") or "query").lower()
+    extra_fields = dict(case.get("extra_fields") or {})
 
-    def register(self, name: str, tool_instance: Any) -> None:
-        """Register a tool instance under a given name."""
-        self._tools[name] = tool_instance
+    target_path = "/" + endpoint.lstrip("/")
+    params: dict[str, Any] | None = None
+    json_data: dict[str, Any] | None = None
+    form_data: dict[str, Any] | None = None
+    files: dict[str, Any] | None = None
+    content: str | None = None
+    headers: dict[str, str] | None = None
+    body_allowed = method in ("POST", "PUT", "PATCH", "DELETE")
 
-    def get(self, name: str) -> Any:
-        """Fetch a registered tool instance by name."""
-        if name not in self._tools:
-            raise KeyError(f"Tool '{name}' is not registered in ToolRegistry.")
-        return self._tools[name]
+    if request_type == "multipart":
+        content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_type = case.get("upload_content_type") or "application/octet-stream"
+        if param_name:
+            files = {param_name: (str(payload_value), content_multipart, content_type)}
+        form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "multipart-form":
+        form_data = dict(extra_fields) if extra_fields else None
+        if param_name:
+            files = {param_name: (None, str(payload_value))}
+    elif request_type == "xml":
+        content = str(payload_value)
+        headers = {"Content-Type": "application/xml"}
+    elif request_type == "graphql":
+        json_data = {"query": str(payload_value)}
+        if extra_fields:
+            json_data["variables"] = dict(extra_fields)
+    elif request_type == "path":
+        quoted_val = urllib.parse.quote(str(payload_value), safe="")
+        placeholder = f"{{{param_name}}}" if param_name else ""
+        if placeholder and placeholder in target_path:
+            target_path = target_path.replace(placeholder, quoted_val)
+        elif "{" in target_path and "}" in target_path:
+            target_path = re.sub(r"\{[^}]+\}", quoted_val, target_path)
+        if extra_fields:
+            json_data = dict(extra_fields)
+    elif request_type == "form" and body_allowed:
+        form_data = dict(extra_fields)
+        if param_name:
+            form_data[param_name] = payload_value
+        if not form_data:
+            form_data = None
+    elif request_type == "json" and body_allowed:
+        json_data = dict(extra_fields)
+        if param_name:
+            json_data[param_name] = payload_value
+        if not json_data:
+            json_data = None
+    else:
+        params = dict(extra_fields)
+        if param_name:
+            params[param_name] = payload_value
+        if not params:
+            params = None
 
-    def has(self, name: str) -> bool:
-        """Check if a tool is registered."""
-        return name in self._tools
+    target = f"{base_url.rstrip('/')}{target_path}" if base_url is not None else target_path
+    return method, target, params, json_data, form_data, files, content, headers
 
 
 async def probe_websocket(url: str, payload: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -784,12 +847,3 @@ async def probe_websocket(url: str, payload: str, timeout: float = 5.0) -> dict[
             }
     except Exception as exc:  # noqa: BLE001 - probe thất bại là kết quả, không phải lỗi
         return {"connected": False, "echoed": False, "response": None, "error": str(exc)[:300]}
-
-
-def probe_websocket_sync(url: str, payload: str, timeout: float = 5.0) -> dict[str, Any]:
-    """Bản đồng bộ của probe_websocket (dùng asyncio.run).
-
-    Không gọi được từ trong event loop đang chạy — khi đó dùng trực tiếp
-    probe_websocket (await).
-    """
-    return asyncio.run(probe_websocket(url, payload, timeout=timeout))

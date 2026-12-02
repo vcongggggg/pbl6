@@ -87,9 +87,13 @@ def test_dns_server_ignores_other_domains() -> None:
     server.start()
     try:
         token = server.new_token("ssrf")
-        _deliver(server, "abc123.other-domain.example")
-        _deliver(server, "oob.pbl6.lab")  # đúng domain nhưng không có token
+        fake_other = _FakeSocket()
+        server._handle(_dns_query_packet("abc123.other-domain.example"), ("127.0.0.1", 53535), fake_other)  # noqa: SLF001
+        fake_root = _FakeSocket()
+        server._handle(_dns_query_packet("oob.pbl6.lab"), ("127.0.0.1", 53535), fake_root)  # noqa: SLF001
         time.sleep(0.1)
+        assert fake_other.sent == []
+        assert fake_root.sent == []
         assert server.hits(token) == []
     finally:
         server.stop()
@@ -132,7 +136,7 @@ def test_runner_dns_oob_report_field(tmp_path: Path) -> None:
         output=tmp_path / "report.json",
         oob_dns_domain="oob.pbl6.lab", oob_dns_port=15353,
     )
-    assert report["oob_dns"] == {"domain": "oob.pbl6.lab", "port": 15353, "host": "0.0.0.0"}
+    assert report["oob_dns"] == {"domain": "oob.pbl6.lab", "port": 15353, "host": "127.0.0.1"}
     # Dry-run: probe DNS bị bỏ qua (dns_server không khởi động) nhưng key có mặt.
     assert all("dns_oob" in r for r in report["results"])
     assert all(r["dns_oob"] is None for r in report["results"])

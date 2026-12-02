@@ -99,9 +99,18 @@ class TrafficCaptureStore:
                 self._entries.pop(oldest, None)
         return entry
 
-    def list_entries(self) -> list[dict[str, Any]]:
+    def list_entries(self, redact_secrets: bool = False) -> list[dict[str, Any]]:
         with self._lock:
-            return list(reversed(self._entries.values()))
+            entries = list(reversed(self._entries.values()))
+        if not redact_secrets:
+            return entries
+        redacted: list[dict[str, Any]] = []
+        for entry in entries:
+            copy_entry = dict(entry)
+            if copy_entry.get("replay_headers"):
+                copy_entry["replay_headers"] = {k: "<redacted>" for k in copy_entry["replay_headers"]}
+            redacted.append(copy_entry)
+        return redacted
 
     def clear(self) -> None:
         with self._lock:

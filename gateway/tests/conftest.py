@@ -3,8 +3,9 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
-# Ensure test environment variables are set
+# Ensure test environment variables are set (before importing app.main/config)
 os.environ["APP_ENV"] = "test"
+os.environ.setdefault("ADMIN_API_KEY", "pbl6-pytest-ephemeral-admin-key-2026")
 os.environ["DATABASE_URL"] = "sqlite:///./data/test_waf.db"
 os.environ["TARGET_API_URL"] = "http://vulnerable-api:5000"
 os.environ["WAF_MODE"] = "MONITOR_ONLY"

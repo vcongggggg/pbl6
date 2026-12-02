@@ -17,7 +17,7 @@ ATTACK_LAB_DIR = Path(__file__).resolve().parents[1]
 if str(ATTACK_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(ATTACK_LAB_DIR))
 
-import web_ui
+import web_ui  # noqa: E402
 
 
 def test_zero_gateway_or_ml_engine_imports() -> None:
@@ -334,7 +334,10 @@ def test_intercepting_proxy_capture_har_and_replay() -> None:
     r_har = ui_client.post("/api/capture/import-har", json=har_doc)
     assert r_har.status_code == 200
     assert r_har.json()["imported"] == 1
-    assert r_har.json()["items"][0]["replay_headers"] == {"authorization": "Bearer tok999"}
+    assert r_har.json()["items"][0]["replay_headers"] == {"authorization": "<redacted>"}
+    assert web_ui._CAPTURE_STORE.to_test_cases("https://shop.example", campaign="all")[0]["replay_headers"] == {
+        "authorization": "Bearer tok999"
+    }
     web_ui._CAPTURE_STORE.clear()
 
 

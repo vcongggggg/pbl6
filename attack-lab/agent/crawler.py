@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -95,11 +96,13 @@ class Crawler:
         max_depth: int = 2,
         timeout: float = 5.0,
         same_host_only: bool = True,
+        fetch_text: Callable[[str], str | None] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.base_netloc = urlparse(self.base_url).netloc.lower()
         self._client = client
-        self._owns_client = client is None
+        self._fetch_text_override = fetch_text
+        self._owns_client = client is None and fetch_text is None
         self.auth = auth
         self.max_pages = max(1, int(max_pages))
         self.max_depth = max(0, int(max_depth))
@@ -110,6 +113,13 @@ class Crawler:
         # Lỗi transport của lần fetch gần nhất (để fast-fail khi host chết).
         self._last_transport_error = False
 
+    def _fetch_via_override(self, url: str) -> str | None:
+        assert self._fetch_text_override is not None
+        out = self._fetch_text_override(url)
+        owner = getattr(self._fetch_text_override, "__self__", None)
+        self._last_transport_error = bool(getattr(owner, "_last_transport_error", False))
+        return out
+
     def _headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"User-Agent": "PBL6-AttackLab-Crawler/1.0"}
         if self.auth is not None:
@@ -117,6 +127,8 @@ class Crawler:
         return headers
 
     def _fetch_text(self, url: str) -> str | None:
+        if self._fetch_text_override is not None:
+            return self._fetch_via_override(url)
         try:
             with self._client.stream("GET", url, headers=self._headers(), timeout=self.timeout, follow_redirects=True) as resp:
                 self._last_transport_error = False
@@ -143,6 +155,8 @@ class Crawler:
             return None
 
     def _fetch_any_text(self, url: str) -> str | None:
+        if self._fetch_text_override is not None:
+            return self._fetch_via_override(url)
         try:
             with self._client.stream("GET", url, headers=self._headers(), timeout=self.timeout, follow_redirects=True) as resp:
                 self._last_transport_error = False
@@ -177,7 +191,7 @@ class Crawler:
 
     def crawl(self, start_paths: list[str] | None = None) -> ReconReport:
         """Chạy BFS từ trang chủ (hoặc start_paths) và trả ReconReport."""
-        if self._client is None:
+        if self._client is None and self._fetch_text_override is None:
             self._client = httpx.Client(timeout=self.timeout)
         try:
             return self._crawl_inner(start_paths or ["/"])
@@ -209,7 +223,7 @@ class Crawler:
         )
 
     def _crawl_inner(self, start_paths: list[str]) -> ReconReport:
-        assert self._client is not None
+        assert self._client is not None or self._fetch_text_override is not None
         candidates: dict[tuple[str, str], dict[str, Any]] = {}
 
         def _register(method: str, raw_path: str, param_names: list[str], source: str) -> None:

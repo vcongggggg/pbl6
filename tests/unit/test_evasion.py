@@ -57,7 +57,6 @@ from agent.tools import (  # noqa: E402
     DispatchResult,
     HttpDispatcher,
     SqlmapApiWrapper,
-    ToolRegistry,
 )
 
 # =============================================================================
@@ -354,29 +353,7 @@ class TestSqlmapApiWrapper:
 
 
 # =============================================================================
-# 4. Tests for ToolRegistry
-# =============================================================================
-
-
-class TestToolRegistry:
-    """Verify registration and discovery of tools."""
-
-    def test_register_and_get(self) -> None:
-        registry = ToolRegistry()
-        dispatcher = HttpDispatcher()
-        registry.register("http_dispatcher", dispatcher)
-
-        assert registry.has("http_dispatcher") is True
-        assert registry.get("http_dispatcher") is dispatcher
-
-    def test_unregistered_key_error(self) -> None:
-        registry = ToolRegistry()
-        with pytest.raises(KeyError):
-            registry.get("non_existent_tool")
-
-
-# =============================================================================
-# 5. Tests for EvasionEngine & Multi-round Adaptive Workflows
+# 4. Tests for EvasionEngine & Multi-round Adaptive Workflows
 # =============================================================================
 
 

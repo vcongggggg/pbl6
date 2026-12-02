@@ -153,11 +153,14 @@ def test_sec_pbl6_002_max_body_size_returns_413(client: TestClient):
 @respx.mock
 def test_sec_pbl6_002_padding_and_non_utf8_prefix_blocked(client: TestClient):
     """SEC-PBL6-002: Verifies 17KB padding and non-UTF-8 prefix are inspected and blocked."""
+    from app.core.config import get_settings
+
+    admin_headers = {"X-API-Key": get_settings().admin_api_key}
     # Ensure active blocking mode
-    client.post("/dashboard/toggle-waf-mode", headers={"X-API-Key": "dev-admin-secret-key-change-me"})
-    stats = client.get("/dashboard/stats", headers={"X-API-Key": "dev-admin-secret-key-change-me"}).json()
+    client.post("/dashboard/toggle-waf-mode", headers=admin_headers)
+    stats = client.get("/dashboard/stats", headers=admin_headers).json()
     if stats["waf_mode"] != "ACTIVE_BLOCKING":
-        client.post("/dashboard/toggle-waf-mode", headers={"X-API-Key": "dev-admin-secret-key-change-me"})
+        client.post("/dashboard/toggle-waf-mode", headers=admin_headers)
 
     # 1. 17KB JSON padding containing SQLi + XSS
     padding = "a" * 17000

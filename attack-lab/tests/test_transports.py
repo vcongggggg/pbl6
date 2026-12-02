@@ -16,10 +16,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import socket
 import sys
-import threading
 from pathlib import Path
 
 import pytest
@@ -30,7 +28,7 @@ if str(ATTACK_LAB_DIR) not in sys.path:
 
 import web_ui  # noqa: E402
 from agent.synthesizer import OpenAPIPayloadSynthesizer  # noqa: E402
-from agent.tools import probe_websocket, probe_websocket_sync  # noqa: E402
+from agent.tools import probe_websocket  # noqa: E402
 from runner import _request_parts_for_payload  # noqa: E402
 
 XML_PAYLOAD = '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><r>&xxe;</r>'
@@ -220,30 +218,3 @@ async def test_probe_websocket_connection_refused() -> None:
     assert result["echoed"] is False
     assert result["response"] is None
     assert result["error"]
-
-
-def test_probe_websocket_sync_echo_server() -> None:
-    from websockets.asyncio.server import serve
-
-    port_holder: dict[str, int] = {}
-    started = threading.Event()
-    stop = threading.Event()
-
-    async def _serve_forever() -> None:
-        async with serve(_echo_handler, "127.0.0.1", 0) as server:
-            port_holder["port"] = int(server.sockets[0].getsockname()[1])
-            started.set()
-            while not stop.is_set():
-                await asyncio.sleep(0.05)
-
-    thread = threading.Thread(target=lambda: asyncio.run(_serve_forever()), daemon=True)
-    thread.start()
-    assert started.wait(timeout=5)
-    try:
-        result = probe_websocket_sync(f"ws://127.0.0.1:{port_holder['port']}/", "SYNC_ECHO")
-    finally:
-        stop.set()
-        thread.join(timeout=5)
-    assert result["connected"] is True
-    assert result["echoed"] is True
-    assert result["response"] == "SYNC_ECHO"

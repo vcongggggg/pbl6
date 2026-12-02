@@ -197,13 +197,24 @@ PAYLOAD_LIBRARY: dict[str, dict[str, list[str]]] = {
 
 
 def get_payload_variants(family: str, request_type: str) -> list[str]:
-    """Các biến thể payload của một họ (mặc định chỉ baseline)."""
-    variants = PAYLOAD_LIBRARY.get((family or "").upper(), {}).get(request_type)
-    if variants:
-        return list(variants)
-    cfg = CANONICAL_FAMILY_PAYLOADS.get((family or "").upper(), {})
-    baseline = cfg.get(request_type)
-    return [str(baseline)] if baseline is not None else []
+    """Các biến thể payload của một họ (hỗ trợ fallback cho form / multipart-form)."""
+    fam_key = (family or "").upper()
+    lib_entry = PAYLOAD_LIBRARY.get(fam_key, {})
+    candidate_types = [request_type]
+    if request_type in ("form", "multipart-form"):
+        candidate_types.extend(["json", "query"])
+
+    for rtype in candidate_types:
+        variants = lib_entry.get(rtype)
+        if variants:
+            return list(variants)
+
+    cfg = CANONICAL_FAMILY_PAYLOADS.get(fam_key, {})
+    for rtype in candidate_types:
+        baseline = cfg.get(rtype)
+        if baseline is not None:
+            return [str(baseline)]
+    return []
 
 # Fallback test cases if OpenAPI spec is unavailable
 FALLBACK_TEST_CASES: list[dict[str, Any]] = [
@@ -397,7 +408,7 @@ class OpenAPIPayloadSynthesizer:
                     self.surface_data = json.load(f)
                 logger.info("Loaded default attack surface from %s", default_path)
             except Exception as e:
-                logger.warning("Could not load default attack surface: %e", e)
+                logger.warning("Could not load default attack surface: %s", e)
 
     def load_source(self, source: dict[str, Any] | Path | str) -> None:
         """Loads attack surface data from a dictionary, JSON string, or file path."""
@@ -723,5 +734,4 @@ class OpenAPIPayloadSynthesizer:
         if not campaign or campaign == "all":
             return cases
         norm_camp = campaign.lower().strip()
-        matched = [c for c in cases if c.get("campaign", "").lower() == norm_camp]
-        return matched if matched else cases
+        return [c for c in cases if c.get("campaign", "").lower() == norm_camp]
