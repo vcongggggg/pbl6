@@ -31,8 +31,11 @@ class PoCGenerator:
         - xml: ``-H 'Content-Type: application/xml' --data '<xml...>'``
           (payload là toàn bộ body XML thô, không đóng gói JSON).
         - path: payload đã nằm trong URL; extra fields (nếu có) gửi dạng JSON.
-        - multipart: ``-F "file=<content>;filename=<tên file>;type=..."`` (tên
-          file là payload, nội dung file là canary PBL6_UPLOAD mặc định).
+        - multipart: ``printf %s '<nội dung file>' | curl ... -F "file=@-;
+          filename=<tên file>;type=..."`` — nội dung file đi qua stdin
+          (``@-``), KHÔNG dùng ``=<nội dung>`` vì curl hiểu ``<`` sau ``=``
+          là đường dẫn file trên đĩa và báo lỗi curl (26). Tên file là
+          payload, nội dung file là canary PBL6_UPLOAD mặc định.
         """
         method_up = method.upper()
         extras = dict(extra_fields or {})
@@ -50,10 +53,13 @@ class PoCGenerator:
             if param_name:
                 parts += [
                     "-F",
-                    shlex.quote(f"{param_name}=<{content};filename={payload};type=application/octet-stream"),
+                    shlex.quote(f"{param_name}=@-;filename={payload};type=application/octet-stream"),
                 ]
             for key, value in extras.items():
                 parts += ["-F", shlex.quote(f"{key}={value}")]
+            # Nội dung file qua stdin (printf | curl -F "file=@-..."): dùng
+            # "=<nội dung>" sẽ bị curl hiểu là đường dẫn file trên đĩa.
+            return f"printf %s {shlex.quote(content)} | " + " ".join(parts)
         elif request_type == "xml":
             parts += ["-H", shlex.quote("Content-Type: application/xml")]
             parts.append(shlex.quote(url))

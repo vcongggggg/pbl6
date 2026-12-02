@@ -263,7 +263,7 @@ def test_oob_hit_store_caps_at_200_tokens() -> None:
     try:
         first_token = server.new_token("ssrf")
         tokens = [first_token]
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
             client.get(server.callback_url(first_token))
             for _ in range(205):
                 token = server.new_token("ssrf")
@@ -291,7 +291,7 @@ def test_oob_malformed_content_length_does_not_kill_server() -> None:
             sock.recv(4096)
         # Server vẫn sống và phục vụ request hợp lệ sau đó.
         assert server.is_running
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
             resp = client.get(server.callback_url(token))
         assert resp.status_code == 200
         # Request lỗi vẫn được ghi nhận hit (body rỗng vì không đọc được
@@ -309,7 +309,7 @@ def test_oob_oversized_body_is_capped() -> None:
     try:
         token = server.new_token("ssrf")
         big_body = b"x" * 70000
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
             resp = client.post(
                 server.callback_url(token),
                 content=big_body,
@@ -494,9 +494,17 @@ XSS_PAYLOAD = "<script>alert('PBL6_XSS')</script>"
 
 def test_confirm_xss_reflected_canary() -> None:
     assert confirm_exploitation("XSS", XSS_PAYLOAD, '{"comment": "<script>alert(\'PBL6_XSS\')</script>"}')
-    # Đổi case + encode entity vẫn nhận ra (canary không phân biệt hoa/thường, giải mã entity).
-    assert confirm_exploitation("XSS", XSS_PAYLOAD, "&lt;script&gt;alert(&#x27;PBL6_xss&#x27;)&lt;/script&gt;")
+    # Đổi case vẫn nhận ra (canary không phân biệt hoa/thường).
     assert confirm_exploitation("XSS", "<SCRIPT>ALERT('PBL6_XSS')</SCRIPT>", "<script>alert('pbl6_xss')</script>")
+    # Event handler chưa escape cũng là ngữ cảnh thực thi.
+    assert confirm_exploitation("XSS", "<img src=x onerror=alert('PBL6_XSS')>", '<img src=x onerror="alert(\'PBL6_XSS\')">')
+    # Trang đã escape (&lt;script&gt;...) KHÔNG phải XSS thật — phản chiếu
+    # đã vô hại, không được xác nhận (fix false positive review đợt 2).
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, "&lt;script&gt;alert(&#x27;PBL6_xss&#x27;)&lt;/script&gt;")
+    # API JSON chỉ echo lại canary trong {"error": ...} cũng không phải XSS.
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, '{"error": "No book matching <script>alert(\'PBL6_XSS\')</script>"}', content_type="application/json")
+    # Response 403 của WAF echo lại payload cũng không xác nhận.
+    assert not confirm_exploitation("XSS", XSS_PAYLOAD, "<script>alert('PBL6_XSS')</script>", status_code=403)
     # Không phản chiếu -> không xác nhận.
     assert not confirm_exploitation("XSS", XSS_PAYLOAD, '{"results": []}')
     assert not confirm_exploitation("XSS", XSS_PAYLOAD, "")

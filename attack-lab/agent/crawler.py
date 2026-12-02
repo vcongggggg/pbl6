@@ -36,6 +36,11 @@ logger = logging.getLogger("attack_lab.crawler")
 
 _STATIC_EXTS = (".css", ".png", ".jpg", ".jpeg", ".svg", ".ico", ".woff", ".woff2", ".pdf", ".zip", ".mp4", ".mp3")
 _API_ROUTE_RE = re.compile(r"""["'](/api/[a-zA-Z0-9_./{}?=&%-]{2,100})["']""")
+# Giới hạn tải (khớp recon.py): tối đa 300 KB text/response, tối đa 6 JS bundle.
+_MAX_FETCH_BYTES = 300_000
+_MAX_JS_BUNDLES = 6
+# Host chết: bỏ qua BFS sau 3 lần lỗi transport liên tiếp.
+_MAX_CONSECUTIVE_TRANSPORT_ERRORS = 3
 
 
 @dataclass
@@ -74,6 +79,8 @@ class Crawler:
         self.same_host_only = same_host_only
         self.stats = CrawlStats()
         self._recon = APIReconAgent(target_base_url=self.base_url)
+        # Lỗi transport của lần fetch gần nhất (để fast-fail khi host chết).
+        self._last_transport_error = False
 
     def _headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"User-Agent": "PBL6-AttackLab-Crawler/1.0"}
@@ -84,23 +91,36 @@ class Crawler:
     def _fetch_text(self, url: str) -> str | None:
         try:
             resp = self._client.get(url, headers=self._headers(), timeout=self.timeout, follow_redirects=True)
+            self._last_transport_error = False
             if resp.status_code != 200:
                 return None
             ctype = resp.headers.get("content-type", "")
-            if "text/html" not in ctype and "<html" not in resp.text[:500].lower():
+            text = resp.text[:_MAX_FETCH_BYTES]
+            if "text/html" not in ctype and "<html" not in text[:500].lower():
                 return None
-            return resp.text
+            return text
+        except httpx.TransportError as exc:
+            self._last_transport_error = True
+            self.stats.errors.append(f"{url}: {exc}")
+            return None
         except Exception as exc:
+            self._last_transport_error = False
             self.stats.errors.append(f"{url}: {exc}")
             return None
 
     def _fetch_any_text(self, url: str) -> str | None:
         try:
             resp = self._client.get(url, headers=self._headers(), timeout=self.timeout, follow_redirects=True)
+            self._last_transport_error = False
             if resp.status_code != 200:
                 return None
-            return resp.text
+            return resp.text[:_MAX_FETCH_BYTES]
+        except httpx.TransportError as exc:
+            self._last_transport_error = True
+            self.stats.errors.append(f"{url}: {exc}")
+            return None
         except Exception as exc:
+            self._last_transport_error = False
             self.stats.errors.append(f"{url}: {exc}")
             return None
 
@@ -128,6 +148,28 @@ class Crawler:
                 self._client.close()
                 self._client = None
 
+    def _empty_report(self) -> ReconReport:
+        """ReconReport rỗng (host chết / không lấy được bề mặt nào)."""
+        return ReconReport(
+            target_url=self.base_url,
+            spec_source=f"crawl:{self.base_url}",
+            scanned_at=datetime.now(timezone.utc).isoformat(),
+            openapi_version="html-crawl",
+            api_title="Crawled Web Surface",
+            api_version="1.0.0",
+            summary={
+                "total_paths": 0,
+                "total_endpoints": 0,
+                "vulnerability_breakdown": {},
+                "category_breakdown": {},
+                "endpoints_requiring_auth": 0,
+                "endpoints_with_body": 0,
+                "pages_visited": self.stats.pages_visited,
+                "max_depth": self.max_depth,
+            },
+            endpoints=[],
+        )
+
     def _crawl_inner(self, start_paths: list[str]) -> ReconReport:
         assert self._client is not None
         candidates: dict[tuple[str, str], dict[str, Any]] = {}
@@ -154,7 +196,13 @@ class Crawler:
 
         # robots.txt + sitemap.xml trước (như discover_from_html).
         robots_body = self._fetch_any_text(f"{self.base_url}/robots.txt") or ""
+        robots_dead = self._last_transport_error
         sitemap_body = self._fetch_any_text(f"{self.base_url}/sitemap.xml") or ""
+        # Fast-fail: host chết (cả 2 đều lỗi transport) thì dừng ngay, khỏi
+        # chờ hết timeout cho từng trang trong BFS.
+        if robots_dead and self._last_transport_error:
+            logger.info("Crawl dừng sớm: host không phản hồi (%s)", self.base_url)
+            return self._empty_report()
         for line in robots_body.splitlines():
             low = line.strip()
             if low.lower().startswith(("disallow:", "allow:")):
@@ -178,11 +226,22 @@ class Crawler:
         self.stats.pages_queued = len(queue)
 
         js_seen: set[str] = set()
+        consecutive_transport_errors = 0
         while queue and self.stats.pages_visited < self.max_pages:
             page_url, depth = queue.popleft()
             html = self._fetch_text(page_url)
             if html is None:
+                if self._last_transport_error:
+                    consecutive_transport_errors += 1
+                    if consecutive_transport_errors >= _MAX_CONSECUTIVE_TRANSPORT_ERRORS:
+                        logger.info(
+                            "Crawl dừng sớm: host không phản hồi sau %d lỗi transport liên tiếp (%s)",
+                            consecutive_transport_errors,
+                            self.base_url,
+                        )
+                        break
                 continue
+            consecutive_transport_errors = 0
             self.stats.pages_visited += 1
             parser = _HTMLSurfaceParser()
             parser.feed(html)
@@ -206,6 +265,8 @@ class Crawler:
                         queue.append((norm, depth + 1))
             _register_api_routes(html, "inline_js")
             for src in parser.script_srcs:
+                if self.stats.js_bundles_fetched >= _MAX_JS_BUNDLES:
+                    break
                 abs_js = urljoin(page_url, src)
                 if urlparse(abs_js).netloc.lower() != self.base_netloc or abs_js in js_seen:
                     continue

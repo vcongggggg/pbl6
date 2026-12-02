@@ -19,6 +19,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import sys
 import threading
 import time
@@ -43,6 +44,7 @@ from agent.oob import DELAY_PAYLOADS, DNSCallbackServer, OOBCallbackServer, buil
 from agent.pentest_advisor import PentestDQNAdvisor
 from agent.poc_generator import PoCGenerator
 from agent.recon import APIReconAgent
+from agent.store import RunStore  # noqa: E402
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer
 from agent.tools import (
     AuthSession,
@@ -64,6 +66,21 @@ _OOB_SERVER: OOBCallbackServer | None = None
 _OOB_LOCK = threading.Lock()
 _DNS_OOB_SERVER: DNSCallbackServer | None = None
 _DNS_OOB_LOCK = threading.Lock()
+
+# Phiên đăng nhập của console (RAM, không ghi đĩa/log): POST /api/auth/login
+# tạo AuthSession + cookie jar, trả về session_id; GET /api/attack/stream
+# chỉ nhận session_id, KHÔNG nhận mật khẩu/token trên URL nữa (trước đây
+# auth_pass/auth_token đi qua query string GET và lộ vào access log).
+_AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
+_AUTH_SESSIONS_LOCK = threading.Lock()
+_AUTH_SESSION_TTL_S = 3600.0
+
+
+def _prune_auth_sessions() -> None:
+    now = time.monotonic()
+    with _AUTH_SESSIONS_LOCK:
+        for sid in [s for s, v in _AUTH_SESSIONS.items() if now - v["created_at"] > _AUTH_SESSION_TTL_S]:
+            _AUTH_SESSIONS.pop(sid, None)
 
 
 def _stop_oob_server() -> None:
@@ -354,6 +371,66 @@ async def status() -> dict[str, Any]:
     }
 
 
+class AuthLoginRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+    login_path: str = Field(default="/api/v1/vulnerable/auth/login/", max_length=512)
+    username: str = Field(default="", max_length=256)
+    password: str = Field(default="", max_length=512)
+    token: str | None = Field(default=None, max_length=4096)
+    # Tiền tố proxy của WAF Gateway (mặc định "/api/proxy"): login đi qua
+    # gateway như luồng tấn công chính. Bắn thẳng API gốc (:5000) thì gửi
+    # "" vì :5000 không có route /api/proxy (gửi mặc định sẽ 404).
+    proxy_prefix: str = Field(default="/api/proxy", max_length=64)
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: AuthLoginRequest) -> dict[str, Any]:
+    """Đăng nhập 1 lần, lưu phiên trong RAM, trả về session_id.
+
+    Mật khẩu/token chỉ đi trong body POST (không qua URL, không vào log).
+    Stream sau đó dùng ?auth_session_id=<id> thay cho auth_user/auth_pass.
+    Phiên hết hạn sau 1 giờ (TTL) hoặc khi console restart.
+    """
+    target = validate_http_url(req.target_url)
+    auth_session = AuthSession(
+        base_url=target,
+        login_path=req.login_path or "/api/v1/vulnerable/auth/login/",
+        username=req.username or "",
+        password=req.password or "",
+        token=req.token or None,
+        proxy_prefix=req.proxy_prefix,
+    )
+    login_cookies: Any = None
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0)) as _login_client:
+        auth_ok = await auth_session.login_async(_login_client)
+        login_cookies = getattr(_login_client, "cookies", None)
+    if not auth_ok:
+        raise HTTPException(status_code=401, detail="Login thất bại — kiểm tra username/password/token và proxy_prefix.")
+    _prune_auth_sessions()
+    session_id = secrets.token_hex(16)
+    with _AUTH_SESSIONS_LOCK:
+        _AUTH_SESSIONS[session_id] = {
+            "auth": auth_session,
+            "cookies": login_cookies,
+            "target": target,
+            "logged_in": True,
+            "created_at": time.monotonic(),
+        }
+    return {"session_id": session_id, "logged_in": True, "has_token": bool(auth_session.token), "target_url": target}
+
+
+@app.get("/api/runs")
+async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    """Lịch sử campaign run đã lưu (RunStore SQLite, mới nhất trước)."""
+    try:
+        store = RunStore()
+        runs = store.list_runs(limit=limit)
+        store.close()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Không đọc được runs.db: {exc}") from exc
+    return {"count": len(runs), "runs": runs}
+
+
 @app.post("/api/recon")
 async def run_recon(req: ReconRequest) -> dict[str, Any]:
     target = validate_http_url(req.target_url)
@@ -526,34 +603,34 @@ async def attack_stream(
     crawl: bool = Query(default=False),
     retries: int = Query(default=1, ge=0, le=3),
     concurrency: int = Query(default=1, ge=1, le=10),
-    auth_login: str | None = Query(default=None, max_length=256),
-    auth_user: str | None = Query(default=None, max_length=256),
-    auth_pass: str | None = Query(default=None, max_length=512),
-    auth_token: str | None = Query(default=None, max_length=4096),
+    # Phiên đăng nhập tạo trước bằng POST /api/auth/login (trả session_id).
+    # KHÔNG nhận auth_user/auth_pass/auth_token trên URL nữa: secret qua
+    # query string sẽ lộ vào uvicorn access log + lịch sử trình duyệt.
+    auth_session_id: str | None = Query(default=None, max_length=64),
 ) -> StreamingResponse:
     target = validate_http_url(target_url)
     spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
     effective_attempts = 1 if strategy == "static" else max_attempts
 
+    # Resolve phiên đăng nhập TRƯỚC khi bắt đầu stream (lỗi trả đúng HTTP
+    # status, không bị nuốt trong SSE generator).
+    auth_session: AuthSession | None = None
+    auth_ok = False
+    login_cookies: Any = None
+    if auth_session_id:
+        _prune_auth_sessions()
+        with _AUTH_SESSIONS_LOCK:
+            _sess = _AUTH_SESSIONS.get(auth_session_id)
+        if _sess is None:
+            raise HTTPException(status_code=401, detail="auth_session_id không tồn tại hoặc đã hết hạn — gọi POST /api/auth/login trước.")
+        if _sess["target"] != target:
+            raise HTTPException(status_code=400, detail="auth_session_id thuộc target khác — đăng nhập lại cho target này.")
+        auth_session = _sess["auth"]
+        login_cookies = _sess["cookies"]
+        auth_ok = bool(_sess.get("logged_in"))
+
     async def event_gen():
         _ADVISOR.reset_session_bias()
-        # Login TRƯỚC recon để crawl (?crawl=) dùng chung AuthSession
-        # (token + cookie): crawl chạy trong _synthesize_cases, trước khi
-        # stream login — trước đây crawl luôn chạy không xác thực.
-        auth_session: AuthSession | None = None
-        auth_ok = False
-        login_cookies: Any = None
-        if auth_login or auth_user or auth_pass or auth_token:
-            auth_session = AuthSession(
-                base_url=target,
-                login_path=auth_login or "/api/v1/vulnerable/auth/login/",
-                username=auth_user or "",
-                password=auth_pass or "",
-                token=auth_token or None,
-            )
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0)) as _login_client:
-                auth_ok = await auth_session.login_async(_login_client)
-                login_cookies = getattr(_login_client, "cookies", None)
         if source == "captured":
             captured_cases = _CAPTURE_STORE.to_test_cases(target, campaign=campaign)
             if captured_cases:
@@ -646,13 +723,16 @@ async def attack_stream(
                         await asyncio.sleep(min(5.0, 0.5 * (2 ** attempt)))
                         continue
                     # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
+                    # Ghi đè thẳng bằng update(): _with_auth dùng setdefault
+                    # nên nếu dùng lại nó ở đây thì request gửi lại vẫn mang
+                    # token CŨ đã hết hạn (header đã có sẵn Authorization).
                     if (
                         resp.status_code == 401
                         and auth_session is not None
                         and (auth_session.username or auth_session.password)
                         and await auth_session.refresh_async(client)
                     ):
-                        headers = _with_auth(dict(headers))
+                        headers.update(auth_session.auth_headers())
                         resp = await client.request(
                             method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
                         )
@@ -818,7 +898,13 @@ async def attack_stream(
                     #   chứng minh khai thác được).
                     # Các verdict khác (BLOCKED, BYPASSED_REDACTED...) giữ
                     # nguyên. SQLi giữ nguyên vì đã có blind/OOB riêng.
-                    confirmed = confirm_exploitation(family, current_payload, body_text)
+                    # Chỉ xác nhận trên 2xx: 403 của WAF echo lại payload
+                    # không phải khai thác thành công.
+                    confirmed = (
+                        confirm_exploitation(family, current_payload, body_text, status_code=status_code, content_type=content_type)
+                        if 200 <= status_code < 300
+                        else False
+                    )
                     if verdict in ("EXPLOITED", "PASSED_WAF") and needs_exploitation_confirmation(family):
                         verdict = "EXPLOITED" if confirmed else "PASSED_WAF"
                     if strategy == "dqn" and attempt > 1:
@@ -947,18 +1033,22 @@ async def attack_stream(
                 if oob and not case_bypassed and family.upper() == "SSRF":
                     try:
                         global _OOB_SERVER
+                        # Giữ tham chiếu local trong lock: stream khác đổi
+                        # server giữa chừng (stop + tạo mới) không được đá
+                        # chết socket/callback của stream này.
                         with _OOB_LOCK:
                             if _OOB_SERVER is None:
                                 _OOB_SERVER = OOBCallbackServer()
                                 _OOB_SERVER.start()
-                        token = _OOB_SERVER.new_token("ssrf")
-                        callback = _OOB_SERVER.callback_url(token)
+                            oob_srv = _OOB_SERVER
+                        token = oob_srv.new_token("ssrf")
+                        callback = oob_srv.callback_url(token)
                         o_m, o_u, o_p, o_j, o_f, o_files, o_content, o_theaders = _build_http_request_parts(target, case, callback)
                         await client.request(
                             method=o_m, url=o_u, params=o_p, json=o_j, data=o_f, files=o_files, content=o_content,
                             headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(o_theaders or {})},
                         )
-                        hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
+                        hits = await asyncio.to_thread(oob_srv.wait_for_hit, token, 5.0)
                         yield ("oob",
                             {
                                 "case_index": idx_case + 1,
@@ -977,21 +1067,25 @@ async def attack_stream(
                 if oob_dns_domain and not case_bypassed and family.upper() in ("SSRF", "XXE"):
                     try:
                         global _DNS_OOB_SERVER
+                        # Giữ tham chiếu local trong lock: stream B yêu cầu
+                        # domain khác không được stop() server của stream A
+                        # đang wait_for_hit() (race cũ ở dòng này).
                         with _DNS_OOB_LOCK:
                             if _DNS_OOB_SERVER is None or _DNS_OOB_SERVER.domain != oob_dns_domain.strip().lower():
                                 if _DNS_OOB_SERVER is not None:
                                     _DNS_OOB_SERVER.stop()
                                 _DNS_OOB_SERVER = DNSCallbackServer(host="0.0.0.0", port=oob_dns_port, domain=oob_dns_domain.strip())
                                 _DNS_OOB_SERVER.start()
-                        dns_token = _DNS_OOB_SERVER.new_token(family.lower())
-                        dns_name = _DNS_OOB_SERVER.dns_name(dns_token)
+                            dns_srv = _DNS_OOB_SERVER
+                        dns_token = dns_srv.new_token(family.lower())
+                        dns_name = dns_srv.dns_name(dns_token)
                         dns_payload = build_dns_oob_payload(family, dns_name)
                         d_m, d_u, d_p, d_j, d_f, d_files, d_content, d_theaders = _build_http_request_parts(target, case, dns_payload)
                         await client.request(
                             method=d_m, url=d_u, params=d_p, json=d_j, data=d_f, files=d_files, content=d_content,
                             headers={**_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)), **(d_theaders or {})},
                         )
-                        dns_hits = await asyncio.to_thread(_DNS_OOB_SERVER.wait_for_hit, dns_token, 5.0)
+                        dns_hits = await asyncio.to_thread(dns_srv.wait_for_hit, dns_token, 5.0)
                         yield ("dns_oob",
                             {
                                 "case_index": idx_case + 1,
@@ -1243,6 +1337,60 @@ _CONSOLES_HTML = """<!doctype html>
     </div>
   </section>
 
+  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr 1fr 1fr; border-bottom: 1px solid #1e2433;">
+    <div>
+      <label>Login path</label>
+      <input id="auth_login" value="/api/v1/vulnerable/auth/login/" title="Endpoint đăng nhập (POST JSON username/password)" />
+    </div>
+    <div>
+      <label>Auth user</label>
+      <input id="auth_user" placeholder="tài khoản lab (để trống nếu chỉ dùng token)" />
+    </div>
+    <div>
+      <label>Auth pass</label>
+      <input id="auth_pass" type="password" placeholder="mật khẩu (chỉ gửi qua POST /api/auth/login)" />
+    </div>
+    <div>
+      <label>Auth token (tĩnh)</label>
+      <input id="auth_token" placeholder="Bearer token có sẵn (nếu có)" />
+    </div>
+    <div>
+      <label>Proxy prefix</label>
+      <input id="auth_proxy_prefix" value="/api/proxy" title="/api/proxy khi target là Gateway :8000 — để trống khi bắn thẳng API gốc :5000" />
+    </div>
+    <div>
+      <label>Crawl có auth</label>
+      <label style="text-transform:none;font-size:12px;color:#e2e8f0"><input id="crawl" type="checkbox" style="width:auto" /> Crawl đa trang (dùng chung phiên login)</label>
+    </div>
+    <div>
+      <label>Payload variants</label>
+      <input id="payload_variants" type="number" min="1" max="5" value="1" />
+    </div>
+  </section>
+
+  <section class="controls" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr auto; border-bottom: 1px solid #1e2433;">
+    <div>
+      <label>Retries (429/5xx)</label>
+      <input id="retries" type="number" min="0" max="3" value="1" />
+    </div>
+    <div>
+      <label>Concurrency</label>
+      <input id="concurrency" type="number" min="1" max="10" value="1" title="Số case chạy song song (SSE as_completed)" />
+    </div>
+    <div>
+      <label>DNS OOB domain</label>
+      <input id="oob_dns_domain" placeholder="oob.example.com (cần NS trỏ về listener)" />
+    </div>
+    <div>
+      <label>DNS OOB port</label>
+      <input id="oob_dns_port" type="number" min="1" max="65535" value="53" />
+    </div>
+    <div>
+      <label>Run history</label>
+      <button id="btn-runs" class="btn-recon btn-sm" style="white-space:nowrap">Run history (/api/runs)</button>
+    </div>
+  </section>
+
   <section class="capture-bar">
     <div class="capture-group">
       <span style="color:#94a3b8">Intercept Proxy (Burp-style):</span>
@@ -1426,7 +1574,7 @@ _CONSOLES_HTML = """<!doctype html>
         const res = await fetch("/api/recon", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign})
+          body: JSON.stringify({target_url, spec_url: spec_url || null, campaign, crawl: document.getElementById("crawl").checked, payload_variants: parseInt(document.getElementById("payload_variants").value || "1", 10)})
         });
         const rawText = await res.text();
         let d = {};
@@ -1461,13 +1609,42 @@ _CONSOLES_HTML = """<!doctype html>
       document.getElementById("run-state").textContent = "Stopped";
     };
 
-    document.getElementById("btn-attack").onclick = () => {
+    document.getElementById("btn-attack").onclick = async () => {
       if (es) { es.close(); es = null; }
       const target_url = document.getElementById("target_url").value.trim();
       const spec_url = document.getElementById("spec_url").value.trim();
       const strategy = document.getElementById("strategy").value;
       const campaign = document.getElementById("campaign").value;
       const max_attempts = document.getElementById("max_attempts").value;
+
+      // Đăng nhập trước (nếu điền auth): POST /api/auth/login, lấy
+      // session_id. Mật khẩu/token KHÔNG đi qua URL của EventSource.
+      let auth_session_id = null;
+      const auth_user = document.getElementById("auth_user").value.trim();
+      const auth_pass = document.getElementById("auth_pass").value;
+      const auth_token = document.getElementById("auth_token").value.trim();
+      if (auth_user || auth_pass || auth_token) {
+        const login_path = document.getElementById("auth_login").value.trim() || "/api/v1/vulnerable/auth/login/";
+        const proxy_prefix = document.getElementById("auth_proxy_prefix").value.trim();
+        try {
+          const lres = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({target_url, login_path, username: auth_user, password: auth_pass, token: auth_token || null, proxy_prefix})
+          });
+          const ld = await lres.json();
+          if (!lres.ok) {
+            document.getElementById("run-state").textContent = "Login failed";
+            document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(ld.detail || "Login failed")}</div>`;
+            return;
+          }
+          auth_session_id = ld.session_id;
+        } catch (err) {
+          document.getElementById("run-state").textContent = "Login error";
+          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+          return;
+        }
+      }
 
       const qs = new URLSearchParams({
         target_url,
@@ -1482,9 +1659,19 @@ _CONSOLES_HTML = """<!doctype html>
         jitter_ms: document.getElementById("jitter_ms").value || "0",
         xff_rotate: document.getElementById("xff_rotate").checked ? "true" : "false",
         blind: document.getElementById("blind").checked ? "true" : "false",
-        oob: document.getElementById("oob").checked ? "true" : "false"
+        oob: document.getElementById("oob").checked ? "true" : "false",
+        crawl: document.getElementById("crawl").checked ? "true" : "false",
+        payload_variants: document.getElementById("payload_variants").value || "1",
+        retries: document.getElementById("retries").value || "1",
+        concurrency: document.getElementById("concurrency").value || "1"
       });
       if (spec_url) qs.set("spec_url", spec_url);
+      const oob_dns_domain = document.getElementById("oob_dns_domain").value.trim();
+      if (oob_dns_domain) {
+        qs.set("oob_dns_domain", oob_dns_domain);
+        qs.set("oob_dns_port", document.getElementById("oob_dns_port").value || "53");
+      }
+      if (auth_session_id) qs.set("auth_session_id", auth_session_id);
 
       document.getElementById("probe-rows").innerHTML = "";
       probeMap.clear();
@@ -1534,6 +1721,11 @@ _CONSOLES_HTML = """<!doctype html>
         tr.innerHTML = `<td>blind</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>time_blind</td><td>—</td><td>${d.baseline_ms} ms</td><td>${d.confirmed ? "CONFIRMED" : "not confirmed"}</td>`;
         document.getElementById("probe-rows").appendChild(tr);
       });
+      es.addEventListener("auth", (ev) => {
+        const d = JSON.parse(ev.data);
+        const line = `Auth: logged_in=${d.logged_in} has_token=${d.has_token}`;
+        document.getElementById("inspector").innerHTML += `<div><b>Auth</b></div><pre>${esc(line)}</pre>`;
+      });
       es.addEventListener("oob", (ev) => {
         const d = JSON.parse(ev.data);
         blindOobResults.push({ kind: "oob", family: d.family, endpoint: d.endpoint, hit: d.hit, callback_url: d.callback_url || null });
@@ -1541,6 +1733,15 @@ _CONSOLES_HTML = """<!doctype html>
         document.getElementById("inspector").innerHTML += `<div><b>OOB callback</b></div><pre>${esc(line)}</pre>`;
         const tr = document.createElement("tr");
         tr.innerHTML = `<td>oob</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>oob_callback</td><td>—</td><td>—</td><td>${d.hit ? "HIT" : "no hit"}</td>`;
+        document.getElementById("probe-rows").appendChild(tr);
+      });
+      es.addEventListener("dns_oob", (ev) => {
+        const d = JSON.parse(ev.data);
+        blindOobResults.push({ kind: "dns_oob", family: d.family, endpoint: d.endpoint, hit: d.hit, dns_name: d.dns_name || null });
+        const line = `DNS OOB ${d.family} ${d.endpoint}: ${d.hit ? "HIT " + d.dns_name : "no hit"}`;
+        document.getElementById("inspector").innerHTML += `<div><b>DNS OOB</b></div><pre>${esc(line)}</pre>`;
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>dns</td><td><b>—</b> ${esc(d.endpoint)}</td><td>${esc(d.family)}</td><td>dns_oob</td><td>—</td><td>—</td><td>${d.hit ? "HIT" : "no hit"}</td>`;
         document.getElementById("probe-rows").appendChild(tr);
       });
       es.addEventListener("done", (ev) => {
@@ -1555,6 +1756,17 @@ _CONSOLES_HTML = """<!doctype html>
         setAttackRunning(false);
         if (es) { es.close(); es = null; }
       };
+    };
+
+    document.getElementById("btn-runs").onclick = async () => {
+      try {
+        const res = await fetch("/api/runs");
+        const d = await res.json();
+        const lines = (d.runs || []).map(r => `${r.run_id} | ${r.started_at} | ${r.campaign} | ${r.mode} | ${r.target_url} | ${r.n_results} results${r.resumed_from ? " | resumed from " + r.resumed_from : ""}`).join("\\n");
+        document.getElementById("inspector").innerHTML = `<div><b>Run history (${d.count}):</b></div><pre>${esc(lines || "(no runs yet — chạy campaign CLI rồi xem lại ở đây)")}</pre>`;
+      } catch (err) {
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+      }
     };
 
     document.getElementById("btn-logic").onclick = async () => {

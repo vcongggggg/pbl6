@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import logging
 import random
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Sequence
@@ -89,14 +89,23 @@ def needs_exploitation_confirmation(family: str) -> bool:
     )
 
 
-def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
+def confirm_exploitation(
+    family: str,
+    payload: str,
+    body_text: str,
+    status_code: int | None = None,
+    content_type: str | None = None,
+) -> bool:
     """Xác nhận khai thác thành công bằng bằng chứng trong response, thay vì
     chỉ tin keyword heuristic (verdict EXPLOITED cũ).
 
-    - XSS: canary `PBL6_XSS` trong payload xuất hiện nguyên văn trong
-      response (giải mã HTML entity + không phân biệt hoa thường) — tức là
-      payload bị phản chiếu ra trang. Chỉ canary mới được tính: kiểm tra
-      thẻ `<script` chung chung sẽ false positive vì trang bình thường
+    - XSS: canary `PBL6_XSS` trong payload xuất hiện NGUYÊN VĂN (không qua
+      html.unescape) trong ngữ cảnh thực thi — thẻ `<script>` thô, event
+      handler (`on*=...`) hoặc `javascript:` URL — trên response 2xx
+      text/html. Trang đã escape (`&lt;script&gt;...`) hoặc API JSON chỉ
+      echo lại canary trong `{"error": ...}` KHÔNG được tính: đó là phản
+      chiếu đã vô hại, không phải XSS thật. Chỉ canary mới được tính: kiểm
+      tra thẻ `<script` chung chung sẽ false positive vì trang bình thường
       cũng chứa thẻ script. Mọi payload XSS do tool sinh ra đều mang
       canary này (baseline + mọi tamper đều giữ nguyên nó).
     - Traversal: response chứa nội dung thật của file đích (dòng `root:x:0:0`
@@ -106,18 +115,37 @@ def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
     - SQLi và họ khác: False — SQLi đã có xác nhận riêng bằng time-based
       blind (BlindVerifier) và OOB; các họ còn lại chưa có cơ chế xác nhận.
 
-    Trả False khi body trống hoặc không khớp dấu hiệu nào. Đây là tín hiệu
-    xác nhận (confirmation), không phải chẩn đoán tuyệt đối: phản chiếu vẫn
-    có thể chưa đủ để thực thi (vd: XSS bị CSP chặn), nhưng đã mạnh hơn
-    nhiều so với việc chỉ thấy keyword trong response.
+    Khi caller truyền status_code thì chỉ xác nhận trên 2xx (response 403
+    của WAF echo lại payload KHÔNG phải khai thác thành công). Trả False
+    khi body trống hoặc không khớp dấu hiệu nào. Đây là tín hiệu xác nhận
+    (confirmation), không phải chẩn đoán tuyệt đối: phản chiếu vẫn có thể
+    chưa đủ để thực thi (vd: XSS bị CSP chặn), nhưng đã mạnh hơn nhiều so
+    với việc chỉ thấy keyword trong response.
     """
     if not body_text or not payload:
         return False
+    if status_code is not None and not (200 <= status_code < 300):
+        return False
     fam = (family or "").upper()
     if "XSS" in fam:
-        decoded = html.unescape(body_text).lower()
+        if content_type is not None:
+            ctype = content_type.lower()
+            if "text/html" not in ctype and "application/xhtml+xml" not in ctype:
+                return False
+        raw = body_text.lower()
         sent = payload.lower()
-        return "pbl6_xss" in sent and "pbl6_xss" in decoded
+        if "pbl6_xss" not in sent or "pbl6_xss" not in raw:
+            return False
+        # Canary phải nằm trong ngữ cảnh thực thi CHƯA escape: thẻ <script>
+        # thô, event handler, hoặc javascript: URL. Dạng đã escape
+        # (&lt;script&gt;...) không khớp các mẫu này nên bị loại.
+        if re.search(r"<script[^>]*>[^<]*pbl6_xss", raw, re.DOTALL):
+            return True
+        if re.search(r"on\w+\s*=\s*[^>]*pbl6_xss", raw):
+            return True
+        if re.search(r"javascript\s*:[^>]*pbl6_xss", raw):
+            return True
+        return False
     if "TRAVERSAL" in fam or "PATH" in fam or "LFI" in fam:
         return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
     if "CMD" in fam or "COMMAND" in fam:
@@ -334,6 +362,12 @@ class HttpDispatcher:
         self.xff_rotate = xff_rotate
         self._rng = random.Random(seed)
         self.last_user_agent: str | None = None
+        # Khóa cho chạy song song (--concurrency > 1): random.Random không
+        # thread-safe, cookie jar + token dùng chung cũng vậy — mọi thread
+        # đi qua cùng dispatcher phải khóa khi xoay UA/XFF/jitter và khi
+        # login lại sau 401 (xem dispatch()).
+        self._rng_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
         # Phiên đăng nhập (tùy chọn): login trước, gắn token vào mọi request,
         # login lại 1 lần khi gặp 401. Cookie phiên do client giữ tự động.
         self.auth = auth
@@ -357,7 +391,8 @@ class HttpDispatcher:
     def _next_user_agent(self) -> str:
         if not self.rotate_ua:
             return LAB_USER_AGENT
-        return pick_user_agent(self._rng, self.user_agents)
+        with self._rng_lock:
+            return pick_user_agent(self._rng, self.user_agents)
 
     def dispatch(
         self,
@@ -390,9 +425,12 @@ class HttpDispatcher:
         if self.auth is not None and self.auth.header_name not in req_headers:
             req_headers.update(self.auth.auth_headers())
         if self.xff_rotate and "X-Forwarded-For" not in req_headers:
-            req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
-        self.last_user_agent = req_headers["User-Agent"]
+            with self._rng_lock:
+                req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
+        with self._rng_lock:
+            self.last_user_agent = req_headers["User-Agent"]
 
+        old_token = self.auth.token if self.auth is not None else None
         result = self._request_once(
             method=method,
             target_url=target_url,
@@ -405,13 +443,21 @@ class HttpDispatcher:
             content=content,
         )
         # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
+        # Double-checked locking: thread khác có thể đã login lại trong lúc
+        # thread này chờ khóa — khi đó token đã đổi thì dùng token mới gửi
+        # lại, khỏi login lần nữa (tránh spam login / khóa tài khoản).
         if (
             result.status_code == 401
             and self.auth is not None
             and (self.auth.username or self.auth.password)
         ):
-            if self.auth.login(self._client):
-                req_headers.update(self.auth.auth_headers())
+            with self._auth_lock:
+                if self.auth.token is not None and self.auth.token != old_token:
+                    req_headers.update(self.auth.auth_headers())
+                elif self.auth.login(self._client):
+                    req_headers.update(self.auth.auth_headers())
+                else:
+                    return result
                 result = self._request_once(
                     method=method,
                     target_url=target_url,
@@ -443,7 +489,8 @@ class HttpDispatcher:
         # Jitter: trễ ngẫu nhiên trước mỗi request để phá nhịp đều đặn (chỉ khi bật).
         if self.jitter:
             lo, hi = self.jitter
-            delay = self._rng.uniform(min(lo, hi), max(lo, hi))
+            with self._rng_lock:
+                delay = self._rng.uniform(min(lo, hi), max(lo, hi))
             if delay > 0:
                 time.sleep(delay)
 

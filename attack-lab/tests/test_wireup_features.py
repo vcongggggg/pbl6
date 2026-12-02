@@ -213,7 +213,7 @@ def test_oob_callback_server_records_hit() -> None:
         assert server.is_running
         token = server.new_token("ssrf")
         assert server.hits(token) == []
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
             resp = client.get(server.callback_url(token), headers={"User-Agent": "fetch-test"})
         assert resp.status_code == 200
         hits = server.wait_for_hit(token, timeout=2.0)
@@ -239,7 +239,7 @@ def test_oob_probe_wired_into_runner_flow() -> None:
                 captured.append(url)
                 if url.startswith(server.base_url):
                     # Giả lập server mục tiêu fetch URL callback (SSRF thật).
-                    with httpx.Client(timeout=5.0) as client:
+                    with httpx.Client(timeout=5.0, trust_env=False) as client:
                         client.get(url)
                     return DispatchResult(status_code=200, response_body="fetched", latency_ms=5.0,
                                           is_blocked=False, confirmed_bypass=False)

@@ -657,7 +657,19 @@ def execute_endpoint_test(
         # canary XSS, nội dung file thật, output lệnh thật). `bypassed` vẫn
         # giữ nghĩa cũ (payload vượt WAF) để không đổi luồng chain/break;
         # `confirmed` là tín hiệu riêng, mạnh hơn, ghi vào report.
-        round_confirmed = confirm_exploitation(family, current_payload, dispatch_res.response_body)
+        # Chỉ xác nhận trên 2xx không bị chặn: response 403 của WAF echo
+        # lại payload KHÔNG phải khai thác thành công.
+        round_confirmed = (
+            confirm_exploitation(
+                family,
+                current_payload,
+                dispatch_res.response_body,
+                status_code=dispatch_res.status_code,
+                content_type=dispatch_res.headers.get("content-type"),
+            )
+            if 200 <= dispatch_res.status_code < 300 and not dispatch_res.is_blocked
+            else False
+        )
         case_confirmed = case_confirmed or round_confirmed
         round_info = {
             "round": attempt,
@@ -797,6 +809,7 @@ def execute_endpoint_test(
             blind_verification = blind_verifier.verify(family, _measure)
             if blind_verification.get("confirmed"):
                 bypassed = True
+                case_confirmed = True
                 last_attempts = blind_verification.get("attempts") or []
                 if last_attempts:
                     win_payload = last_attempts[-1]["payload"]
@@ -837,6 +850,7 @@ def execute_endpoint_test(
             oob_result = {"token": token, "callback_url": callback, "hit": bool(hits), "hits": hits}
             if hits:
                 bypassed = True
+                case_confirmed = True
                 current_technique = "oob_callback_hit"
                 current_payload = callback
                 oob_path, _, _, _, _, _, _ = _request_parts_for_payload(case, callback)
@@ -879,6 +893,7 @@ def execute_endpoint_test(
             dns_result = {"token": dns_token, "dns_name": dns_name, "payload": dns_payload, "hit": bool(dns_hits), "hits": dns_hits}
             if dns_hits:
                 bypassed = True
+                case_confirmed = True
                 current_technique = "dns_oob_hit"
                 current_payload = dns_payload
         except Exception as exc:
@@ -1246,12 +1261,35 @@ def run_campaign(
     all_latencies: list[float] = []
     all_threat_scores: list[float] = []
 
+    # Lưu run tăng dần (fix --resume): tạo dòng runs TRƯỚC khi campaign
+    # chạy để Ctrl-C/crash giữa chừng vẫn còn tiến độ trong runs.db; mỗi
+    # case xong ghi ngay bằng save_result(), cuối campaign cập nhật summary
+    # + kết quả đã gộp bằng update_run().
+    _saved_cases = resume_full_cases if resume_full_cases is not None else test_cases
+    _saved_case_index = {case_key(c): i for i, c in enumerate(_saved_cases)}
+    _saved_count = [0]
+    started_at = datetime.now(timezone.utc).isoformat()
+    _store: RunStore | None = None
+    _run_id: str | None = None
+    try:
+        _store = RunStore(output_path.parent / "runs.db")
+        _run_id = _store.create_run(
+            {"campaign": campaign, "mode": mode, "target_url": target, "timestamp": started_at},
+            _saved_cases,
+            resumed_from=resumed_from,
+        )
+        logger.info("Created campaign run %s in store %s", _run_id, output_path.parent / "runs.db")
+    except Exception as exc:
+        logger.warning("Không tạo được run trong store: %s", exc)
+        _store = None
+        _run_id = None
+
     # Lock cho DQN advisor khi chạy song song: recommend đọc _session_bias
     # và chạy forward — khóa để 2 thread không đọc/ghi lệch nhau.
     advisor_lock = threading.Lock() if concurrency > 1 and advisor is not None else None
 
     def _run_one(case: dict[str, Any]) -> dict[str, Any]:
-        return execute_endpoint_test(
+        res = execute_endpoint_test(
             case=case,
             dispatcher=dispatcher,
             engine=engine,
@@ -1266,6 +1304,18 @@ def run_campaign(
             advisor_lock=advisor_lock,
             dns_server=dns_server,
         )
+        # Ghi tăng dần: case xong là có ngay trong runs.db (kể cả khi
+        # campaign bị ngắt sau đó). Index theo _saved_cases để resume gộp
+        # đúng thứ tự case gốc.
+        if _store is not None and _run_id is not None:
+            idx = _saved_case_index.get(case_key(case))
+            if idx is not None:
+                try:
+                    _store.save_result(_run_id, idx, res)
+                    _saved_count[0] += 1
+                except Exception as exc:
+                    logger.debug("Không lưu được kết quả case vào store: %s", exc)
+        return res
 
     try:
         # Concurrency: >1 thì chạy các case song song bằng thread pool (kết quả
@@ -1357,6 +1407,16 @@ def run_campaign(
             oob_server.stop()
         if dns_server is not None:
             dns_server.stop()
+        # Campaign bị ngắt (Ctrl-C/crash): để lại summary tiến độ đã chạy
+        # được — các kết quả đã xong vẫn nằm trong runs.db nhờ save_result().
+        if _store is not None and _run_id is not None:
+            try:
+                _store.update_summary(
+                    _run_id,
+                    {"status": "interrupted", "results_saved": _saved_count[0], "total_cases": len(_saved_cases)},
+                )
+            except Exception:
+                pass
 
     if resumed_from is not None and resume_full_cases:
         # Gộp kết quả cũ + mới theo đúng thứ tự case gốc, tính lại summary.
@@ -1397,7 +1457,7 @@ def run_campaign(
         "target_url": target,
         "dry_run": dry_run,
         "max_rounds": max_rounds,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": started_at,
         "summary": summary,
         "stealth": {
             "rotate_ua": rotate_ua,
@@ -1421,14 +1481,22 @@ def run_campaign(
 
     # Lưu run vào store (SQLite) để xem lịch sử + resume sau này. Dry-run
     # cũng lưu (store nằm cạnh output_path, trong pytest là thư mục tạm).
+    # Run đã tạo trước campaign (create_run) + ghi tăng dần: chỉ cập nhật
+    # summary + kết quả đã gộp; nếu tạo trước thất bại thì lưu mới như cũ.
     run_id: str | None = None
     try:
-        _store = RunStore(output_path.parent / "runs.db")
-        _saved_cases = resume_full_cases if resume_full_cases is not None else test_cases
-        run_id = _store.save_run(report, _saved_cases, resumed_from=resumed_from)
-        _store.close()
-        report["run_id"] = run_id
-        logger.info("Saved campaign run %s to store %s", run_id, output_path.parent / "runs.db")
+        if _store is not None and _run_id is not None:
+            _store.update_run(_run_id, report)
+            run_id = _run_id
+            _store.close()
+            report["run_id"] = run_id
+            logger.info("Updated campaign run %s in store %s", run_id, output_path.parent / "runs.db")
+        else:
+            _store = RunStore(output_path.parent / "runs.db")
+            run_id = _store.save_run(report, _saved_cases, resumed_from=resumed_from)
+            _store.close()
+            report["run_id"] = run_id
+            logger.info("Saved campaign run %s to store %s", run_id, output_path.parent / "runs.db")
     except Exception as exc:
         logger.warning("Không lưu được run vào store: %s", exc)
 

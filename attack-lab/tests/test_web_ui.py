@@ -418,8 +418,9 @@ def test_online_rl_session_adaptation_and_sitemap_discovery() -> None:
 
 
 def test_stream_auth_login_attaches_token_to_probes() -> None:
-    """Stream với ?auth_login/--auth-user/--auth-pass: login 1 lần rồi mọi
-    probe mang Authorization: Bearer <token>; event auth + done báo trạng thái."""
+    """Login qua POST /api/auth/login rồi stream với ?auth_session_id=:
+    login 1 lần, mọi probe mang Authorization: Bearer <token>; event auth
+    + done báo trạng thái. Mật khẩu KHÔNG đi qua URL nữa."""
     fake_cases = [
         {
             "endpoint": "/api/books/search",
@@ -476,10 +477,21 @@ def test_stream_auth_login_attaches_token_to_probes() -> None:
         ),
         patch.object(web_ui.httpx, "AsyncClient", _FakeAuthAsyncClient),
     ):
+        r_login = test_client.post(
+            "/api/auth/login",
+            json={
+                "target_url": "http://127.0.0.1:8000",
+                "login_path": "/api/v1/vulnerable/auth/login/",
+                "username": "u1",
+                "password": "p1",
+            },
+        )
+        assert r_login.status_code == 200
+        session_id = r_login.json()["session_id"]
+        assert session_id
         r_stream = test_client.get(
             "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=dqn"
-            "&max_attempts=3&max_cases=1"
-            "&auth_login=/api/v1/vulnerable/auth/login/&auth_user=u1&auth_pass=p1"
+            f"&max_attempts=3&max_cases=1&auth_session_id={session_id}"
         )
         assert r_stream.status_code == 200
 
@@ -658,8 +670,8 @@ def test_crawler_sends_auth_session_token() -> None:
 
 
 def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
-    """Stream ?crawl= + auth: login trước recon, session đã login (có token)
-    được truyền vào _synthesize_cases để crawl dùng."""
+    """Stream ?crawl= + auth_session_id: session đã login (có token) qua
+    POST /api/auth/login được truyền vào _synthesize_cases để crawl dùng."""
     fake_cases = [
         {
             "endpoint": "/api/books/search",
@@ -714,10 +726,20 @@ def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
         patch.object(web_ui, "_synthesize_cases", _recording_synthesize),
         patch.object(web_ui.httpx, "AsyncClient", _FakeAuthAsyncClient),
     ):
+        r_login = test_client.post(
+            "/api/auth/login",
+            json={
+                "target_url": "http://127.0.0.1:8000",
+                "login_path": "/api/v1/vulnerable/auth/login/",
+                "username": "u1",
+                "password": "p1",
+            },
+        )
+        assert r_login.status_code == 200
+        session_id = r_login.json()["session_id"]
         r_stream = test_client.get(
             "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static"
-            "&max_attempts=1&max_cases=1&crawl=true"
-            "&auth_login=/api/v1/vulnerable/auth/login/&auth_user=u1&auth_pass=p1"
+            f"&max_attempts=1&max_cases=1&crawl=true&auth_session_id={session_id}"
         )
         assert r_stream.status_code == 200
 
