@@ -496,3 +496,237 @@ def test_stream_auth_login_attaches_token_to_probes() -> None:
     assert events["done"][0]["auth"]["used"] is True
     # Mọi request sau login (baseline + 2 probe) đều mang token.
     assert seen_auth == ["Bearer stream-tok"] * 3
+
+
+def _parse_stream_events(text: str) -> dict[str, list[dict]]:
+    events: dict[str, list[dict]] = {}
+    for block in text.strip().split("\n\n"):
+        lines = block.splitlines()
+        ev_names = [ln[7:].strip() for ln in lines if ln.startswith("event:")]
+        data_ln = next((ln[5:].strip() for ln in lines if ln.startswith("data:")), None)
+        if ev_names and data_ln:
+            events.setdefault(ev_names[0], []).append(json.loads(data_ln))
+    return events
+
+
+def test_stream_parallel_cases_with_concurrency() -> None:
+    """Stream ?concurrency=2: 2 case chạy song song, đủ 2 probe, done tổng hợp đúng."""
+    fake_cases = [
+        {
+            "endpoint": "/api/books/search",
+            "method": "GET",
+            "family": "SQL_INJECTION",
+            "campaign": "sqli",
+            "param_name": "q",
+            "request_type": "query",
+            "baseline_payload": "' OR 1=1--",
+            "extra_fields": {},
+            "bypass_keywords": [],
+        },
+        {
+            "endpoint": "/api/users/search",
+            "method": "GET",
+            "family": "SQL_INJECTION",
+            "campaign": "sqli",
+            "param_name": "name",
+            "request_type": "query",
+            "baseline_payload": "' OR 1=1--",
+            "extra_fields": {},
+            "bypass_keywords": [],
+        },
+    ]
+
+    class _Always200AsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def request(self, *args, **kwargs):
+            return httpx.Response(200, text='{"results":[]}', headers={"content-type": "application/json"})
+
+    test_client = TestClient(web_ui.app)
+    with (
+        patch.object(
+            web_ui,
+            "_synthesize_cases",
+            return_value=(
+                {
+                    "target_url": "http://127.0.0.1:8000",
+                    "spec_source": "mock_openapi",
+                    "endpoints_discovered": 2,
+                    "cases_synthesized": 2,
+                    "used_fallback": False,
+                    "endpoints": [],
+                },
+                fake_cases,
+            ),
+        ),
+        patch.object(web_ui.httpx, "AsyncClient", _Always200AsyncClient),
+    ):
+        r_stream = test_client.get(
+            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static"
+            "&max_attempts=1&max_cases=2&concurrency=2"
+        )
+        assert r_stream.status_code == 200
+
+    events = _parse_stream_events(r_stream.text)
+    assert len(events["start"]) == 1
+    assert len(events["probe"]) == 2
+    assert {p["case_index"] for p in events["probe"]} == {1, 2}
+    assert all(p["verdict"] == "PASSED_WAF" for p in events["probe"])
+    assert events["done"][0]["sent"] == 2
+    assert events["done"][0]["exploited"] == 0
+    # done là event cuối cùng của stream.
+    last_block = r_stream.text.strip().split("\n\n")[-1]
+    assert "event: done" in last_block
+
+
+def test_stream_concurrency_param_validated() -> None:
+    """?concurrency= ngoài [1, 10] bị từ chối (422)."""
+    test_client = TestClient(web_ui.app)
+    for bad in ("0", "11"):
+        r = test_client.get(f"/api/attack/stream?target_url=http://127.0.0.1:8000&concurrency={bad}")
+        assert r.status_code == 422
+
+
+def test_synthesize_cases_crawl_uses_shared_auth_session() -> None:
+    """_synthesize_cases(crawl=True, auth=session) truyền session vào Crawler;
+    không có auth thì crawl ẩn danh (auth=None)."""
+    from agent.tools import AuthSession
+
+    session = AuthSession(base_url="http://127.0.0.1:8000", username="u", password="p", token="tok-xyz")
+    seen: dict[str, object] = {}
+
+    class _RecordingCrawler:
+        def __init__(self, base_url, auth=None, **kwargs):
+            seen["auth"] = auth
+            seen["base_url"] = base_url
+
+        def crawl(self):
+            class _R:
+                def to_dict(self):
+                    return {"endpoints": []}
+
+            return _R()
+
+    fake_spec = {
+        "openapi": "3.0.3",
+        "info": {"title": "Target API", "version": "1.0.0"},
+        "paths": {
+            "/api/books/search": {
+                "get": {
+                    "summary": "Search books",
+                    "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "OK"}},
+                }
+            },
+        },
+    }
+    with (
+        patch.object(web_ui.APIReconAgent, "_http_get_json", return_value=fake_spec),
+        patch.object(web_ui, "Crawler", _RecordingCrawler),
+    ):
+        meta, cases = web_ui._synthesize_cases("http://127.0.0.1:8000", None, "all", crawl=True, auth=session)
+    assert seen["auth"] is session
+    assert seen["base_url"] == "http://127.0.0.1:8000"
+    assert len(cases) >= 1
+    assert meta["endpoints_discovered"] >= 1
+
+    seen.clear()
+    with (
+        patch.object(web_ui.APIReconAgent, "_http_get_json", return_value=fake_spec),
+        patch.object(web_ui, "Crawler", _RecordingCrawler),
+    ):
+        web_ui._synthesize_cases("http://127.0.0.1:8000", None, "all", crawl=True)
+    assert seen["auth"] is None
+
+
+def test_crawler_sends_auth_session_token() -> None:
+    """Crawler(auth=session) gắn Authorization: Bearer <token> vào mọi request."""
+    from agent.crawler import Crawler
+    from agent.tools import AuthSession
+
+    session = AuthSession(base_url="http://127.0.0.1:8000", token="tok-xyz")
+    assert Crawler(base_url="http://127.0.0.1:8000", auth=session)._headers()["Authorization"] == "Bearer tok-xyz"
+    assert "Authorization" not in Crawler(base_url="http://127.0.0.1:8000")._headers()
+
+
+def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
+    """Stream ?crawl= + auth: login trước recon, session đã login (có token)
+    được truyền vào _synthesize_cases để crawl dùng."""
+    fake_cases = [
+        {
+            "endpoint": "/api/books/search",
+            "method": "GET",
+            "family": "SQL_INJECTION",
+            "campaign": "sqli",
+            "param_name": "q",
+            "request_type": "query",
+            "baseline_payload": "' OR 1=1--",
+            "extra_fields": {},
+            "bypass_keywords": [],
+        }
+    ]
+    seen: dict[str, object] = {}
+    seen_auth: list[str] = []
+
+    def _recording_synthesize(target, spec, campaign, payload_variants=1, crawl=False, auth=None):
+        seen["auth"] = auth
+        seen["crawl"] = crawl
+        return (
+            {
+                "target_url": "http://127.0.0.1:8000",
+                "spec_source": "mock_openapi",
+                "endpoints_discovered": 1,
+                "cases_synthesized": 1,
+                "used_fallback": False,
+                "endpoints": [],
+            },
+            fake_cases,
+        )
+
+    class _FakeAuthAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def request(self, *args, **kwargs):
+            url = str(args[1] if len(args) > 1 else kwargs.get("url", ""))
+            headers = kwargs.get("headers") or {}
+            if "auth/login" in url:
+                return httpx.Response(200, json={"access_token": "stream-tok"})
+            seen_auth.append(headers.get("Authorization", ""))
+            return httpx.Response(200, text='{"results":[]}')
+
+    test_client = TestClient(web_ui.app)
+    with (
+        patch.object(web_ui, "_synthesize_cases", _recording_synthesize),
+        patch.object(web_ui.httpx, "AsyncClient", _FakeAuthAsyncClient),
+    ):
+        r_stream = test_client.get(
+            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static"
+            "&max_attempts=1&max_cases=1&crawl=true"
+            "&auth_login=/api/v1/vulnerable/auth/login/&auth_user=u1&auth_pass=p1"
+        )
+        assert r_stream.status_code == 200
+
+    # Recon nhận đúng session đã login (có token), kèm crawl=true.
+    assert seen["crawl"] is True
+    auth_session = seen["auth"]
+    assert auth_session is not None
+    assert auth_session.token == "stream-tok"
+    events = _parse_stream_events(r_stream.text)
+    assert events["auth"][0]["logged_in"] is True
+    assert events["done"][0]["auth"]["logged_in"] is True
+    # Baseline + probe trên client chính đều mang token.
+    assert seen_auth == ["Bearer stream-tok"] * 2

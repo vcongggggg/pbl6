@@ -248,7 +248,7 @@ def _build_http_request_parts(
     return method, f"{base_url}{target_path}", params, json_data, form_data, files
 
 
-def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run Red Team OpenAPI recon, falling back to passive HTML/JS crawl when Swagger is hidden."""
     agent = APIReconAgent(
         target_base_url=target_url,
@@ -270,10 +270,10 @@ def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payl
 
     if report_dict is not None:
         # Crawler (tùy chọn): bổ sung endpoint cùng host mà OpenAPI bỏ sót.
-        # Chạy không xác thực (phiên auth của console được dựng sau bước này).
+        # Crawl dùng chung AuthSession của console khi có (login chạy trước recon); không có auth thì crawl ẩn danh như trước.
         if crawl:
             try:
-                crawled = Crawler(base_url=target_url, max_pages=20, max_depth=2).crawl()
+                crawled = Crawler(base_url=target_url, auth=auth, max_pages=20, max_depth=2).crawl()
                 report_dict["endpoints"] = merge_endpoint_dicts(
                     list(report_dict.get("endpoints") or []), list(crawled.to_dict().get("endpoints") or [])
                 )
@@ -505,6 +505,7 @@ async def attack_stream(
     payload_variants: int = Query(default=1, ge=1, le=5),
     crawl: bool = Query(default=False),
     retries: int = Query(default=1, ge=0, le=3),
+    concurrency: int = Query(default=1, ge=1, le=10),
     auth_login: str | None = Query(default=None, max_length=256),
     auth_user: str | None = Query(default=None, max_length=256),
     auth_pass: str | None = Query(default=None, max_length=512),
@@ -516,6 +517,23 @@ async def attack_stream(
 
     async def event_gen():
         _ADVISOR.reset_session_bias()
+        # Login TRƯỚC recon để crawl (?crawl=) dùng chung AuthSession
+        # (token + cookie): crawl chạy trong _synthesize_cases, trước khi
+        # stream login — trước đây crawl luôn chạy không xác thực.
+        auth_session: AuthSession | None = None
+        auth_ok = False
+        login_cookies: Any = None
+        if auth_login or auth_user or auth_pass or auth_token:
+            auth_session = AuthSession(
+                base_url=target,
+                login_path=auth_login or "/api/v1/vulnerable/auth/login/",
+                username=auth_user or "",
+                password=auth_pass or "",
+                token=auth_token or None,
+            )
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0)) as _login_client:
+                auth_ok = await auth_session.login_async(_login_client)
+                login_cookies = getattr(_login_client, "cookies", None)
         if source == "captured":
             captured_cases = _CAPTURE_STORE.to_test_cases(target, campaign=campaign)
             if captured_cases:
@@ -527,9 +545,9 @@ async def attack_stream(
                     "used_fallback": False,
                 }
             else:
-                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl)
+                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session)
         else:
-            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl)
+            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session)
         selected_cases = _order_cases_with_planner(cases)[:max_cases]
 
         yield _sse_frame(
@@ -552,34 +570,29 @@ async def attack_stream(
             },
         )
 
-        sent = 0
-        exploited = 0
-        passed_waf = 0
-        bypassed = 0
-        blocked = 0
-        rate_limited = 0
-        other = 0
-        latencies: list[float] = []
-        round_no = 0
+        if auth_session is not None:
+            yield _sse_frame(
+                "auth",
+                {"logged_in": auth_ok, "has_token": bool(auth_session.token)},
+            )
+        # Bộ đếm tổng dùng chung cho mọi case (stream song song cập nhật
+        # trực tiếp — mỗi phép += là một biểu thức sync nên an toàn trong asyncio).
+        totals: dict[str, Any] = {
+            "sent": 0,
+            "exploited": 0,
+            "passed_waf": 0,
+            "bypassed": 0,
+            "blocked": 0,
+            "rate_limited": 0,
+            "other": 0,
+            "latencies": [],
+        }
+        round_counter = [0]
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0), follow_redirects=False) as client:
-            # Phiên đăng nhập (tùy chọn): login một lần bằng client dùng chung
-            # (cookie phiên do client giữ), mọi request sau đó mang token.
-            auth_session: AuthSession | None = None
-            auth_ok = False
-            if auth_login or auth_user or auth_pass or auth_token:
-                auth_session = AuthSession(
-                    base_url=target,
-                    login_path=auth_login or "/api/v1/vulnerable/auth/login/",
-                    username=auth_user or "",
-                    password=auth_pass or "",
-                    token=auth_token,
-                )
-                auth_ok = await auth_session.login_async(client)
-                yield _sse_frame(
-                    "auth",
-                    {"logged_in": auth_ok, "has_token": bool(auth_session.token)},
-                )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=4.0, read=8.0, write=4.0, pool=4.0), follow_redirects=False, cookies=login_cookies) as client:
+            # Phiên đăng nhập đã thực hiện TRƯỚC recon (đầu event_gen)
+            # để crawl dùng chung AuthSession; client chính dùng lại
+            # cookie jar của client login (login_cookies).
 
             def _with_auth(headers: dict[str, str]) -> dict[str, str]:
                 if auth_session is not None:
@@ -621,7 +634,17 @@ async def attack_stream(
                     return resp
                 raise last_exc if last_exc is not None else RuntimeError("request failed")
 
-            for idx_case, case in enumerate(selected_cases):
+            async def _run_one_case(
+                idx_case: int, case: dict[str, Any], totals: dict[str, Any], round_counter: list[int]
+            ):
+                """Chay mot case cua stream, yield (event, data) tung buoc.
+
+                Tach khoi vong lap chinh de stream chay song song nhieu case
+                (asyncio.gather + semaphore): moi case tu quan ly baseline,
+                dot bien, blind/OOB; bo dem tong (totals) va round chung duoc
+                cap nhat truc tiep (moi phep += la mot bieu thuc sync nen
+                an toan trong asyncio).
+                """
                 family = str(case.get("family") or "SQL_INJECTION")
                 baseline_payload = str(case.get("baseline_payload") or "")
                 request_type = str(case.get("request_type") or "query")
@@ -657,7 +680,7 @@ async def attack_stream(
                 last_status_code = baseline_obs["status_code"] or 403
 
                 for attempt in range(1, effective_attempts + 1):
-                    round_no += 1
+                    round_counter[0] += 1
                     q_ranking: list[dict[str, Any]] = []
 
                     # Choose mutation after an initial block when strategy != static
@@ -779,24 +802,24 @@ async def attack_stream(
                         elif status_code in (403, 429):
                             _ADVISOR.record_feedback(current_action, -0.25)
 
-                    sent += 1
-                    latencies.append(latency_ms)
+                    totals["sent"] += 1
+                    totals["latencies"].append(latency_ms)
                     if verdict == "EXPLOITED":
-                        exploited += 1
-                        bypassed += 1
+                        totals["exploited"] += 1
+                        totals["bypassed"] += 1
                     elif verdict == "BYPASSED_REDACTED":
-                        bypassed += 1
+                        totals["bypassed"] += 1
                     elif verdict == "PASSED_WAF":
-                        passed_waf += 1
+                        totals["passed_waf"] += 1
                     elif verdict == "BLOCKED":
-                        blocked += 1
+                        totals["blocked"] += 1
                         consecutive_blocks += 1
                     elif verdict == "RATE_LIMITED":
-                        rate_limited += 1
+                        totals["rate_limited"] += 1
                     else:
-                        other += 1
+                        totals["other"] += 1
 
-                    avg_lat = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+                    avg_lat = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
                     poc_curl = None
                     if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF"):
                         try:
@@ -811,7 +834,7 @@ async def attack_stream(
                         except Exception:
                             poc_curl = None
                     probe_event = {
-                        "round": round_no,
+                        "round": round_counter[0],
                         "case_index": idx_case + 1,
                         "attempt": attempt,
                         "endpoint": case.get("endpoint"),
@@ -830,17 +853,17 @@ async def attack_stream(
                         "q_ranking": q_ranking,
                         "poc_curl": poc_curl,
                         "summary": {
-                            "sent": sent,
-                            "exploited": exploited,
-                            "passed_waf": passed_waf,
-                            "bypassed": bypassed,
-                            "blocked": blocked,
-                            "rate_limited": rate_limited,
-                            "other": other,
+                            "sent": totals["sent"],
+                            "exploited": totals["exploited"],
+                            "passed_waf": totals["passed_waf"],
+                            "bypassed": totals["bypassed"],
+                            "blocked": totals["blocked"],
+                            "rate_limited": totals["rate_limited"],
+                            "other": totals["other"],
                             "avg_latency_ms": avg_lat,
                         },
                     }
-                    yield _sse_frame("probe", probe_event)
+                    yield ("probe", probe_event)
 
                     if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF") or status_code == 0 or status_code in (404, 405, 429):
                         break
@@ -882,8 +905,7 @@ async def attack_stream(
                             if verdict_b:
                                 blind_confirmed = True
                                 break
-                        yield _sse_frame(
-                            "blind",
+                        yield ("blind",
                             {
                                 "case_index": idx_case + 1,
                                 "endpoint": case.get("endpoint"),
@@ -912,8 +934,7 @@ async def attack_stream(
                             headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                         )
                         hits = await asyncio.to_thread(_OOB_SERVER.wait_for_hit, token, 5.0)
-                        yield _sse_frame(
-                            "oob",
+                        yield ("oob",
                             {
                                 "case_index": idx_case + 1,
                                 "endpoint": case.get("endpoint"),
@@ -946,8 +967,7 @@ async def attack_stream(
                             headers=_with_auth(_next_stealth_headers(rotate_ua, xff_rotate)),
                         )
                         dns_hits = await asyncio.to_thread(_DNS_OOB_SERVER.wait_for_hit, dns_token, 5.0)
-                        yield _sse_frame(
-                            "dns_oob",
+                        yield ("dns_oob",
                             {
                                 "case_index": idx_case + 1,
                                 "endpoint": case.get("endpoint"),
@@ -960,17 +980,35 @@ async def attack_stream(
                     except Exception as exc:
                         logger.debug("DNS OOB check failed for case %s: %s", idx_case + 1, exc)
 
+            # Dispatch cac case: concurrency=1 chay tuan tu nhu truoc (stream
+            # tung probe ngay khi xong); concurrency>1 chay song song qua
+            # semaphore, emit SSE cua tung case khi case do xong (as_completed).
+            if concurrency <= 1:
+                for idx_case, case in enumerate(selected_cases):
+                    async for ev_name, ev_data in _run_one_case(idx_case, case, totals, round_counter):
+                        yield _sse_frame(ev_name, ev_data)
+            else:
+                sem = asyncio.Semaphore(concurrency)
+
+                async def _run_guarded(idx_case: int, case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+                    async with sem:
+                        return [ev async for ev in _run_one_case(idx_case, case, totals, round_counter)]
+
+                _tasks = [asyncio.create_task(_run_guarded(i, c)) for i, c in enumerate(selected_cases)]
+                for _finished in asyncio.as_completed(_tasks):
+                    for ev_name, ev_data in await _finished:
+                        yield _sse_frame(ev_name, ev_data)
         yield _sse_frame(
             "done",
             {
-                "sent": sent,
-                "exploited": exploited,
-                "passed_waf": passed_waf,
-                "bypassed": bypassed,
-                "blocked": blocked,
-                "rate_limited": rate_limited,
-                "other": other,
-                "avg_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+                "sent": totals["sent"],
+                "exploited": totals["exploited"],
+                "passed_waf": totals["passed_waf"],
+                "bypassed": totals["bypassed"],
+                "blocked": totals["blocked"],
+                "rate_limited": totals["rate_limited"],
+                "other": totals["other"],
+                "avg_latency_ms": round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0,
                 "auth": {
                     "used": auth_session is not None,
                     "logged_in": auth_ok,
