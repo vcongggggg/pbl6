@@ -13,7 +13,9 @@ sqlmap Content-Type + auth, khóa refresh_async + WS probe.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -269,15 +271,30 @@ def test_poc_multipart_curl_runs_against_real_server() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        upload_content = '<?php echo "PBL6_UPLOAD"; ?>'
         cmd = PoCGenerator.generate_curl_command(
             method="POST",
             url=f"http://127.0.0.1:{port}/api/files/upload/",
             payload="pbl6_shell.php",
             param_name="file",
             request_type="multipart",
-            upload_content='<?php echo "PBL6_UPLOAD"; ?>',
+            upload_content=upload_content,
         )
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+        if os.name == "nt":
+            # Windows: cmd.exe không hiểu pipeline POSIX (printf %s ... | curl ...),
+            # cũng không có printf và hiểu sai dấu < > trong chuỗi PHP.
+            # Tách phần curl ra, chạy curl.exe trực tiếp, đưa nội dung qua stdin.
+            assert cmd.startswith("printf %s ") and " | " in cmd, cmd
+            curl_part = cmd.split(" | ", 1)[1]
+            proc = subprocess.run(
+                shlex.split(curl_part),
+                input=upload_content,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        else:
+            proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
         assert proc.returncode == 0, proc.stderr
         assert b"multipart/form-data" in received["ctype"]
         assert b'filename="pbl6_shell.php"' in received["body"]
