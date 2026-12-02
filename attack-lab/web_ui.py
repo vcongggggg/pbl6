@@ -51,6 +51,7 @@ from agent.tools import (
     confirm_exploitation,
     needs_exploitation_confirmation,
     pick_user_agent,
+    probe_websocket,
     random_xff_ip,
 )
 from agent.traffic_capture import TrafficCaptureStore
@@ -285,7 +286,7 @@ def _build_http_request_parts(
     return method, f"{base_url}{target_path}", params, json_data, form_data, files, content, headers
 
 
-def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None, login_cookies: Any = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run Red Team OpenAPI recon, falling back to passive HTML/JS crawl when Swagger is hidden."""
     agent = APIReconAgent(
         target_base_url=target_url,
@@ -308,9 +309,20 @@ def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payl
     if report_dict is not None:
         # Crawler (tùy chọn): bổ sung endpoint cùng host mà OpenAPI bỏ sót.
         # Crawl dùng chung AuthSession của console khi có (login chạy trước recon); không có auth thì crawl ẩn danh như trước.
+        # Cookie phiên đăng nhập (app cookie-session như Bookie Django) phải
+        # đi qua client của Crawler: trước đây Crawler tạo client mới rỗng
+        # cookie nên bị redirect về trang login. App token-auth không ảnh
+        # hưởng (đã đi qua header Authorization của AuthSession).
         if crawl:
             try:
-                crawled = Crawler(base_url=target_url, auth=auth, max_pages=20, max_depth=2).crawl()
+                crawl_client = None
+                if login_cookies is not None:
+                    crawl_client = httpx.Client(timeout=5.0, cookies=login_cookies)
+                try:
+                    crawled = Crawler(base_url=target_url, client=crawl_client, auth=auth, max_pages=20, max_depth=2).crawl()
+                finally:
+                    if crawl_client is not None:
+                        crawl_client.close()
                 report_dict["endpoints"] = merge_endpoint_dicts(
                     list(report_dict.get("endpoints") or []), list(crawled.to_dict().get("endpoints") or [])
                 )
@@ -429,6 +441,24 @@ async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, A
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Không đọc được runs.db: {exc}") from exc
     return {"count": len(runs), "runs": runs}
+
+
+class WsProbeRequest(BaseModel):
+    ws_url: str = Field(..., min_length=1, max_length=512)
+    payload: str = Field(default="PBL6_WS_PROBE", max_length=4096)
+
+
+@app.post("/api/ws/probe")
+async def ws_probe(req: WsProbeRequest) -> dict[str, Any]:
+    """Probe WebSocket tối thiểu: bắt tay, gửi payload, đọc 1 phản hồi.
+
+    Đây là điểm vào đơn lẻ cho WS (nút WS Probe trên UI). Campaign chưa
+    fuzz WS endpoint: recon chưa phát hiện ws:// nên chưa có case WS nào
+    trong campaign — nối campaign-level WS là việc sau.
+    """
+    if not req.ws_url.startswith(("ws://", "wss://")):
+        raise HTTPException(status_code=400, detail="ws_url phải bắt đầu bằng ws:// hoặc wss://.")
+    return await probe_websocket(req.ws_url, req.payload)
 
 
 @app.post("/api/recon")
@@ -642,9 +672,9 @@ async def attack_stream(
                     "used_fallback": False,
                 }
             else:
-                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session)
+                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
         else:
-            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session)
+            recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
         selected_cases = _order_cases_with_planner(cases)[:max_cases]
 
         yield _sse_frame(
@@ -691,6 +721,11 @@ async def attack_stream(
             # để crawl dùng chung AuthSession; client chính dùng lại
             # cookie jar của client login (login_cookies).
 
+            # Khóa refresh 401 cho chạy song song: nhiều coroutine cùng gặp
+            # 401 sẽ cùng login lại (spam login / khóa tài khoản) nếu không
+            # khóa; double-checked locking để chỉ 1 coroutine login lại.
+            auth_lock = asyncio.Lock()
+
             def _with_auth(headers: dict[str, str]) -> dict[str, str]:
                 if auth_session is not None:
                     for hk, hv in auth_session.auth_headers().items():
@@ -709,6 +744,7 @@ async def attack_stream(
 
                 last_exc: Exception | None = None
                 for attempt in range(retries + 1):
+                    old_token = auth_session.token if auth_session is not None else None
                     try:
                         resp = await client.request(
                             method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
@@ -726,16 +762,24 @@ async def attack_stream(
                     # Ghi đè thẳng bằng update(): _with_auth dùng setdefault
                     # nên nếu dùng lại nó ở đây thì request gửi lại vẫn mang
                     # token CŨ đã hết hạn (header đã có sẵn Authorization).
+                    # Khóa asyncio: coroutine khác có thể đã login lại trong
+                    # lúc coroutine này chờ khóa — khi đó token đã đổi thì
+                    # dùng token mới gửi lại, khỏi login lần nữa.
                     if (
                         resp.status_code == 401
                         and auth_session is not None
                         and (auth_session.username or auth_session.password)
-                        and await auth_session.refresh_async(client)
                     ):
-                        headers.update(auth_session.auth_headers())
-                        resp = await client.request(
-                            method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
-                        )
+                        async with auth_lock:
+                            if auth_session.token is not None and auth_session.token != old_token:
+                                headers.update(auth_session.auth_headers())
+                            elif await auth_session.refresh_async(client):
+                                headers.update(auth_session.auth_headers())
+                            else:
+                                return resp
+                            resp = await client.request(
+                                method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
+                            )
                     return resp
                 raise last_exc if last_exc is not None else RuntimeError("request failed")
 
@@ -786,6 +830,12 @@ async def attack_stream(
 
                 for attempt in range(1, effective_attempts + 1):
                     round_counter[0] += 1
+                    # Chụp số round ngay sau khi tăng: các task song song
+                    # (concurrency > 1) cùng tăng round_counter rồi mới đọc
+                    # lại ở cuối attempt thì đều đọc ra cùng một số, làm
+                    # probeMap.set(p.round, p) ở frontend ghi đè lẫn nhau
+                    # và mất probe khỏi Inspector/Export.
+                    my_round = round_counter[0]
                     q_ranking: list[dict[str, Any]] = []
 
                     # Choose mutation after an initial block when strategy != static
@@ -941,11 +991,12 @@ async def attack_stream(
                                 param_name=str(case.get("param_name") or ""),
                                 request_type=request_type,
                                 extra_fields=dict(case.get("extra_fields") or {}),
+                                upload_content=case.get("upload_content"),
                             )
                         except Exception:
                             poc_curl = None
                     probe_event = {
-                        "round": round_counter[0],
+                        "round": my_round,
                         "case_index": idx_case + 1,
                         "attempt": attempt,
                         "endpoint": case.get("endpoint"),
@@ -1389,6 +1440,13 @@ _CONSOLES_HTML = """<!doctype html>
       <label>Run history</label>
       <button id="btn-runs" class="btn-recon btn-sm" style="white-space:nowrap">Run history (/api/runs)</button>
     </div>
+    <div>
+      <label>WebSocket probe</label>
+      <div style="display:flex;gap:6px">
+        <input id="ws_url" placeholder="ws://127.0.0.1:8000/ws/echo" />
+        <button id="btn-ws-probe" class="btn-recon btn-sm" style="white-space:nowrap">WS Probe</button>
+      </div>
+    </div>
   </section>
 
   <section class="capture-bar">
@@ -1765,6 +1823,30 @@ _CONSOLES_HTML = """<!doctype html>
         const lines = (d.runs || []).map(r => `${r.run_id} | ${r.started_at} | ${r.campaign} | ${r.mode} | ${r.target_url} | ${r.n_results} results${r.resumed_from ? " | resumed from " + r.resumed_from : ""}`).join("\\n");
         document.getElementById("inspector").innerHTML = `<div><b>Run history (${d.count}):</b></div><pre>${esc(lines || "(no runs yet — chạy campaign CLI rồi xem lại ở đây)")}</pre>`;
       } catch (err) {
+        document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
+      }
+    };
+
+    document.getElementById("btn-ws-probe").onclick = async () => {
+      const ws_url = document.getElementById("ws_url").value.trim();
+      if (!ws_url) { document.getElementById("run-state").textContent = "Nhập ws_url trước"; return; }
+      document.getElementById("run-state").textContent = "Probing WebSocket...";
+      try {
+        const res = await fetch("/api/ws/probe", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ws_url, payload: "PBL6_WS_PROBE"})
+        });
+        const d = await res.json();
+        if (!res.ok) {
+          document.getElementById("run-state").textContent = "WS probe failed";
+          document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(d.detail || "WS probe failed")}</div>`;
+          return;
+        }
+        document.getElementById("run-state").textContent = d.connected ? "WS connected" : "WS failed";
+        document.getElementById("inspector").innerHTML = `<div><b>WebSocket probe ${esc(ws_url)}</b></div><pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+      } catch (err) {
+        document.getElementById("run-state").textContent = "WS probe error";
         document.getElementById("inspector").innerHTML = `<div style="color:#fb7185">${esc(err)}</div>`;
       }
     };

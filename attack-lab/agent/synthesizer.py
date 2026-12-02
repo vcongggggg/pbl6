@@ -572,6 +572,20 @@ class OpenAPIPayloadSynthesizer:
                     baseline = cfg.get("json") or cfg.get("query")
                     if not primary_param and body_fields:
                         primary_param = body_fields[0].get("name", "")
+                    # Các field bắt buộc đi kèm vào extra (như nhánh
+                    # FILE_UPLOAD / json / form) để backend khỏi trả 400.
+                    for bf in body_fields:
+                        bname = bf.get("name")
+                        if bname and bname != primary_param:
+                            ex = bf.get("example")
+                            if ex is not None:
+                                extra[bname] = ex
+                            elif bf.get("field_type") == "integer":
+                                extra[bname] = 1
+                            elif bf.get("field_type") == "boolean":
+                                extra[bname] = True
+                            else:
+                                extra[bname] = "user@example.com" if "mail" in bname.lower() else "test"
 
                 # XML body (XXE): payload là toàn bộ body XML thô, gửi với
                 # Content-Type: application/xml — không đóng gói JSON (lỗi
@@ -581,6 +595,11 @@ class OpenAPIPayloadSynthesizer:
                     baseline = cfg.get("xml") or cfg.get("query")
                     if not primary_param and body_fields:
                         primary_param = body_fields[0].get("name", "")
+                    if not primary_param:
+                        # Endpoint XML thô không khai fields (rất phổ biến):
+                        # không có tên field thật thì dùng tên giữ chỗ để
+                        # case không bị lọc bỏ ở `if primary_param:` dưới.
+                        primary_param = "xml_body"
 
                 # Check if target is in request body (form-urlencoded from crawled HTML or JSON from OpenAPI)
                 elif method in ("POST", "PUT", "PATCH") and (body_fields or vuln_type == "MASS_ASSIGNMENT"):

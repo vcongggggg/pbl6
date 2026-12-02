@@ -30,6 +30,10 @@ class PoCGenerator:
         - json: ``-H 'Content-Type: application/json' --data '{...}'``.
         - xml: ``-H 'Content-Type: application/xml' --data '<xml...>'``
           (payload là toàn bộ body XML thô, không đóng gói JSON).
+        - graphql: ``-H 'Content-Type: application/json' --data
+          '{"query": "<câu query>", "variables": {...}}'``.
+        - multipart-form: ``-F "field=<giá trị>"`` từng field (form
+          multipart tổng quát, khác "multipart" là upload file).
         - path: payload đã nằm trong URL; extra fields (nếu có) gửi dạng JSON.
         - multipart: ``printf %s '<nội dung file>' | curl ... -F "file=@-;
           filename=<tên file>;type=..."`` — nội dung file đi qua stdin
@@ -64,6 +68,19 @@ class PoCGenerator:
             parts += ["-H", shlex.quote("Content-Type: application/xml")]
             parts.append(shlex.quote(url))
             parts += ["--data", shlex.quote(str(payload))]
+        elif request_type == "graphql":
+            parts += ["-H", shlex.quote("Content-Type: application/json")]
+            parts.append(shlex.quote(url))
+            gql_body: dict[str, Any] = {"query": str(payload)}
+            if extras:
+                gql_body["variables"] = dict(extras)
+            parts += ["--data", shlex.quote(json.dumps(gql_body, ensure_ascii=False))]
+        elif request_type == "multipart-form":
+            parts.append(shlex.quote(url))
+            if param_name:
+                parts += ["-F", shlex.quote(f"{param_name}={payload}")]
+            for key, value in extras.items():
+                parts += ["-F", shlex.quote(f"{key}={value}")]
         elif request_type not in ("form", "json", "path"):
             # query (mặc định): payload đi qua --data-urlencode; request_type
             # lạ cũng về nhánh này thay vì lặp lại cùng code ở else.
@@ -135,12 +152,22 @@ def run_repro() -> None:
     elif REQUEST_TYPE == "xml":
         HEADERS["Content-Type"] = "application/xml"
         kwargs["content"] = PAYLOAD
+    elif REQUEST_TYPE == "graphql":
+        gql_body = {{"query": PAYLOAD}}
+        if EXTRA_FIELDS:
+            gql_body["variables"] = dict(EXTRA_FIELDS)
+        kwargs["json"] = gql_body
     elif REQUEST_TYPE == "form":
         if fields:
             kwargs["data"] = fields
     elif REQUEST_TYPE == "multipart":
         if PARAM_NAME:
             kwargs["files"] = {{PARAM_NAME: (PAYLOAD, UPLOAD_CONTENT, "application/octet-stream")}}
+        if EXTRA_FIELDS:
+            kwargs["data"] = dict(EXTRA_FIELDS)
+    elif REQUEST_TYPE == "multipart-form":
+        if PARAM_NAME:
+            kwargs["files"] = {{PARAM_NAME: (None, PAYLOAD)}}
         if EXTRA_FIELDS:
             kwargs["data"] = dict(EXTRA_FIELDS)
     elif REQUEST_TYPE == "path":

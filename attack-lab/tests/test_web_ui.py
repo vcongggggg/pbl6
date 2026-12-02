@@ -438,7 +438,8 @@ def test_stream_auth_login_attaches_token_to_probes() -> None:
 
     class _FakeAuthAsyncClient:
         def __init__(self, *args, **kwargs):
-            pass
+            # Giả lập cookie phiên sau login (như Bookie Django Set-Cookie).
+            self.cookies = httpx.Cookies({"sessionid": "fake-sess"})
 
         async def __aenter__(self):
             return self
@@ -688,9 +689,10 @@ def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
     seen: dict[str, object] = {}
     seen_auth: list[str] = []
 
-    def _recording_synthesize(target, spec, campaign, payload_variants=1, crawl=False, auth=None):
+    def _recording_synthesize(target, spec, campaign, payload_variants=1, crawl=False, auth=None, login_cookies=None):
         seen["auth"] = auth
         seen["crawl"] = crawl
+        seen["login_cookies"] = login_cookies
         return (
             {
                 "target_url": "http://127.0.0.1:8000",
@@ -705,7 +707,8 @@ def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
 
     class _FakeAuthAsyncClient:
         def __init__(self, *args, **kwargs):
-            pass
+            # Giả lập cookie phiên sau login (như Bookie Django Set-Cookie).
+            self.cookies = httpx.Cookies({"sessionid": "fake-sess"})
 
         async def __aenter__(self):
             return self
@@ -748,6 +751,9 @@ def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
     auth_session = seen["auth"]
     assert auth_session is not None
     assert auth_session.token == "stream-tok"
+    # Cookie phiên sau login được truyền tiếp cho _synthesize_cases (crawl).
+    assert seen["login_cookies"] is not None
+    assert seen["login_cookies"].get("sessionid") == "fake-sess"
     events = _parse_stream_events(r_stream.text)
     assert events["auth"][0]["logged_in"] is True
     assert events["done"][0]["auth"]["logged_in"] is True

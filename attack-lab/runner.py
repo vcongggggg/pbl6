@@ -825,6 +825,7 @@ def execute_endpoint_test(
                         extra_fields=extra_fields,
                         family=family,
                         dispatcher=dispatcher,
+                        upload_content=case.get("upload_content"),
                     )
         except Exception as exc:
             logger.warning("Blind verification failed on %s: %s", endpoint, exc)
@@ -863,6 +864,7 @@ def execute_endpoint_test(
                     extra_fields=extra_fields,
                     family=family,
                     dispatcher=dispatcher,
+                    upload_content=case.get("upload_content"),
                 )
         except Exception as exc:
             logger.warning("OOB probe failed on %s: %s", endpoint, exc)
@@ -936,6 +938,8 @@ def run_sqlmap_scans(
     wrapper_cls: Any = None,
     sqlmap_user: str | None = None,
     sqlmap_password: str | None = None,
+    auth_session: AuthSession | None = None,
+    cookies: Any = None,
 ) -> list[dict[str, Any]]:
     """Chạy sqlmap (qua sqlmapapi daemon) cho tối đa max_cases case SQLi.
 
@@ -944,6 +948,10 @@ def run_sqlmap_scans(
     timeout, lấy findings + log rồi xóa task. Khi daemon không chạy (create_task
     trả None) thì trả về 1 entry lỗi và KHÔNG làm fail campaign — sqlmap là
     công cụ bổ trợ tùy chọn, cần chạy `sqlmapapi -s` trước.
+
+    auth_session/cookies (tùy chọn): header Authorization + Cookie phiên
+    đăng nhập được truyền sang sqlmap qua options["headers"] để sqlmap quét
+    được endpoint cần xác thực; không có thì scan ẩn danh như trước.
     """
     import time as _time
     import urllib.parse as _urlparse
@@ -987,12 +995,33 @@ def run_sqlmap_scans(
         options: dict[str, Any] = {}
         if t_params:
             full_url = full_url + "?" + _urlparse.urlencode(t_params)
+        # sqlmapapi nhận header qua options["headers"] (chuỗi "Name: value"
+        # nối bằng \n): Content-Type phải khớp body, nếu không sqlmap gửi
+        # POST JSON dưới dạng form-urlencoded và endpoint trả 415.
+        header_lines: list[str] = []
         if t_json:
             options["data"] = json.dumps(t_json)
+            header_lines.append("Content-Type: application/json")
         elif t_form:
             options["data"] = _urlparse.urlencode(t_form)
         elif t_content:
             options["data"] = t_content
+            header_lines.append("Content-Type: application/xml")
+        if auth_session is not None:
+            header_lines += [f"{k}: {v}" for k, v in auth_session.auth_headers().items()]
+        if cookies is not None:
+            try:
+                if hasattr(cookies, "keys"):
+                    cookie_dict = dict(cookies)
+                else:  # http.cookiejar.CookieJar thô: lặp Cookie object.
+                    cookie_dict = {c.name: c.value for c in cookies}
+                pairs = [f"{k}={v}" for k, v in cookie_dict.items()]
+                if pairs:
+                    header_lines.append("Cookie: " + "; ".join(pairs))
+            except Exception:
+                pass
+        if header_lines:
+            options["headers"] = "\n".join(header_lines)
         task_id = wrapper.create_task()
         if task_id is None:
             findings.append({"endpoint": case.get("endpoint"), "error": "sqlmapapi task creation failed"})
@@ -1397,6 +1426,8 @@ def run_campaign(
                     timeout_s=sqlmap_timeout,
                     sqlmap_user=sqlmap_user,
                     sqlmap_password=sqlmap_password,
+                    auth_session=auth_session,
+                    cookies=getattr(getattr(dispatcher, "client", None), "cookies", None),
                 )
             except Exception as exc:
                 logger.warning("sqlmap step failed: %s", exc)
