@@ -73,7 +73,7 @@ class PrivilegedKeyMassAssignmentRule(BaseRule):
         if not input_text or location not in (InspectionLocation.BODY, InspectionLocation.QUERY):
             return None
 
-        if location_key and (".key(" in location_key or location_key.startswith("key:")):
+        if location_key and (".key(" in location_key or location_key.startswith(("key:", "form_key:"))):
             normalized_key = input_text.strip().lower()
             if normalized_key in _FORBIDDEN_PRIVILEGE_KEYS:
                 return RuleMatch(

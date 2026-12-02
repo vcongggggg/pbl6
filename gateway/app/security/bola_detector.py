@@ -22,6 +22,17 @@ _UUID_SEGMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SKIP_COLLECTION_NAMES = {"api", "v1", "v2", "v3", "proxy", "public", "static", "page"}
+_PUBLIC_CATALOG_COLLECTIONS = {
+    "books",
+    "categories",
+    "products",
+    "items",
+    "cart",
+    "wishlist",
+    "rate",
+    "authors",
+    "publishers",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +61,8 @@ def extract_resource_object_id(path: str) -> tuple[str, str] | None:
         if prev in _SKIP_COLLECTION_NAMES:
             continue
         if _INT_SEGMENT_RE.match(seg) or _UUID_SEGMENT_RE.match(seg):
+            if any(s.lower() in _PUBLIC_CATALOG_COLLECTIONS for s in segments[:idx]):
+                return None
             templated = list(segments)
             templated[idx] = "{id}"
             return "/" + "/".join(templated), seg
@@ -70,11 +83,37 @@ class BOLADetector:
         self.max_keys = max_keys
         self._lock = threading.Lock()
         self._history: OrderedDict[tuple[str, str], deque[tuple[float, str]]] = OrderedDict()
+        # Tier-1 IP-level sliding window catches cookie/session rotation bypasses
+        # while allowing multiple legitimate users behind the same NAT.
+        self._ip_history: OrderedDict[tuple[str, str], deque[tuple[float, str]]] = OrderedDict()
 
     def reset(self) -> None:
         """Clears in-memory tracking state (used in isolated unit tests)."""
         with self._lock:
             self._history.clear()
+            self._ip_history.clear()
+
+    def _record_window(
+        self,
+        store: OrderedDict[tuple[str, str], deque[tuple[float, str]]],
+        key: tuple[str, str],
+        object_id: str,
+        now: float,
+        cutoff: float,
+    ) -> int:
+        dq = store.get(key)
+        if dq is None:
+            if len(store) >= self.max_keys:
+                store.popitem(last=False)
+            dq = deque()
+            store[key] = dq
+        else:
+            store.move_to_end(key)
+
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        dq.append((now, object_id))
+        return len({oid for _, oid in dq})
 
     def inspect(
         self,
@@ -120,38 +159,31 @@ class BOLADetector:
             except ValueError:
                 pass
 
-        # 2. Sliding-window distinct object ID enumeration tracking
-        actor = f"{client_ip or 'unknown'}:{session_id or 'anon'}"
+        # 2. Sliding-window distinct object ID enumeration tracking (session + IP tier)
+        ip_key = client_ip or "unknown"
+        actor = f"{ip_key}:{session_id or 'anon'}"
         bucket_key = (actor, resource_template)
+        ip_bucket_key = (ip_key, resource_template)
         now = time.monotonic()
         cutoff = now - self.window_seconds
 
         with self._lock:
-            dq = self._history.get(bucket_key)
-            if dq is None:
-                if len(self._history) >= self.max_keys:
-                    self._history.popitem(last=False)
-                dq = deque()
-                self._history[bucket_key] = dq
-            else:
-                self._history.move_to_end(bucket_key)
+            actor_distinct = self._record_window(self._history, bucket_key, object_id, now, cutoff)
+            ip_distinct = self._record_window(self._ip_history, ip_bucket_key, object_id, now, cutoff)
 
-            while dq and dq[0][0] < cutoff:
-                dq.popleft()
+        ip_threshold = max(self.enumeration_threshold * 2, self.enumeration_threshold + 2)
 
-            dq.append((now, object_id))
-            distinct_ids = len({oid for _, oid in dq})
-
-        if distinct_ids >= self.enumeration_threshold:
+        if actor_distinct >= self.enumeration_threshold or ip_distinct >= ip_threshold:
+            triggered_count = actor_distinct if actor_distinct >= self.enumeration_threshold else ip_distinct
             reason = (
-                f"Horizontal BOLA/IDOR enumeration detected: {distinct_ids} distinct object IDs "
+                f"Horizontal BOLA/IDOR enumeration detected: {triggered_count} distinct object IDs "
                 f"accessed on '{resource_template}' within {int(self.window_seconds)}s"
             )
             return BOLADetectionResult(
                 is_bola=True,
                 resource_template=resource_template,
                 object_id=object_id,
-                distinct_ids_in_window=distinct_ids,
+                distinct_ids_in_window=triggered_count,
                 reason=reason,
                 rule_match=RuleMatch(
                     rule_id="BOLA-002",
@@ -162,7 +194,7 @@ class BOLADetector:
                     location=InspectionLocation.PATH,
                     location_key="object_id",
                     matched_pattern="horizontal_id_enumeration",
-                    evidence=f"{method.upper()} {path} (distinct_ids={distinct_ids})",
+                    evidence=f"{method.upper()} {path} (distinct_ids={triggered_count})",
                     normalized_sample=path[:100],
                 ),
             )
@@ -171,5 +203,5 @@ class BOLADetector:
             is_bola=False,
             resource_template=resource_template,
             object_id=object_id,
-            distinct_ids_in_window=distinct_ids,
+            distinct_ids_in_window=actor_distinct,
         )

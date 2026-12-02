@@ -3,6 +3,7 @@ import json
 import time
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -64,13 +65,8 @@ async def check_target_upstream(request: Request, target_url: str) -> tuple[str,
     return (status_label, latency)
 
 
-@router.get("/stats", summary="Get aggregated dashboard metrics")
-async def get_dashboard_stats(
-    request: Request,
-    db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-) -> dict[str, Any]:
-    """Computes genuine real-time telemetry metrics and security KPIs directly from SQLite tables (NIST SP 800-137 & ISO/IEC 27004)."""
+def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, Any]:
+    """Executes blocking SQLite telemetry aggregations off the asyncio event loop (A-06)."""
     total_requests = db.query(RequestLog).count()
 
     event_agg = db.query(
@@ -94,16 +90,13 @@ async def get_dashboard_stats(
         round((safe_requests / total_requests) * 100, 1) if total_requests > 0 else 100.0
     )
 
-    # Threat scores: Deterministic Rule Engine score & Comprehensive Hybrid Risk score
     avg_threat_score = float(event_agg[1] or 0.0)
     avg_risk_score = float(event_agg[2] or 0.0)
 
-    # Enforcement action counts (Decision Engine & Rate Limiter)
     blocked_count = int(event_agg[3] or 0)
     rate_limited_count = int(event_agg[4] or 0)
     monitored_count = int(event_agg[5] or 0)
 
-    # Breakdown by attack family
     attack_counts = (
         db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id))
         .group_by(SecurityEvent.attack_type)
@@ -111,16 +104,10 @@ async def get_dashboard_stats(
     )
     family_counts = {str(k): int(v) for k, v in attack_counts}
 
-    # Calculate real current RPS over the last 60 seconds (NIST SP 800-137)
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     cutoff_60s = now - datetime.timedelta(seconds=60)
     req_count_60s = db.query(func.count(RequestLog.id)).filter(RequestLog.timestamp >= cutoff_60s).scalar() or 0
     current_rps = round(req_count_60s / 60.0, 2)
-
-    # Ping target upstream
-    target_status, target_latency_ms = await check_target_upstream(
-        request, settings.target_api_url.rstrip("/")
-    )
 
     active_waf_mode = settings.waf_mode
     try:
@@ -141,13 +128,30 @@ async def get_dashboard_stats(
         "rate_limited_count": rate_limited_count,
         "monitored_count": monitored_count,
         "family_counts": family_counts,
-        "target_status": target_status,
-        "target_latency_ms": target_latency_ms,
         "target_url": settings.target_api_url,
         "waf_mode": active_waf_mode,
         "current_rps": current_rps,
         "active_phase": "Phase 2 & Phase 7/8 (Rule + ML + Rate Limiting Active)",
     }
+
+
+@router.get("/stats", summary="Get aggregated dashboard metrics")
+async def get_dashboard_stats(
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Computes genuine real-time telemetry metrics and security KPIs directly from SQLite tables (NIST SP 800-137 & ISO/IEC 27004)."""
+    stats_sync = await anyio.to_thread.run_sync(_compute_dashboard_stats_sync, db, settings)
+
+    # Ping target upstream asynchronously
+    target_status, target_latency_ms = await check_target_upstream(
+        request, settings.target_api_url.rstrip("/")
+    )
+
+    stats_sync["target_status"] = target_status
+    stats_sync["target_latency_ms"] = target_latency_ms
+    return stats_sync
 
 
 @router.get("/events", summary="Get paginated security events")

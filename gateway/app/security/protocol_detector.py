@@ -308,6 +308,16 @@ class UniversalPayloadExtractor:
                     if clean_tm:
                         extracted_text_nodes.append(clean_tm)
 
+                # Extract XML attribute values (excluding xmlns declarations)
+                attr_matches = re.findall(
+                    r"""(?i)(?<![:\w-])(?!xmlns(?::\w+)?\b)\w+(?::\w+)?\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                    raw_xml,
+                )
+                for dq, sq in attr_matches:
+                    clean_attr = (dq or sq).strip()
+                    if clean_attr:
+                        extracted_text_nodes.append(clean_attr)
+
                 # Extract CDATA
                 cdata_matches = re.findall(r"<!\[CDATA\[(.*?)\]\]>", raw_xml, re.DOTALL)
                 for cd in cdata_matches:

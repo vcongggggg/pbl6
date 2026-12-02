@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 import logging
@@ -53,11 +54,13 @@ _response_dlp = ResponseDLPGuard()
 # shortcut: _WAF_MODE_CACHE, _rate_limiter, and _bola_detector live in single-process RAM; keep uvicorn --workers=1 with SQLite and upgrade to Redis for multi-worker scaling.
 _WAF_MODE_CACHE: dict[int, tuple[str | None, float]] = {}
 _WAF_MODE_CACHE_TTL: float = 5.0
+_WAF_MODE_LOCK = threading.Lock()
 
 
 def invalidate_waf_mode_cache() -> None:
     """Clears cached runtime WAF mode across all DB engine bindings."""
-    _WAF_MODE_CACHE.clear()
+    with _WAF_MODE_LOCK:
+        _WAF_MODE_CACHE.clear()
 
 
 @event.listens_for(WafConfigModel, "after_insert")
@@ -73,23 +76,24 @@ def _resolve_active_waf_mode(bind: Any, settings: Settings) -> str:
     """Returns active runtime WAF mode from RAM TTL cache, opening SQLite ONLY on cache miss."""
     cache_key = id(bind)
     now = time.monotonic()
-    cached = _WAF_MODE_CACHE.get(cache_key)
-    if cached is not None:
-        cached_val, cached_at = cached
-        if (now - cached_at) < _WAF_MODE_CACHE_TTL:
-            return cached_val if cached_val is not None else settings.waf_mode
+    with _WAF_MODE_LOCK:
+        cached = _WAF_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            cached_val, cached_at = cached
+            if (now - cached_at) < _WAF_MODE_CACHE_TTL:
+                return cached_val if cached_val is not None else settings.waf_mode
 
-    db_mode: str | None = None
-    try:
-        with SessionLocal() as db:
-            cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
-            if cfg and cfg.value:
-                db_mode = cfg.value
-    except Exception:
-        pass
+        db_mode: str | None = None
+        try:
+            with SessionLocal() as db:
+                cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
+                if cfg and cfg.value:
+                    db_mode = cfg.value
+        except Exception:
+            pass
 
-    _WAF_MODE_CACHE[cache_key] = (db_mode, now)
-    return db_mode if db_mode is not None else settings.waf_mode
+        _WAF_MODE_CACHE[cache_key] = (db_mode, time.monotonic())
+        return db_mode if db_mode is not None else settings.waf_mode
 
 
 def _run_security_inspection(
@@ -189,10 +193,12 @@ def _run_security_inspection(
 
     # 4. Single-pass 26-D feature extraction shared across ML and Anomaly detectors (SCI-PBL6-001)
     try:
+        raw_decoded = body_bytes.decode("utf-8", errors="replace") if body_bytes else None
         if api_protocol == ApiProtocol.SOAP_XML and not extracted_api.is_protocol_anomaly:
-            ml_body: str | None = extracted_api.metadata.get("extracted_text") or ""
+            extracted_text = str(extracted_api.metadata.get("extracted_text") or "").strip()
+            ml_body: str | None = extracted_text if extracted_text else raw_decoded
         else:
-            ml_body = body_bytes.decode("utf-8", errors="replace") if body_bytes else None
+            ml_body = raw_decoded
     except Exception:
         ml_body = None
 
@@ -292,16 +298,30 @@ _SESSION_FACTORY_CACHE: dict[int, sessionmaker] = {}
 def _persist_background_logs(
     bind: Any,
     detection_kwargs: dict[str, Any] | None = None,
+    dlp_kwargs: dict[str, Any] | None = None,
     rate_limit_kwargs: dict[str, Any] | None = None,
     traffic_kwargs: dict[str, Any] | None = None,
 ) -> None:
     """Persists SecurityEvent and RequestLog via Leader-Follower Group Commit off the response path."""
     bind_key = id(bind)
     done_event = threading.Event()
+    if detection_kwargs is not None and dlp_kwargs is not None:
+        det_payload: Any = [detection_kwargs, dlp_kwargs]
+    else:
+        det_payload = detection_kwargs or dlp_kwargs
     with _QUEUE_LOCK:
+        # Keep 5-tuple item shape in _PENDING_WRITES so direct queue test callers remain compatible.
         _PENDING_WRITES.setdefault(bind_key, []).append(
-            (bind, detection_kwargs, rate_limit_kwargs, traffic_kwargs, done_event)
+            (bind, det_payload, rate_limit_kwargs, traffic_kwargs, done_event)
         )
+
+    def _write_det(bg_db: Any, payload: Any) -> None:
+        if payload is None:
+            return
+        items = payload if isinstance(payload, list) else [payload]
+        for det_kw in items:
+            if det_kw is not None:
+                SecurityEventService.record_detection(db=bg_db, commit=False, **det_kw)
 
     while not done_event.is_set():
         if _DB_WRITE_LOCK.acquire(blocking=False):
@@ -317,15 +337,12 @@ def _persist_background_logs(
                         _SESSION_FACTORY_CACHE[bind_key] = session_factory
                     with session_factory() as bg_db:
                         try:
-                            for _b, det_kw, rl_kw, tr_kw, _ev in batch:
+                            for _b, d_payload, rl_kw, tr_kw, _ev in batch:
                                 if rl_kw is not None:
                                     SecurityEventService.record_rate_limit(
                                         db=bg_db, commit=False, **rl_kw
                                     )
-                                if det_kw is not None:
-                                    SecurityEventService.record_detection(
-                                        db=bg_db, commit=False, **det_kw
-                                    )
+                                _write_det(bg_db, d_payload)
                                 if tr_kw is not None:
                                     TrafficService.record_traffic(
                                         db=bg_db, commit=False, **tr_kw
@@ -336,16 +353,13 @@ def _persist_background_logs(
                             logger.warning(
                                 f"Batch commit failed (batch={len(batch)}), retrying per item: {err}"
                             )
-                            for _b, det_kw, rl_kw, tr_kw, _ev in batch:
+                            for _b, d_payload, rl_kw, tr_kw, _ev in batch:
                                 try:
                                     if rl_kw is not None:
                                         SecurityEventService.record_rate_limit(
                                             db=bg_db, commit=False, **rl_kw
                                         )
-                                    if det_kw is not None:
-                                        SecurityEventService.record_detection(
-                                            db=bg_db, commit=False, **det_kw
-                                        )
+                                    _write_det(bg_db, d_payload)
                                     if tr_kw is not None:
                                         TrafficService.record_traffic(
                                             db=bg_db, commit=False, **tr_kw
@@ -751,14 +765,16 @@ async def proxy_endpoint(
     query_str = str(request.url.query) if request.url.query else None
     path_norm = f"/{path}" if not path.startswith("/") else path
 
-    # 2. Check active runtime WAF Mode via RAM TTL cache (PERF-PBL6-001)
-    active_waf_mode = _resolve_active_waf_mode(db_bind, settings)
+    # 2. Check active runtime WAF Mode via RAM TTL cache off event loop (PERF-PBL6-001)
+    active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
 
     # 3. Extract session_id unconditionally & apply Sliding Window Rate Limiting
     session_id = None
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
-        session_id = auth_header[7:].strip()[:32]
+        bearer_token = auth_header[7:].strip()
+        if bearer_token:
+            session_id = hashlib.sha256(bearer_token.encode("utf-8")).hexdigest()[:16]
     if not session_id:
         session_id = request.cookies.get("session_id") or request.cookies.get("token")
 
@@ -785,6 +801,7 @@ async def proxy_endpoint(
                 }
             else:
                 is_html = _is_browser_html_request(request)
+                debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
                 rate_limit_detail = (
                     f"Rate limit quota exceeded for scope '{rate_limit_result.scope}' "
                     f"({rate_limit_result.current_count}/{rate_limit_result.limit} requests per "
@@ -795,30 +812,34 @@ async def proxy_endpoint(
                         status_code=429,
                         title="Too Many Requests: Rate Limit Exceeded",
                         attack_type="RATE_LIMIT_EXCEEDED",
-                        risk_score=75.0,
-                        matched_rules=[f"scope:{rate_limit_result.scope}"],
+                        risk_score=75.0 if debug_exposed else 0.0,
+                        matched_rules=[f"scope:{rate_limit_result.scope}"] if debug_exposed else [],
                         request_id=request_id,
-                        reason=rate_limit_detail,
+                        reason=rate_limit_detail if debug_exposed else f"Rate limit exceeded. Retry after {rate_limit_result.retry_after}s.",
                         path_display=path_norm,
                     )
                 else:
-                    rate_limit_body = json.dumps({
+                    rl_payload: dict[str, Any] = {
                         "type": "https://api.bookie.local/errors/rate-limit-exceeded",
                         "title": "Too Many Requests: Rate Limit Exceeded",
                         "status": 429,
-                        "detail": rate_limit_detail,
-                        "instance": f"/api/proxy/{path}",
                         "blocked": True,
                         "error": "RATE_LIMIT_EXCEEDED",
                         "message": "Rate limit exceeded. Temporary access restricted by [SHIELD] WAF.",
                         "request_id": request_id,
-                        "client_ip": client_ip,
-                        "scope": rate_limit_result.scope,
-                        "limit": rate_limit_result.limit,
-                        "current_count": rate_limit_result.current_count,
                         "retry_after": rate_limit_result.retry_after,
-                        "window_seconds": rate_limit_result.window_seconds,
-                    }).encode("utf-8")
+                    }
+                    if debug_exposed:
+                        rl_payload.update({
+                            "detail": rate_limit_detail,
+                            "instance": f"/api/proxy/{path}",
+                            "client_ip": client_ip,
+                            "scope": rate_limit_result.scope,
+                            "limit": rate_limit_result.limit,
+                            "current_count": rate_limit_result.current_count,
+                            "window_seconds": rate_limit_result.window_seconds,
+                        })
+                    rate_limit_body = json.dumps(rl_payload).encode("utf-8")
 
                 elapsed_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
                 background_tasks.add_task(
@@ -1039,6 +1060,7 @@ async def proxy_endpoint(
     # 8. Prepare security event record payload if attacks or elevated risk observed
     has_penalty_violations = any(v.is_penalty for v in schema_violations)
     detection_kwargs: dict[str, Any] | None = None
+    dlp_kwargs: dict[str, Any] | None = None
     record_security_event = (
         (detection_result and (detection_result.is_attack or decision.action != PolicyAction.ALLOW))
         or bool(settings.schema_validation_enabled and has_penalty_violations)
@@ -1177,6 +1199,7 @@ async def proxy_endpoint(
         quota_limit = risk_rl_result.limit
         quota_current = risk_rl_result.current_count
         is_html = _is_browser_html_request(request)
+        debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
         rate_limit_detail = (
             f"Request throttled due to elevated risk score ({decision.risk_score:.1f}). "
             f"Quota restricted for scope '{risk_rl_result.scope}'. Please retry after {retry_after_sec} seconds."
@@ -1186,30 +1209,34 @@ async def proxy_endpoint(
                 status_code=429,
                 title="Too Many Requests: Elevated Risk Throttled",
                 attack_type="RATE_LIMIT_THROTTLED",
-                risk_score=decision.risk_score,
-                matched_rules=[f"scope:{risk_rl_result.scope}"],
+                risk_score=decision.risk_score if debug_exposed else 0.0,
+                matched_rules=[f"scope:{risk_rl_result.scope}"] if debug_exposed else [],
                 request_id=request_id,
-                reason=rate_limit_detail,
+                reason=rate_limit_detail if debug_exposed else f"Request throttled. Please retry after {retry_after_sec}s.",
                 path_display=path_norm,
             )
         else:
-            rate_limit_body = json.dumps({
+            risk_rl_payload: dict[str, Any] = {
                 "type": "https://api.bookie.local/errors/risk-rate-limit-exceeded",
                 "title": "Too Many Requests: Elevated Risk Throttled",
                 "status": 429,
-                "detail": rate_limit_detail,
-                "instance": f"/api/proxy/{path}",
                 "blocked": True,
                 "error": "RISK_RATE_LIMIT_EXCEEDED",
                 "message": "Elevated risk traffic throttled by [SHIELD] Multi-Tier Policy Engine.",
                 "request_id": request_id,
-                "client_ip": client_ip,
-                "scope": risk_rl_result.scope,
-                "limit": quota_limit,
-                "current_count": quota_current,
                 "retry_after": retry_after_sec,
-                "risk_score": decision.risk_score,
-            }).encode("utf-8")
+            }
+            if debug_exposed:
+                risk_rl_payload.update({
+                    "detail": rate_limit_detail,
+                    "instance": f"/api/proxy/{path}",
+                    "client_ip": client_ip,
+                    "scope": risk_rl_result.scope,
+                    "limit": quota_limit,
+                    "current_count": quota_current,
+                    "risk_score": decision.risk_score,
+                })
+            rate_limit_body = json.dumps(risk_rl_payload).encode("utf-8")
 
         risk_rl_headers = {
             "Retry-After": str(retry_after_sec),
@@ -1243,12 +1270,14 @@ async def proxy_endpoint(
             body_bytes=body_bytes,
         )
         # Outbound Response DLP Guard (OWASP API3:2023 Excessive Data Exposure)
+        debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
         if active_waf_mode != "OFF":
-            dlp_res = _response_dlp.inspect_and_redact(
-                body_bytes=response.body,
-                content_type=response.headers.get("content-type"),
-                status_code=response.status_code,
-                active_waf_mode=active_waf_mode,
+            dlp_res = await anyio.to_thread.run_sync(
+                _response_dlp.inspect_and_redact,
+                response.body,
+                response.headers.get("content-type"),
+                response.status_code,
+                active_waf_mode,
             )
             if dlp_res.has_leak:
                 if dlp_res.redacted and dlp_res.redacted_bytes is not None:
@@ -1266,34 +1295,38 @@ async def proxy_endpoint(
                             hk_bytes.decode("latin-1"),
                             hv_bytes.decode("latin-1"),
                         )
-                    response.headers["X-WAF-DLP-Redacted"] = "true"
-                    response.headers["X-WAF-DLP-Findings"] = str(dlp_res.finding_count)
+                    if debug_exposed:
+                        response.headers["X-WAF-DLP-Redacted"] = "true"
+                        response.headers["X-WAF-DLP-Findings"] = str(dlp_res.finding_count)
                     response_size = len(dlp_res.redacted_bytes)
-                else:
+                elif debug_exposed:
                     response.headers["X-WAF-DLP-Alert"] = "MONITOR"
 
                 dlp_action = "BLOCKED" if dlp_res.redacted else "MONITOR"
+                dlp_event_kwargs = {
+                    "request_id": request_id,
+                    "client_ip": client_ip,
+                    "detection_result": None if detection_kwargs is not None else detection_result,
+                    "action": dlp_action,
+                    "risk_score": 88.0,
+                    "ml_score": risk_breakdown.ml_score,
+                    "anomaly_score": risk_breakdown.anomaly_score,
+                    "details_extra": {
+                        "decision": "DLP_REDACT" if dlp_res.redacted else "MONITOR",
+                        "reason": (
+                            f"Outbound Response DLP intercepted {dlp_res.finding_count} leaked "
+                            f"credential/secret field(s): {', '.join(dlp_res.leaked_fields[:5])}"
+                        ),
+                        "api_protocol": api_protocol.value,
+                        "dlp_leaked_fields": dlp_res.leaked_fields,
+                        "dlp_redacted": dlp_res.redacted,
+                    },
+                    "attack_type_override": AttackType.EXCESSIVE_DATA_EXPOSURE.value,
+                }
                 if detection_kwargs is None:
-                    detection_kwargs = {
-                        "request_id": request_id,
-                        "client_ip": client_ip,
-                        "detection_result": detection_result,
-                        "action": dlp_action,
-                        "risk_score": 88.0,
-                        "ml_score": risk_breakdown.ml_score,
-                        "anomaly_score": risk_breakdown.anomaly_score,
-                        "details_extra": {
-                            "decision": "DLP_REDACT" if dlp_res.redacted else "MONITOR",
-                            "reason": (
-                                f"Outbound Response DLP intercepted {dlp_res.finding_count} leaked "
-                                f"credential/secret field(s): {', '.join(dlp_res.leaked_fields[:5])}"
-                            ),
-                            "api_protocol": api_protocol.value,
-                            "dlp_leaked_fields": dlp_res.leaked_fields,
-                            "dlp_redacted": dlp_res.redacted,
-                        },
-                        "attack_type_override": AttackType.EXCESSIVE_DATA_EXPOSURE.value,
-                    }
+                    detection_kwargs = dlp_event_kwargs
+                else:
+                    dlp_kwargs = dlp_event_kwargs
 
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
         if rate_limit_result:
@@ -1323,6 +1356,7 @@ async def proxy_endpoint(
         _persist_background_logs,
         db_bind,
         detection_kwargs=detection_kwargs,
+        dlp_kwargs=dlp_kwargs,
         rate_limit_kwargs=pending_rate_limit_kwargs,
         traffic_kwargs={
             "request_id": request_id,
@@ -1367,7 +1401,7 @@ async def _static_asset_passthrough(request: Request, asset_path: str = "") -> R
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    if settings.rate_limit_enabled and _resolve_active_waf_mode(engine, settings) != "OFF":
+    if settings.rate_limit_enabled and (await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)) != "OFF":
         client_ip = request.client.host if request.client else "127.0.0.1"
         rl = get_rate_limiter(settings=settings).check_rate_limit(
             client_ip=client_ip,
