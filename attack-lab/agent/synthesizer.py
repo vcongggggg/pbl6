@@ -529,12 +529,25 @@ class OpenAPIPayloadSynthesizer:
                 if vuln_type == "FILE_UPLOAD":
                     req_type = "multipart"
                     baseline = str(cfg.get("json") or "pbl6_shell.php")
-                    if not primary_param:
-                        file_field = next(
-                            (bf.get("name") for bf in body_fields if bf.get("name")),
-                            None,
-                        )
-                        primary_param = file_field or "file"
+                    # target_params của recon cho multipart là
+                    # ["multipart/form-data"] (mô tả content-type, không
+                    # phải tên field) nên luôn lấy tên field file thật từ
+                    # body_fields; ưu tiên tên gợi ý file, còn lại lấy
+                    # field đầu tiên.
+                    file_field = next(
+                        (
+                            bf.get("name")
+                            for bf in body_fields
+                            if bf.get("name")
+                            and bf.get("name", "").lower()
+                            in ("file", "upload", "attachment", "document", "image", "avatar", "file_upload")
+                        ),
+                        None,
+                    ) or next((bf.get("name") for bf in body_fields if bf.get("name")), None)
+                    if file_field:
+                        primary_param = file_field
+                    elif not primary_param or "/" in primary_param:
+                        primary_param = "file"
                     # Các field còn lại của form đi kèm như extra (trừ field file).
                     for bf in body_fields:
                         bname = bf.get("name")

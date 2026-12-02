@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import random
 import re
@@ -137,6 +138,14 @@ def confirm_exploitation(family: str, payload: str, body_text: str) -> bool:
         # Canary nằm trong nội dung file (upload_content), không nằm trong
         # tên file (payload), nên chỉ kiểm tra body.
         return "PBL6_UPLOAD" in body_text
+    if "BRUTE" in fam:
+        # Mật khẩu thử đăng nhập thành công: response chứa token phiên
+        # (access_token/token/jwt/...) — chứng minh credential đó hợp lệ.
+        try:
+            data = json.loads(body_text)
+        except Exception:
+            return False
+        return _extract_token_from_json(data) is not None
     return False
 
 
