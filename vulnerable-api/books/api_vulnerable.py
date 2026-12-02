@@ -10,13 +10,32 @@ Contains intentional OWASP Top 10 vulnerabilities:
 5. OpenAPI 3.0 specification endpoint for AI Attack Planner reconnaissance.
 """
 
+import itertools
 import json
 import os
 import subprocess
+from collections import deque
+
 from django.conf import settings
 from django.db import connection
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
+
+
+def _parse_request_data(request):
+    """Parse JSON object body or fall back to POST form data; reject non-dict JSON with 400."""
+    if not request.body:
+        return request.POST, None
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+    except Exception:
+        return request.POST, None
+    if not isinstance(data, dict):
+        return None, JsonResponse(
+            {"status": "error", "message": "Request JSON body must be an object."},
+            status=400,
+        )
+    return data, None
 
 
 @csrf_exempt
@@ -29,10 +48,9 @@ def vulnerable_login(request):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed. Use POST."}, status=405)
 
-    try:
-        data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-    except Exception:
-        data = request.POST
+    data, err_resp = _parse_request_data(request)
+    if err_resp is not None:
+        return err_resp
 
     username = data.get("username", "")
     password = data.get("password", "")
@@ -114,21 +132,26 @@ def vulnerable_search(request):
         }, status=500)
 
 
-# In-memory store for vulnerable reviews
-_VULNERABLE_REVIEWS = [
-    {
-        "id": 1,
-        "book_id": 1,
-        "author": "Alice",
-        "comment": "Sách rất hay, cốt truyện cuốn hút!",
-    },
-    {
-        "id": 2,
-        "book_id": 1,
-        "author": "Bob",
-        "comment": "Giao hàng nhanh, đóng gói cẩn thận 5 sao.",
-    },
-]
+# Bounded in-memory store for vulnerable reviews
+_VULNERABLE_REVIEWS = deque(
+    [
+        {
+            "id": 1,
+            "book_id": 1,
+            "author": "Alice",
+            "comment": "Sách rất hay, cốt truyện cuốn hút!",
+        },
+        {
+            "id": 2,
+            "book_id": 1,
+            "author": "Bob",
+            "comment": "Giao hàng nhanh, đóng gói cẩn thận 5 sao.",
+        },
+    ],
+    maxlen=200,
+)
+_REVIEW_SEQ = itertools.count(3)
+
 
 @csrf_exempt
 def vulnerable_reviews(request):
@@ -140,7 +163,7 @@ def vulnerable_reviews(request):
     """
     if request.method == "GET":
         book_id = request.GET.get("book_id")
-        reviews = _VULNERABLE_REVIEWS
+        reviews = list(_VULNERABLE_REVIEWS)
         if book_id:
             try:
                 b_id = int(book_id)
@@ -154,17 +177,16 @@ def vulnerable_reviews(request):
         }, status=200)
 
     elif request.method == "POST":
-        try:
-            data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-        except Exception:
-            data = request.POST
+        data, err_resp = _parse_request_data(request)
+        if err_resp is not None:
+            return err_resp
 
         author = data.get("author", "Anonymous")
         comment = data.get("comment", "")
         book_id = data.get("book_id", 1)
 
         new_review = {
-            "id": len(_VULNERABLE_REVIEWS) + 1,
+            "id": next(_REVIEW_SEQ),
             "book_id": int(book_id) if str(book_id).isdigit() else 1,
             "author": author,
             "comment": comment,  # Raw unescaped payload
@@ -229,12 +251,11 @@ def vulnerable_admin_ping(request):
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed. Use POST."}, status=405)
 
-    try:
-        data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-    except Exception:
-        data = request.POST
+    data, err_resp = _parse_request_data(request)
+    if err_resp is not None:
+        return err_resp
 
-    host = data.get("host", "").strip()
+    host = str(data.get("host", "") or "").strip()
     if not host:
         return JsonResponse({"error": "Missing 'host' parameter."}, status=400)
 
@@ -245,13 +266,26 @@ def vulnerable_admin_ping(request):
         cmd = f"ping -c 1 {host}"
 
     try:
-        output = subprocess.getoutput(cmd)
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        output = (proc.stdout or "") + (proc.stderr or "")
         return JsonResponse({
             "status": "success",
             "host": host,
             "command": cmd,
             "output": output,
         }, status=200)
+    except subprocess.TimeoutExpired:
+        return JsonResponse({
+            "status": "timeout",
+            "command": cmd,
+            "message": "Ping command timed out after 5s.",
+        }, status=504)
     except Exception as exc:
         return JsonResponse({
             "status": "error",
@@ -292,7 +326,7 @@ def vulnerable_order_detail(request, order_id):
                 "order_id": order.id,
                 "customer_username": order.user.username if order.user else "Anonymous",
                 "customer_email": order.user.email if order.user else "",
-                "status": order.status,
+                "order_status": order.status,
                 "payment_status": order.payment_status,
                 "payment_method": order.payment_method,
                 "shipping_address": order.shipping_address or "123 Le Duan, Da Nang",
@@ -303,10 +337,9 @@ def vulnerable_order_detail(request, order_id):
             }, status=200)
 
         elif request.method in ["PUT", "PATCH"]:
-            try:
-                data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-            except Exception:
-                data = request.POST
+            data, err_resp = _parse_request_data(request)
+            if err_resp is not None:
+                return err_resp
 
             if "status" in data:
                 order.status = data["status"]
@@ -338,17 +371,16 @@ def vulnerable_fetch_cover(request):
     Intentional Vulnerability: Server-Side Request Forgery (SSRF - OWASP API7:2023).
     Fetches remote resource directly from user-supplied URL without IP/subnet filtering.
     """
-    import urllib.request
     import urllib.error
+    import urllib.request
 
     if request.method == "GET":
         target_url = request.GET.get("url", "").strip()
     elif request.method == "POST":
-        try:
-            data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-        except Exception:
-            data = request.POST
-        target_url = data.get("url", "").strip()
+        data, err_resp = _parse_request_data(request)
+        if err_resp is not None:
+            return err_resp
+        target_url = str(data.get("url", "") or "").strip()
     else:
         return JsonResponse({"error": "Method not allowed. Use GET or POST."}, status=405)
 
@@ -404,10 +436,9 @@ def vulnerable_profile_update(request):
     if request.method not in ["POST", "PUT"]:
         return JsonResponse({"error": "Method not allowed. Use POST or PUT."}, status=405)
 
-    try:
-        data = json.loads(request.body.decode("utf-8")) if request.body else request.POST
-    except Exception:
-        data = request.POST
+    data, err_resp = _parse_request_data(request)
+    if err_resp is not None:
+        return err_resp
 
     user_id = data.get("user_id", 1)
     try:
@@ -429,7 +460,10 @@ def vulnerable_profile_update(request):
         if hasattr(user, key):
             setattr(user, key, value)
 
-    user.save()
+    try:
+        user.save()
+    except Exception as exc:
+        return JsonResponse({"status": "error", "message": str(exc)}, status=400)
 
     return JsonResponse({
         "status": "success",

@@ -94,12 +94,17 @@ def payment_gateway(request, pk: int):
         )
         # Tính tổng tiền (sau chiết khấu)
         total = order.total
-        payment_url = vnp.get_payment_url(
-            order_id=order.pk,
-            amount=total,
-            order_desc=f"Thanh toan don hang #{order.pk} tai Bookie",
-            ipaddr=request.META.get('REMOTE_ADDR')
-        )
+        try:
+            payment_url = vnp.get_payment_url(
+                order_id=order.pk,
+                amount=total,
+                order_desc=f"Thanh toan don hang #{order.pk} tai Bookie",
+                ipaddr=request.META.get('REMOTE_ADDR')
+            )
+        except ValueError as exc:
+            logger.warning("VNPay unavailable for order=%s: %s", order.pk, exc)
+            messages.error(request, "Cổng thanh toán VNPay chưa được cấu hình.")
+            return redirect("order_detail", pk=order.pk)
         return redirect(payment_url)
     
     return render(request, "books/payment.html", {"order": order})
