@@ -1,42 +1,48 @@
 {
-  "dataset_name": "PBL6 Zero-Leakage Defense Dataset v2.0",
+  "dataset_name": "PBL6 Zero-Leakage Defense Dataset v2.0 (6-Class + Phase E)",
   "classes": [
     "BENIGN",
     "SQL_INJECTION",
     "XSS",
     "PATH_TRAVERSAL",
-    "COMMAND_INJECTION"
+    "COMMAND_INJECTION",
+    "SSRF"
   ],
-  "total_samples": 46187,
+  "total_samples": 48431,
+  "pre_phase_e_samples": 47245,
+  "phase_e_augmented_rows": 1186,
   "splits": {
     "train": {
-      "size": 32330,
+      "size": 34257,
       "distribution": {
-        "BENIGN": 18199,
-        "PATH_TRAVERSAL": 5600,
-        "XSS": 5600,
-        "COMMAND_INJECTION": 1644,
-        "SQL_INJECTION": 1287
+        "BENIGN": 18610,
+        "XSS": 5724,
+        "PATH_TRAVERSAL": 5693,
+        "COMMAND_INJECTION": 1867,
+        "SQL_INJECTION": 1619,
+        "SSRF": 744
       }
     },
     "val": {
-      "size": 6928,
+      "size": 7087,
       "distribution": {
         "BENIGN": 3900,
         "PATH_TRAVERSAL": 1200,
         "XSS": 1200,
         "COMMAND_INJECTION": 352,
-        "SQL_INJECTION": 276
+        "SQL_INJECTION": 276,
+        "SSRF": 159
       }
     },
     "test": {
-      "size": 6929,
+      "size": 7087,
       "distribution": {
-        "BENIGN": 3901,
-        "XSS": 1200,
+        "BENIGN": 3900,
         "PATH_TRAVERSAL": 1200,
+        "XSS": 1200,
         "COMMAND_INJECTION": 353,
-        "SQL_INJECTION": 275
+        "SQL_INJECTION": 276,
+        "SSRF": 158
       }
     }
   },

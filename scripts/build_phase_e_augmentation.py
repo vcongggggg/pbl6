@@ -90,6 +90,10 @@ ATTACK_TYPE_TO_LABEL: dict[str, int] = {
     "XSS": 2,
     "PATH_TRAVERSAL": 3,
     "COMMAND_INJECTION": 4,
+    # Finding #1: SSRF is the 6th defense_v2 class (id 5). _make_row indexes
+    # this dict directly, so the entry must exist before any SSRF row is
+    # ever augmented, or it raises KeyError.
+    "SSRF": 5,
 }
 
 ALIAS_TO_CANONICAL: dict[str, str] = {
@@ -102,6 +106,7 @@ ALIAS_TO_CANONICAL: dict[str, str] = {
     "LFI": "PATH_TRAVERSAL",
     "COMMAND_INJECTION": "COMMAND_INJECTION",
     "CMDI": "COMMAND_INJECTION",
+    "SSRF": "SSRF",
 }
 
 

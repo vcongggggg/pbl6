@@ -3,6 +3,9 @@
 Conforms to:
 - Task: pbl6-blueteam-v2-sprint2-ml-v2
 - 26-Dimensional Unified Canonical Feature Extraction (f1-f26)
+- 6 Classes: BENIGN, COMMAND_INJECTION, PATH_TRAVERSAL, SQL_INJECTION, XSS, SSRF
+  (SSRF added as 6th class for Finding #1, main @ 9f0cacb — SSRF payloads were
+  previously trained as BENIGN)
 - 5-Model Benchmark: LogisticRegression, DecisionTree, RandomForest, XGBoost, LightGBM
 - Champion Cost-Sensitive Regularized XGBoost exported to UBJSON (Zero Pickle Vulnerability)
 - RobustScaler + IsolationForest v2 with Empirical Percentile Calibration
@@ -55,12 +58,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger("waf.ml_engine.train_defense_v2")
 
+# Canonical 6-class taxonomy (alphabetical; SSRF appended LAST so the
+# existing indices 0-4 never shift).
+# Finding #1 (main @ 9f0cacb): SSRF payloads were trained as BENIGN because
+# the HF prep mapped label 3 to SSRF_BENIGN_CONTEXT and the build script
+# folded that into BENIGN. SSRF is now its own class (id 5) end to end:
+# fetch_and_prepare_hf_dataset.py (3 -> (5, "SSRF")) ->
+# build_defense_dataset_v2.py (CANONICAL_CLASS_MAP/LABEL_TO_INT) -> here.
+# NOTE on features: the 26-D extractor has NO SSRF-specific feature (no
+# scheme / private-IP-literal / IMDS-metadata signal), so the 6th class
+# learns only from generic features (length/entropy/slashes/...) and may
+# still under-detect SSRF on its own. Deliberately NOT adding a 27th
+# feature here: feature_count 26 is pinned across metadata, health_server,
+# the IForest scaler and the gateway LUT, so widening the vector would
+# break training-serving skew. The rule layer (SSRF-001..004 in
+# gateway/app/security/rules/ssrf.py) remains the primary runtime control
+# for SSRF; this class exists so SSRF rows are no longer labeled BENIGN
+# and the IsolationForest "normal" set is clean.
 CANONICAL_CLASSES = [
     "BENIGN",
     "COMMAND_INJECTION",
     "PATH_TRAVERSAL",
     "SQL_INJECTION",
     "XSS",
+    "SSRF",
 ]
 CLASS_TO_INT = {name: idx for idx, name in enumerate(CANONICAL_CLASSES)}
 

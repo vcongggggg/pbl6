@@ -22,12 +22,16 @@ OUTPUT_DIR = ROOT_DIR / "data" / "external" / "hf_http_attacks"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # PBL6 canonical label mapping
-# 0: BENIGN, 1: SQLI, 2: XSS, 3: PATH, 4: CMDI
+# HF raw labels: 0 BENIGN, 1 SQLI, 2 XSS, 3 SSRF, 4 CMDI/SSTI, 5 PATH, 6 PATH/LFI.
+# NOTE (Finding #1, main @ 9f0cacb): HF label 3 is real SSRF and MUST stay its
+# own class. It was previously mapped to (0, "SSRF_BENIGN_CONTEXT"), which
+# poisoned the defense_v2 training data with SSRF payloads labeled BENIGN.
+# The 6th class id (5) is appended so existing ids 0-4 never shift.
 LABEL_MAPPING = {
     0: (0, "BENIGN"),
     1: (1, "SQLI"),
     2: (2, "XSS"),
-    3: (0, "SSRF_BENIGN_CONTEXT"),  # or can be treated as anomaly
+    3: (5, "SSRF"),
     4: (4, "CMDI_SSTI"),            # Code injection / SSTI
     5: (3, "PATH"),                 # Path Traversal
     6: (3, "PATH_LFI"),             # Obfuscated Path Traversal / LFI
@@ -44,10 +48,13 @@ USER_AGENTS = [
 def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
     print(f"Processing split: {split_name} ({len(dataset_split)} rows)...")
     records = []
+    n_ssrf_raw = 0
 
     for idx, row in enumerate(dataset_split):
         raw_url = row["request"]
         raw_label = row["label"]
+        if raw_label == 3:
+            n_ssrf_raw += 1
 
         parsed = urllib.parse.urlsplit(raw_url)
         path = parsed.path or "/"
@@ -85,6 +92,16 @@ def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
         })
 
     df = pd.DataFrame(records)
+    # Finding #1 guard: HF label 3 is real SSRF. Fail loudly if any SSRF row
+    # is dropped by the mapping or relabeled BENIGN, instead of silently
+    # losing the class (the old (0, "SSRF_BENIGN_CONTEXT") mapping did that).
+    n_ssrf_mapped = int((df["attack_type"] == "SSRF").sum())
+    assert n_ssrf_mapped == n_ssrf_raw, (
+        f"SSRF rows lost in mapping: raw={n_ssrf_raw}, mapped={n_ssrf_mapped}"
+    )
+    assert not ((df["attack_type"] == "SSRF") & (df["label"] == 0)).any(), (
+        "SSRF rows mislabeled as BENIGN (label 0)"
+    )
     out_file = OUTPUT_DIR / f"{split_name}.csv"
     df.to_csv(out_file, index=False, encoding="utf-8")
     print(f"  -> Saved {len(df)} rows to {out_file}")
