@@ -214,12 +214,17 @@ class VulnerableAPITestCase(TestCase):
             subprocess.TimeoutExpired("ping", 5),
             ("", ""),
         ]
+        # Wave 7D #1: signal.SIGKILL does not exist on Windows — compute
+        # it once and patch it onto the signal module so the POSIX branch
+        # works under a Windows-style signal module.
+        sigkill = getattr(signal, "SIGKILL", 9)
         with (
             patch.object(api_vulnerable.subprocess, "Popen", return_value=mock_proc),
             # Wave 7C #1: os.killpg does not exist on Windows — create it
             # when patching, and force the POSIX branch so the killpg
             # path is exercised on every platform.
             patch.object(api_vulnerable.os, "killpg", create=True) as mock_killpg,
+            patch.object(api_vulnerable.signal, "SIGKILL", sigkill, create=True),
             patch.object(api_vulnerable.os, "name", "posix"),
         ):
             t_resp = self.client.post(
@@ -229,7 +234,7 @@ class VulnerableAPITestCase(TestCase):
             )
         self.assertEqual(t_resp.status_code, 504)
         self.assertEqual(t_resp.json()["status"], "timeout")
-        mock_killpg.assert_called_once_with(4242, signal.SIGKILL)
+        mock_killpg.assert_called_once_with(4242, sigkill)
 
         snapshot = list(api_vulnerable._VULNERABLE_REVIEWS)
         try:

@@ -135,6 +135,14 @@ def run_scenarios(base_url: str = "http://localhost:8000"):
             # from a clean shell.
             os.environ.setdefault("ADMIN_API_KEY", secrets.token_hex(16))
             os.environ.setdefault("EXPOSE_DEBUG_HEADERS", "true")
+            # Wave 7D #2: without these, Settings defaults to
+            # MONITOR_ONLY + sqlite:///./data/waf_security.db, so the
+            # import creates ./data/ on disk and SCEN-01..06 + SCEN-08
+            # fail (threats only logged, never blocked; 60/min limit
+            # never hit by the 15-request burst).
+            os.environ.setdefault("WAF_MODE", "ACTIVE_BLOCKING")
+            os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+            os.environ.setdefault("RATE_LIMIT_PER_MINUTE", "10")
             from app.main import app
             from starlette.testclient import TestClient
             client = TestClient(app, base_url="http://local-gateway")

@@ -93,6 +93,10 @@ class Wave7S03TestCase(TestCase):
     def test_ping_timeout_kills_process_group_and_returns_504(self):
         _FakePopen.instances.clear()
         _FakePopen.timeout_on_first_call = True
+        # Wave 7D #1: signal.SIGKILL does not exist on Windows — compute
+        # it once and patch it onto the signal module so the POSIX branch
+        # works under a Windows-style signal module.
+        sigkill = getattr(signal, "SIGKILL", 9)
         try:
             with (
                 patch.object(
@@ -104,6 +108,7 @@ class Wave7S03TestCase(TestCase):
                 patch.object(
                     api_vulnerable.os, "killpg", create=True
                 ) as mock_killpg,
+                patch.object(api_vulnerable.signal, "SIGKILL", sigkill, create=True),
                 patch.object(api_vulnerable.os, "name", "posix"),
             ):
                 resp = self.client.post(
@@ -115,7 +120,7 @@ class Wave7S03TestCase(TestCase):
             _FakePopen.timeout_on_first_call = False
         self.assertEqual(resp.status_code, 504)
         self.assertEqual(resp.json()["status"], "timeout")
-        mock_killpg.assert_called_once_with(4242, signal.SIGKILL)
+        mock_killpg.assert_called_once_with(4242, sigkill)
         self.assertEqual(len(_FakePopen.instances), 1)
         self.assertTrue(_FakePopen.instances[0].kwargs["start_new_session"])
 
