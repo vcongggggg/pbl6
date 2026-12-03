@@ -42,7 +42,7 @@ from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.bola_detector import BOLADetector  # noqa: E402
 from app.security.decision import DecisionEngine, PolicyAction  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_27_from_http  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 from app.security.rules import get_all_rules  # noqa: E402
 from app.security.schema_validator import SchemaValidator  # noqa: E402
@@ -220,8 +220,8 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
                 rule_fp_counter[m.rule_id] += 1
 
             payload = f"{path} {query or ''} {body or ''}".strip()
-            ml_res, vec26 = ml_detector.predict_http(path=path, query_params=query, body=body)
-            anom_res = anomaly_detector.predict(payload, feature_vector=vec26)
+            ml_res, vec27 = ml_detector.predict_http(path=path, query_params=query, body=body)
+            anom_res = anomaly_detector.predict(payload, feature_vector=vec27)
 
             rb = risk_engine.calculate_weighted_score(
                 rule_score=rule_score,
@@ -435,7 +435,7 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
             p_a = "/" + p_a
         q_a = str(r_atk["query_params"]).strip() if pd.notna(r_atk.get("query_params")) and str(r_atk["query_params"]).strip() else None
         b_a = str(r_atk["body"]).strip() if pd.notna(r_atk.get("body")) and str(r_atk["body"]).strip() else None
-        v_a = extract_26_from_http(path=p_a, query_params=q_a, body=b_a).tolist()
+        v_a = extract_27_from_http(path=p_a, query_params=q_a, body=b_a).tolist()
         ar_a = anomaly_detector.predict(p_a, feature_vector=v_a)
         mr_a = ml_detector.predict(p_a, feature_vector=v_a)
         dr_a = rule_engine.inspect_request(p_a, q_a, {}, b_a.encode("utf-8", errors="replace") if b_a else None)
@@ -656,7 +656,7 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
                 "transport": "Real TCP HTTP/1.1 Keep-Alive (httpx.Client -> uvicorn WAF Gateway :8055 -> uvicorn ASGI Upstream :5055)",
                 "waf_mode": (
                     f"ACTIVE_BLOCKING (Full v3.3: InputNormalizer + {n_active_rules} Rules + 5 OWASP API Guards "
-                    "+ Per-Param Max-Pooling XGBoost 26-D + IForest 26-D + Dual-AI Consensus + Route-Tiered Schema + Response DLP + Background SQLite WAL)"
+                    "+ Per-Param Max-Pooling XGBoost 27-D + IForest 27-D + Dual-AI Consensus + Route-Tiered Schema + Response DLP + Background SQLite WAL)"
                 ),
                 "wall_clock_seconds": round(wall_sec, 2),
                 "sequential_rps": round(len(e2e_latencies) / wall_sec, 1),

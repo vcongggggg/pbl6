@@ -6,11 +6,7 @@
     "total_benign_samples": 1500,
     "audit_methodology": "Recursive unquote_plus (depth=3) + regex with strict word boundary (\\b)",
     "recall_metric_note": "Reports BOTH loose monitoring criteria (rule >= 80 OR ml.is_attack OR anom >= 60.0 OR hybrid_risk >= 50.0) AND operational DecisionEngine T=80 across Overall 1,500 and Group A.",
-    "taxonomy_audit_note": "Group A expanded from 196 (Phase D2) to 221 (Phase E3) strictly because recursive_urldecode switched from urllib.parse.unquote to urllib.parse.unquote_plus: decoding URL form '+' spaces revealed 25 additional genuine CSIC SQLi payloads (118 -> 143 SQLi, e.g. '1%27+OR+%271%27%3D%271' -> \"1' OR '1'='1\") previously masked under Group B Parameter Tampering. In addition, the 75-row legacy SQLI_BLIND_BOOLEAN slice includes 50 HTML SSI directives (<!--#EXEC / <!--#include) matched by the '--' comment token and is preserved intact for apples-to-apples before/after regression accounting alongside csic2010_blind_boolean_per_case_diff.json.",
-    "history_snapshot": "docs/reports/history/csic2010_taxonomy_breakdown_20261125_114256_2285ec2.json",
-    "git_base_sha": "2285ec2cba55dadddffd1efdfe25ed66525b9d23",
-    "cpu_load_pct": 32.1,
-    "last_pointer_update": "2026-11-25T11:42:56.576047"
+    "taxonomy_audit_note": "Group A expanded from 196 (Phase D2) to 221 (Phase E3) strictly because recursive_urldecode switched from urllib.parse.unquote to urllib.parse.unquote_plus: decoding URL form '+' spaces revealed 25 additional genuine CSIC SQLi payloads (118 -> 143 SQLi, e.g. '1%27+OR+%271%27%3D%271' -> \"1' OR '1'='1\") previously masked under Group B Parameter Tampering. In addition, the 75-row legacy SQLI_BLIND_BOOLEAN slice includes 50 HTML SSI directives (<!--#EXEC / <!--#include) matched by the '--' comment token and is preserved intact for apples-to-apples before/after regression accounting alongside csic2010_blind_boolean_per_case_diff.json."
   },
   "reviewer_sqli_finding_verification": {
     "total_original_sqli_labeled": 254,
@@ -36,8 +32,8 @@
       "detection_recall_loose_pct": 100.0,
       "blocked_operational_t80": 221,
       "operational_t80_recall_pct": 100.0,
-      "blocked_standalone_ml": 206,
-      "standalone_ml_recall_pct": 93.21
+      "blocked_standalone_ml": 221,
+      "standalone_ml_recall_pct": 100.0
     },
     "group_b_parameter_tampering": {
       "count": 1279,
@@ -45,51 +41,51 @@
       "categories": {
         "PARAMETER_TAMPERING": 1279
       },
-      "blocked": 38,
-      "recall_pct": 2.97,
-      "blocked_operational_t80": 25,
-      "operational_t80_recall_pct": 1.95
+      "blocked": 116,
+      "recall_pct": 9.07,
+      "blocked_operational_t80": 55,
+      "operational_t80_recall_pct": 4.3
     },
     "total_overall": {
       "count": 1500,
-      "blocked": 259,
-      "recall_pct": 17.27,
-      "blocked_operational_t80": 246,
-      "operational_t80_recall_pct": 16.4,
-      "blocked_standalone_ml": 238,
-      "standalone_ml_recall_pct": 15.87
+      "blocked": 337,
+      "recall_pct": 22.47,
+      "blocked_operational_t80": 276,
+      "operational_t80_recall_pct": 18.4,
+      "blocked_standalone_ml": 336,
+      "standalone_ml_recall_pct": 22.4
     }
   },
   "parallel_metrics": {
     "benign_fpr_target_pct": 0.5,
     "operational_decision_engine_t80": {
-      "overall_1500_recall_pct": 16.4,
-      "overall_1500_blocked": 246,
+      "overall_1500_recall_pct": 18.4,
+      "overall_1500_blocked": 276,
       "group_a_recall_pct": 100.0,
       "group_a_blocked": 221,
-      "group_b_recall_pct": 1.95,
-      "benign_fpr_pct": 0.0,
-      "benign_fp_count": 0,
-      "fpr_within_target": true
+      "group_b_recall_pct": 4.3,
+      "benign_fpr_pct": 0.6,
+      "benign_fp_count": 9,
+      "fpr_within_target": false
     },
     "loose_monitoring": {
-      "overall_1500_recall_pct": 17.27,
-      "overall_1500_blocked": 259,
+      "overall_1500_recall_pct": 22.47,
+      "overall_1500_blocked": 337,
       "group_a_recall_pct": 100.0,
       "group_a_blocked": 221,
-      "group_b_recall_pct": 2.97,
-      "benign_fpr_pct": 0.07,
-      "benign_fp_count": 1,
-      "fpr_within_target": true
+      "group_b_recall_pct": 9.07,
+      "benign_fpr_pct": 1.6,
+      "benign_fp_count": 24,
+      "fpr_within_target": false
     },
     "standalone_ml": {
-      "overall_1500_recall_pct": 15.87,
-      "overall_1500_blocked": 238,
-      "group_a_recall_pct": 93.21,
-      "group_a_blocked": 206,
-      "benign_fpr_pct": 0.07,
-      "benign_fp_count": 1,
-      "fpr_within_target": true
+      "overall_1500_recall_pct": 22.4,
+      "overall_1500_blocked": 336,
+      "group_a_recall_pct": 100.0,
+      "group_a_blocked": 221,
+      "benign_fpr_pct": 1.6,
+      "benign_fp_count": 24,
+      "fpr_within_target": false
     }
   },
   "detailed_subcategory_breakdown": {
@@ -126,8 +122,8 @@
       },
       "PARAMETER_TAMPERING": {
         "total": 1279,
-        "blocked": 25,
-        "recall_pct": 1.95
+        "blocked": 55,
+        "recall_pct": 4.3
       }
     },
     "loose_monitoring": {
@@ -163,8 +159,8 @@
       },
       "PARAMETER_TAMPERING": {
         "total": 1279,
-        "blocked": 38,
-        "recall_pct": 2.97
+        "blocked": 116,
+        "recall_pct": 9.07
       }
     },
     "standalone_ml": {
@@ -175,8 +171,8 @@
       },
       "SQLI_BLIND_BOOLEAN": {
         "total": 75,
-        "blocked": 60,
-        "recall_pct": 80.0
+        "blocked": 75,
+        "recall_pct": 100.0
       },
       "SQLI_TSQL_TIME_DELAY": {
         "total": 61,
@@ -200,8 +196,8 @@
       },
       "PARAMETER_TAMPERING": {
         "total": 1279,
-        "blocked": 32,
-        "recall_pct": 2.5
+        "blocked": 115,
+        "recall_pct": 8.99
       }
     }
   }

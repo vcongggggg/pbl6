@@ -43,8 +43,8 @@ for candidate in [
 from features.extractor import (  # noqa: E402
     CANONICAL_FEATURE_NAMES,
     extract_17_vector,
-    extract_26_from_http,
-    extract_26_vector,
+    extract_27_from_http,
+    extract_27_vector,
 )
 from features.payload import calculate_entropy  # noqa: E402
 
@@ -177,8 +177,8 @@ __all__ = [
     "MLPredictionResult",
     "FEATURE_NAMES",
     "extract_17_vector",
-    "extract_26_vector",
-    "extract_26_from_http",
+    "extract_27_vector",
+    "extract_27_from_http",
     "normalize_http_for_ml",
 ]
 
@@ -295,9 +295,9 @@ class MLDetector:
         return extract_17_vector(payload, normalize=False).tolist()
 
     @classmethod
-    def extract_features_26(cls, payload: str) -> list[float]:
-        """Extracts canonical 26 features using unified ML Engine extractor v2.0."""
-        return extract_26_vector(payload, normalize=False).tolist()
+    def extract_features_27(cls, payload: str) -> list[float]:
+        """Extracts canonical 27 features using unified ML Engine extractor v2.0."""
+        return extract_27_vector(payload, normalize=False).tolist()
 
     def _attempt_auto_load(self) -> None:
         """Searches default locations for a serialized UBJSON model."""
@@ -352,10 +352,10 @@ class MLDetector:
             self._model = booster
             self._thread_local = threading.local()
             self._is_ubj = True
-            self._feature_dim = meta_info.get("feature_count", 26)
+            self._feature_dim = meta_info.get("feature_count", 27)
             self._classes = meta_info.get(
                 "classes",
-                ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS"],
+                ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS", "SSRF"],
             )
             self._compiled_lut = self._compile_ubj_branchless_lut(booster)
 
@@ -497,16 +497,16 @@ class MLDetector:
                 model_loaded=False,
             )
 
-        expected_dim = getattr(self, "_feature_dim", 26 if getattr(self, "_is_ubj", False) else 17)
+        expected_dim = getattr(self, "_feature_dim", 27 if getattr(self, "_is_ubj", False) else 17)
         if feature_vector is not None:
             feat = feature_vector
-            if expected_dim == 17 and len(feat) == 26:
+            if expected_dim == 17 and len(feat) == 27:
                 feat = feat[:17]
-            elif expected_dim == 26 and len(feat) == 17:
-                feat = self.extract_features_26(payload)
+            elif expected_dim == 27 and len(feat) == 17:
+                feat = self.extract_features_27(payload)
         else:
-            if getattr(self, "_is_ubj", False) or expected_dim == 26:
-                feat = self.extract_features_26(payload)
+            if getattr(self, "_is_ubj", False) or expected_dim == 27:
+                feat = self.extract_features_27(payload)
             else:
                 feat = self.extract_features(payload)
 
@@ -634,12 +634,12 @@ class MLDetector:
         body: str | None = None,
         feature_vector: list[float] | None = None,
     ) -> tuple[MLPredictionResult, list[float]]:
-        """Runs raw 26-D global inference (matching training) + per-parameter max-pooling."""
+        """Runs raw 27-D global inference (matching training) + per-parameter max-pooling."""
         start_time = time.perf_counter()
         global_vec = (
             list(feature_vector)
             if feature_vector is not None
-            else extract_26_from_http(
+            else extract_27_from_http(
                 path=path,
                 query_params=query_params,
                 body=body,
@@ -666,7 +666,7 @@ class MLDetector:
             for k, v in params:
                 if not v:
                     continue
-                # Decode only for candidate triage; extract_26_from_http expects raw text.
+                # Decode only for candidate triage; extract_27_from_http expects raw text.
                 v_scan = _INPUT_NORMALIZER.normalize(v.replace("+", " "))
                 if not v_scan or _BENIGN_PARAM_VALUE_RE.match(v_scan):
                     continue
@@ -680,7 +680,7 @@ class MLDetector:
                 scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 for _cnt, _dens, k, v in scored_candidates[:2]:
                     param_query = f"{k}={v}" if k else v
-                    param_vec = extract_26_from_http(
+                    param_vec = extract_27_from_http(
                         path=path,
                         query_params=param_query,
                         body=None,

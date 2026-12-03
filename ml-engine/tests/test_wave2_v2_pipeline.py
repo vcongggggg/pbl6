@@ -1,4 +1,4 @@
-"""Unit tests for Wave 2 findings (A-12, A-13): v2 health verification, NPZ parity, and 26-D edge cases."""
+"""Unit tests for Wave 2 findings (A-12, A-13): v2 health verification, NPZ parity, and 27-D edge cases."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ for _p in (str(ML_ENGINE_DIR), str(GATEWAY_DIR)):
 import health_server  # noqa: E402
 from app.security.anomaly import AnomalyDetector  # noqa: E402
 from features.extractor import (  # noqa: E402
-    extract_26_from_http,
-    extract_26_vector,
+    extract_27_from_http,
+    extract_27_vector,
     resolve_payload_text,
 )
 from models.train_defense_v2 import train_calibrated_isolation_forest_v2  # noqa: E402
@@ -35,7 +35,7 @@ def test_health_server_verify_and_load_artifacts_valid_and_tampered(tmp_path: Pa
     result = health_server.verify_and_load_artifacts(ML_ENGINE_DIR / "artifacts")
     assert result["status"] == "ok"
     assert result["sha256_verified"] is True
-    assert result["feature_dim"] == 26
+    assert result["feature_dim"] == 27
     assert "xgb_v2" in result["models"]
     assert "iforest_v2" in result["models"]
 
@@ -60,8 +60,8 @@ def test_health_server_verify_and_load_artifacts_valid_and_tampered(tmp_path: Pa
 def test_iforest_v2_npz_export_zero_pickle_and_sklearn_parity(tmp_path: Path):
     """A-12: Verifies train_calibrated_isolation_forest_v2 emits .npz only and matches sklearn scores."""
     rng = np.random.RandomState(42)
-    X_train = rng.normal(loc=0.0, scale=1.0, size=(600, 26)).astype(np.float32)
-    X_val = rng.normal(loc=0.0, scale=1.0, size=(120, 26)).astype(np.float32)
+    X_train = rng.normal(loc=0.0, scale=1.0, size=(600, 27)).astype(np.float32)
+    X_val = rng.normal(loc=0.0, scale=1.0, size=(120, 27)).astype(np.float32)
 
     artifacts_dir = tmp_path / "artifacts"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -93,8 +93,8 @@ def test_iforest_v2_npz_export_zero_pickle_and_sklearn_parity(tmp_path: Path):
         npz_arrays = {k: npz[k] for k in npz.files}
 
     test_vectors = np.vstack([
-        rng.normal(loc=0.0, scale=1.0, size=(15, 26)),
-        rng.normal(loc=6.0, scale=3.0, size=(5, 26)),
+        rng.normal(loc=0.0, scale=1.0, size=(15, 27)),
+        rng.normal(loc=6.0, scale=3.0, size=(5, 27)),
     ]).astype(np.float32)
     expected_scores = sklearn_if.decision_function(scaler.transform(test_vectors))
     actual_scores = np.array(
@@ -114,16 +114,16 @@ def test_a13_list_body_headers_and_normalize_validation():
     resolved = resolve_payload_text(path="/api/v1/batch", query_params=None, body=body_list)
     assert "UNION SELECT" in resolved
 
-    vec_list = extract_26_from_http(path="/api/v1/batch", query_params=None, body=body_list)
-    vec_str = extract_26_from_http(
+    vec_list = extract_27_from_http(path="/api/v1/batch", query_params=None, body=body_list)
+    vec_str = extract_27_from_http(
         path="/api/v1/batch",
         query_params=None,
         body='[{"id": "1\' UNION SELECT username, password FROM users--"}]',
     )
     np.testing.assert_allclose(vec_list, vec_str, rtol=1e-6, atol=1e-6)
 
-    vec_no_hdr = extract_26_from_http(path="/api/v1/books", query_params="q=test", body=None)
-    vec_with_hdr = extract_26_from_http(
+    vec_no_hdr = extract_27_from_http(path="/api/v1/books", query_params="q=test", body=None)
+    vec_with_hdr = extract_27_from_http(
         path="/api/v1/books",
         query_params="q=test",
         body=None,
@@ -132,7 +132,7 @@ def test_a13_list_body_headers_and_normalize_validation():
     assert vec_with_hdr[0] > vec_no_hdr[0]  # length increases with inspectable User-Agent header
 
     with pytest.raises(ValueError, match="unsupported"):
-        extract_26_vector("SELECT 1", normalize=True)
+        extract_27_vector("SELECT 1", normalize=True)
 
     with pytest.raises(ValueError, match="unsupported"):
-        extract_26_from_http(path="/", normalize=True)
+        extract_27_from_http(path="/", normalize=True)

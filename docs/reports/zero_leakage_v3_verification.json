@@ -1,34 +1,34 @@
 {
   "metadata": {
     "task_id": "pbl6-v3-4-phase-f-001 (A1.3 / D3 / E4)",
-    "measured_at": "2026-12-03T21:46:30+0700",
+    "measured_at": "2026-12-03T23:30:08+0700",
     "hash_protocol": "SHA-256(canonicalize_payload(canonicalize_http_request(path, query_params, body, headers=None)))",
-    "defense_v2_total_rows": 48431,
+    "defense_v2_total_rows": 49231,
     "history_snapshot": null,
-    "git_base_sha": "9f0cacb15305dca76aabe5b9f0b001bc19de8a79",
-    "last_pointer_update": "2026-12-03T21:46:30.889193"
+    "git_base_sha": "288752db9cce61418ae445e2554e34b0e5abd80f",
+    "last_pointer_update": "2026-12-03T23:30:08.049296"
   },
   "datasets": {
     "defense_v2_train": {
       "file": "data/processed/defense_v2/train.csv",
-      "size_bytes": 76109327,
-      "sha256_lf_normalized": "7949c50197e78b00d1b6ea9ed3075a6f76a30541bbccc14699c5ca4c0c7b79fa",
-      "row_count": 34257,
-      "unique_canonical_hashes": 34257
+      "size_bytes": 76274473,
+      "sha256_lf_normalized": "aad425530d47c837d4b2f79932a25dc7cb5f2dc8b1a4552addcf1b4cea14e44f",
+      "row_count": 34897,
+      "unique_canonical_hashes": 34897
     },
     "defense_v2_val": {
       "file": "data/processed/defense_v2/val.csv",
-      "size_bytes": 16203475,
-      "sha256_lf_normalized": "c5ca3735d11679e57dab9d8f65c81e4f4207877dffd6c9b62fb944721cdda5d3",
-      "row_count": 7087,
-      "unique_canonical_hashes": 7087
+      "size_bytes": 16225966,
+      "sha256_lf_normalized": "b2b523e3ba621dbef879073e53f71c3a2614ccc0ed10f1fb12aed728f0cb3d6b",
+      "row_count": 7167,
+      "unique_canonical_hashes": 7167
     },
     "defense_v2_test": {
       "file": "data/processed/defense_v2/test.csv",
-      "size_bytes": 15239955,
-      "sha256_lf_normalized": "2e79a315b632bae7e8724e51aac6ecdedb790af12c7027049f370872422c7338",
-      "row_count": 7087,
-      "unique_canonical_hashes": 7087
+      "size_bytes": 15261820,
+      "sha256_lf_normalized": "18bb7883b55d2158468da3ab5ff8e8a5964713e1eede110f800af7b853a28c6c",
+      "row_count": 7167,
+      "unique_canonical_hashes": 7167
     },
     "csic2010": {
       "file": "data/benchmarks/csic2010/csic_2010_benchmark.csv",

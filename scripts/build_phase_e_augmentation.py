@@ -1,4 +1,4 @@
-"""Phase E Zero-Leakage Training Augmentation Builder (E2a + E3 Group-A Synth).
+"""Phase E Zero-Leakage Training Augmentation Builder (E2a + E3 Group-A Synth + E4 SSRF Raw).
 
 Builds augmented `data/processed/defense_v2/train.csv` with strict idempotency and
 zero canonical-hash overlap against:
@@ -22,6 +22,12 @@ Sources:
          * PATH_TRAVERSAL (deep URL-encoded, overlong UTF-8, mixed slash across query & form)
          * XSS (JSON unicode escapes, SVG animate/onbegin, MathML, iframe srcdoc, multi-field form XSS)
          * BENIGN (~500 realistic English multi-field forms & queries to preserve 0.00% FPR)
+  3. `phase_e_e4_ssrf_raw`:
+     - Canonical-NEW SSRF samples in RAW form (literal http://127.0.0.1/...
+       in the stored query/body) plus NEW encoded-form SSRF, covering all
+       four gateway SSRF-001..004 regex groups, so the 27th feature
+       (ssrf_regex_matches) has training signal. Train split only; val/test
+       slices exist for a follow-up append step (see REPORT.md).
 
 Zero Spanish CSIC variable names or CSIC paths are ever generated.
 Writes updated `train.csv` and `docs/reports/phase_e_augmentation_manifest.json`.
@@ -68,6 +74,7 @@ BLIND_LOCK_JSON = ROOT_DIR / "docs" / "reports" / "blind_heldout_vault_v2_lock.j
 
 STAGE4_BYPASSES_JSON = ROOT_DIR / "attack-lab" / "models" / "stage4_sandbox_bypasses.json"
 MANIFEST_JSON = ROOT_DIR / "docs" / "reports" / "phase_e_augmentation_manifest.json"
+SPLIT_MANIFEST_JSON = DEFENSE_V2_DIR / "split_manifest_v2.json"
 
 TRAIN_COLUMNS = [
     "method",
@@ -689,6 +696,357 @@ def generate_e3_group_a_synth_rows() -> list[dict[str, Any]]:
     return rows
 
 
+# --- 3. SSRF raw + encoded (E4) ---
+# Why a dedicated SSRF generator exists at all: the 1,000 SSRF rows in the
+# retrained train.csv are ALL URL-encoded, so the new 27th feature
+# (ssrf_regex_matches, a mirror of gateway/app/security/rules/ssrf.py
+# SSRF-001..004 computed on canonical text) sees ~0 signal on every SSRF
+# train row and the model cannot learn anything from it. E4 adds canonical
+# NEW SSRF content in RAW form (literal http://127.0.0.1/... in the stored
+# query/body) so the feature fires, plus NEW encoded-form SSRF (disjoint
+# targets from the raw pool) so the model does not forget the encoded form.
+# Never re-emit the 1,000 HF rows decoded: _canon_hash canonicalizes
+# (decodes up to 3 layers) before hashing, so a decoded HF row hashes
+# identically to its encoded original and the train-dedup drops it.
+# Every E4 target below is new content (host/path/param never in HF data).
+_E4_SOURCE = "phase_e_e4_ssrf_raw"
+
+# Per-split quotas as (raw_rows, encoded_rows) per regex group.
+# Train mirrors the E2a (418) / E3 (768) scale: 480 raw is ~half the 1,000
+# encoded SSRF rows already in train, enough for feature 27 to carry signal
+# without drowning the encoded distribution; 160 encoded keeps the old form
+# represented with NEW content. Val/test only need enough raw SSRF to
+# measure raw-form recall (80 rows -> 1.25% recall resolution) against
+# ~214 encoded SSRF rows each (70/15/15 stratified split of ~1,429 total
+# SSRF; train holds 1,000). G3 is largest: loopback/RFC1918 is the most
+# common SSRF target class and has the most host variants. G2 next (IMDS
+# is the highest-severity target). G4 is bounded by its 5 canonical
+# obfuscated forms; G1 by its 9 schemes.
+_E4_GROUP_QUOTAS: dict[str, dict[str, tuple[int, int]]] = {
+    "train": {"G1": (100, 20), "G2": (120, 40), "G3": (140, 60), "G4": (120, 40)},
+    "val": {"G1": (15, 5), "G2": (15, 5), "G3": (15, 5), "G4": (15, 5)},
+    "test": {"G1": (15, 5), "G2": (15, 5), "G3": (15, 5), "G4": (15, 5)},
+}
+
+# SSRF sinks: (endpoint, param). GET query sinks carry the target literally
+# (raw) or percent-encoded (encoded); POST JSON carries it as a JSON string
+# value; POST form carries it as a form value. Endpoints/params are English
+# fetch/proxy-style names, disjoint from the E2a sandbox and E3 shop/portal
+# endpoints and from any CSIC /tienda1 path.
+_E4_GET_SINKS: list[tuple[str, str]] = [
+    ("/api/fetch", "url"),
+    ("/api/v1/fetch-url", "source_url"),
+    ("/proxy", "callback"),
+    ("/api/thumbnail", "image"),
+    ("/api/preview", "preview_url"),
+    ("/api/link/preview", "link"),
+    ("/api/media/proxy", "file_url"),
+    ("/api/media/proxy", "avatar_url"),
+    ("/api/import/feed", "feed"),
+    ("/api/rss/ingest", "feed"),
+    ("/api/pdf/render", "target"),
+    ("/api/screenshot", "url"),
+    ("/api/oembed", "redirect"),
+]
+_E4_JSON_SINKS: list[tuple[str, str]] = [
+    ("/api/fetch", "url"),
+    ("/api/preview", "target"),
+    ("/api/import", "import_url"),
+    ("/api/webhook/deliver", "webhook_url"),
+]
+_E4_FORM_SINKS: list[tuple[str, str]] = [
+    ("/api/fetch", "fetch"),
+    ("/api/preview", "next"),
+    ("/api/import", "download_url"),
+    ("/api/link/preview", "proxy_url"),
+]
+
+# SSRF targets per regex group, split into "raw" and "enc" pools. The two
+# pools are DISJOINT by construction: an encoded twin of a raw target would
+# canonicalize to the same text, hash identically, and be dropped as a
+# candidate duplicate. G1 = non-HTTP schemes (SSRF-001), G2 = IMDS
+# (SSRF-002), G3 = loopback/RFC1918 (SSRF-003), G4 = obfuscated IPs
+# (SSRF-004). No target repeats a host/path already used by the HF SSRF
+# rows (which live under /api/v1/resource with encoded values).
+_E4_TARGETS: dict[str, dict[str, list[str]]] = {
+    "G1": {
+        "raw": [
+            "file:///etc/passwd",
+            "file:///etc/shadow",
+            "file:///var/www/html/config.php",
+            "file:///proc/self/environ",
+            "gopher://127.0.0.1:6379/_INFO",
+            "gopher://192.168.1.5:11211/_stats",
+            "dict://127.0.0.1:11211/stats",
+            "dict://10.1.1.4:11211/version",
+            "ldap://10.0.0.5:389/dc=corp,dc=local",
+            "ldap://192.168.2.10:389/ou=users,dc=internal",
+            "ldaps://10.0.0.5:636/dc=corp,dc=local",
+            "tftp://10.1.2.3/boot.cfg",
+            "tftp://192.168.0.20/firmware.bin",
+            "netdoc:///etc/passwd",
+            "netdoc:///var/log/syslog",
+            "jar://192.168.0.7/app.jar",
+            "jar://10.2.3.4/lib/util.jar",
+            "php://filter/convert.base64-encode/resource=/etc/passwd",
+            "php://filter/read=convert.base64-encode/resource=/var/www/html/index.php",
+            "php://input",
+        ],
+        "enc": [
+            "file:///var/log/auth.log",
+            "file:///etc/nginx/nginx.conf",
+            "gopher://10.9.9.9:6379/_FLUSHALL",
+            "dict://192.168.9.9:11211/flush_all",
+            "ldap://172.16.0.8:389/dc=example,dc=com",
+            "tftp://10.5.5.5/config.bak",
+            "netdoc:///root/.ssh/id_rsa",
+            "jar://172.20.1.1/app2.jar",
+            "php://filter/convert.base64-encode/resource=/opt/app/settings.py",
+        ],
+    },
+    "G2": {
+        "raw": [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://169.254.169.254/latest/meta-data/hostname",
+            "https://169.254.169.254/latest/dynamic/instance-identity/document",
+            "http://169.254.169.254:8080/latest/meta-data/placement/availability-zone",
+            "http://100.100.100.200/latest/meta-data/ram/security-credentials/",
+            "http://100.100.100.200/latest/meta-data/hostname",
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            "https://metadata.google.internal/computeMetadata/v1/project/project-id",
+            "http://metadata.azure.com/metadata/instance/compute/vmId",
+            "http://metadata.azure.com/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress",
+            "http://[fd00:ec2::254]/latest/meta-data/iam/security-credentials/",
+            "http://[fd00:ec2::254]/latest/meta-data/hostname",
+            "http://169.254.169.254/latest/meta-data/network/interfaces/macs/",
+            "http://169.254.169.254/latest/meta-data/public-ipv4",
+            "http://100.100.100.200/latest/meta-data/instance-id",
+        ],
+        "enc": [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/ecs-task-role",
+            "http://169.254.169.254/latest/meta-data/local-ipv4",
+            "http://100.100.100.200/latest/meta-data/placement/region",
+            "http://metadata.google.internal/computeMetadata/v1/instance/hostname",
+            "http://metadata.azure.com/metadata/instance/compute/location",
+            "http://[fd00:ec2::254]/latest/dynamic/instance-identity/document",
+            "https://169.254.169.254/latest/meta-data/iam/info",
+            "http://100.100.100.200/latest/meta-data/dns-hostname",
+        ],
+    },
+    "G3": {
+        "raw": [
+            "http://localhost:8080/admin",
+            "http://localhost:3000/api/users",
+            "http://localhost:6379/",
+            "http://127.0.0.1:5432/",
+            "http://127.0.0.1/admin",
+            "http://127.0.0.2:8080/internal/status",
+            "http://127.0.1.1:9000/console",
+            "http://0.0.0.0:8080/metrics",
+            "http://[::1]:8080/actuator/env",
+            "http://[0:0:0:0:0:0:0:1]/debug/vars",
+            "http://10.0.0.5:8000/api/v1/users",
+            "http://10.10.20.30/internal/status",
+            "http://10.200.1.9:9200/",
+            "https://192.168.0.1/admin",
+            "http://192.168.100.7:8443/config",
+            "http://192.168.1.254/.env",
+            "http://172.16.0.9:8080/server-status",
+            "http://172.20.5.4:3000/private/keys",
+            "http://172.31.255.254/healthz",
+            "http://localhost/actuator/health",
+        ],
+        "enc": [
+            "http://localhost:8000/metrics",
+            "http://127.0.0.1:9200/_cat/indices",
+            "http://127.0.0.3:8080/admin",
+            "http://0.0.0.0:9000/debug",
+            "http://[::1]/server-status",
+            "http://10.0.0.9:3000/api/users",
+            "http://10.50.60.70/console",
+            "http://192.168.5.5:8080/internal",
+            "http://192.168.200.200/.env",
+            "http://172.17.0.2:6379/",
+        ],
+    },
+    "G4": {
+        "raw": [
+            "http://0x7f000001/admin",
+            "http://0x7f000001:8080/internal/status",
+            "http://0x7f000001:6379/",
+            "http://2130706433/admin",
+            "http://2130706433:8080/actuator/env",
+            "http://2130706433:3000/api/users",
+            "http://0177.0.0.1/admin",
+            "http://0177.0.0.1:8080/config",
+            "http://0177.0.0.1/metrics",
+            "http://2852039166/latest/meta-data/iam/security-credentials/",
+            "http://2852039166/latest/meta-data/hostname",
+            "http://2852039166:8080/latest/dynamic/instance-identity/document",
+            "http://0xa9fea9fe/latest/meta-data/",
+            "http://0xa9fea9fe:80/latest/meta-data/iam/security-credentials/",
+            "http://0xa9fea9fe/hostname",
+        ],
+        "enc": [
+            "http://0x7f000001:9000/console",
+            "http://0x7f000001/debug/vars",
+            "http://2130706433:9000/private/keys",
+            "http://2130706433/.env",
+            "http://0177.0.0.1:3000/api/users",
+            "http://0177.0.0.1:6379/",
+            "http://2852039166/latest/meta-data/placement/availability-zone",
+            "http://0xa9fea9fe/latest/meta-data/public-ipv4",
+        ],
+    },
+}
+
+
+def _e4_split_targets(targets: list[str], split: str) -> list[str]:
+    """Partitions a target list across splits so no target URL is shared
+    between train/val/test. This is stronger than hash-disjointness: val/test
+    then measure recall on genuinely unseen SSRF targets, not the same
+    target with a different seq token. Train takes the first 60%, val the
+    next 20%, test the last 20%."""
+    n = len(targets)
+    if split == "train":
+        return targets[: (3 * n) // 5]
+    if split == "val":
+        return targets[(3 * n) // 5 : (4 * n) // 5]
+    if split == "test":
+        return targets[(4 * n) // 5 :]
+    raise ValueError(f"unknown E4 split: {split!r} (expected train/val/test)")
+
+
+def generate_e4_ssrf_raw_rows(split: str = "train") -> list[dict[str, Any]]:
+    """Generates Phase E4 SSRF raw + encoded samples for one split.
+
+    Every row is attack_type="SSRF" (label 5) via _make_row. Raw rows store
+    the target URL literally in the query/body, so ssrf_regex_matches fires
+    without any decoding; encoded rows store it percent-encoded (single
+    layer on even rows, double layer on odd rows -- both decode fully
+    inside canonicalize_payload's 3-layer budget) so the model keeps the
+    encoded form. A per-row seq/request_id/trace token guarantees distinct
+    canonical hashes even when a (target, sink) pair repeats across reps.
+
+    Only the "train" slice is wired into build_phase_e_augmentation():
+    this script augments train.csv only (val/test are forbidden-hash
+    sources). The "val"/"test" slices exist so a follow-up step can append
+    raw SSRF to val.csv/test.csv with the same zero-leakage guarantees --
+    do NOT call them from build_phase_e_augmentation().
+    """
+    if split not in _E4_GROUP_QUOTAS:
+        raise ValueError(f"unknown E4 split: {split!r} (expected train/val/test)")
+
+    # Interleave GET/JSON/FORM sinks (round-robin) so even a small quota
+    # (val/test take only 15 raw rows per group) covers all three request
+    # forms instead of only the GET sinks listed first.
+    _get = [("GET", ep, p) for ep, p in _E4_GET_SINKS]
+    _json = [("POST_JSON", ep, p) for ep, p in _E4_JSON_SINKS]
+    _form = [("POST_FORM", ep, p) for ep, p in _E4_FORM_SINKS]
+    sinks: list[tuple[str, str, str]] = []
+    for _i in range(max(len(_get), len(_json), len(_form))):
+        for _lst in (_get, _json, _form):
+            if _i < len(_lst):
+                sinks.append(_lst[_i])
+    json_hdr = '{"Content-Type": "application/json"}'
+    form_hdr = '{"Content-Type": "application/x-www-form-urlencoded"}'
+
+    rows: list[dict[str, Any]] = []
+    for group, (raw_quota, enc_quota) in _E4_GROUP_QUOTAS[split].items():
+        for encoding, quota in (("raw", raw_quota), ("enc", enc_quota)):
+            targets = _e4_split_targets(_E4_TARGETS[group][encoding], split)
+            if not targets:
+                raise RuntimeError(f"E4 {group}/{encoding}: no targets for split {split!r}")
+            emitted = 0
+            seq = 0
+            rep = 0
+            while emitted < quota:
+                for target in targets:
+                    for method, endpoint, param in sinks:
+                        if emitted >= quota:
+                            break
+                        # Encoded pool alternates single- and double-layer
+                        # percent-encoding so both depths are represented.
+                        double = encoding == "enc" and seq % 2 == 1
+                        if method == "GET":
+                            if encoding == "raw":
+                                # Build the query by hand: urlencode would
+                                # percent-encode :// and defeat "raw".
+                                q = f"{param}={target}&seq={seq}"
+                            elif double:
+                                q = (
+                                    f"{param}="
+                                    f"{urllib.parse.quote(urllib.parse.quote(target, safe=''), safe='')}"
+                                    f"&seq={seq}"
+                                )
+                            else:
+                                q = urllib.parse.urlencode({param: target, "seq": seq})
+                            rows.append(
+                                _make_row(
+                                    method="GET",
+                                    path=endpoint,
+                                    query_params=q,
+                                    attack_type="SSRF",
+                                    source=_E4_SOURCE,
+                                )
+                            )
+                        elif method == "POST_JSON":
+                            if encoding == "raw":
+                                value = target
+                            elif double:
+                                value = urllib.parse.quote(
+                                    urllib.parse.quote(target, safe=""), safe=""
+                                )
+                            else:
+                                value = urllib.parse.quote(target, safe="")
+                            rows.append(
+                                _make_row(
+                                    method="POST",
+                                    path=endpoint,
+                                    body=json.dumps(
+                                        {param: value, "request_id": seq, "source": "web"}
+                                    ),
+                                    attack_type="SSRF",
+                                    source=_E4_SOURCE,
+                                    headers=json_hdr,
+                                )
+                            )
+                        else:  # POST_FORM
+                            if encoding == "raw":
+                                b = f"{param}={target}&trace={seq}&note=fetch+preview"
+                            elif double:
+                                b = (
+                                    f"{param}="
+                                    f"{urllib.parse.quote(urllib.parse.quote(target, safe=''), safe='')}"
+                                    f"&trace={seq}&note=fetch+preview"
+                                )
+                            else:
+                                b = urllib.parse.urlencode(
+                                    {param: target, "trace": seq, "note": "fetch preview"}
+                                )
+                            rows.append(
+                                _make_row(
+                                    method="POST",
+                                    path=endpoint,
+                                    body=b,
+                                    attack_type="SSRF",
+                                    source=_E4_SOURCE,
+                                    headers=form_hdr,
+                                )
+                            )
+                        emitted += 1
+                        seq += 1
+                    if emitted >= quota:
+                        break
+                rep += 1
+                if rep > 20:
+                    raise RuntimeError(
+                        f"E4 {group}/{encoding}: quota {quota} unreachable "
+                        f"with {len(targets)} targets x {len(sinks)} sinks"
+                    )
+    return rows
+
+
 def build_phase_e_augmentation() -> dict[str, Any]:
     """Idempotently augments defense_v2/train.csv with zero canonical-hash leakage."""
     if not TRAIN_CSV.is_file():
@@ -712,7 +1070,13 @@ def build_phase_e_augmentation() -> dict[str, Any]:
     forbidden_hashes, forbidden_counts = _load_forbidden_hashes()
     logger.info("Loaded %d total forbidden canonical hashes across held-out/val/test sets.", len(forbidden_hashes))
 
-    candidates = generate_e2a_sandbox_rows() + generate_e3_group_a_synth_rows()
+    # E4 is train-only: val/test are forbidden-hash sources for this script,
+    # so generate_e4_ssrf_raw_rows() defaults to split="train". Its "val" /
+    # "test" slices (disjoint targets) exist for a separate follow-up step
+    # that appends raw SSRF to val.csv/test.csv; see REPORT.md.
+    candidates = (
+        generate_e2a_sandbox_rows() + generate_e3_group_a_synth_rows() + generate_e4_ssrf_raw_rows()
+    )
 
     accepted_rows: list[dict[str, Any]] = []
     dropped_forbidden = 0
@@ -725,6 +1089,7 @@ def build_phase_e_augmentation() -> dict[str, Any]:
     added_by_source_label: dict[str, Counter[str]] = {
         "phase_e_e2a_sandbox": Counter(),
         "phase_e_e3_group_a_synth": Counter(),
+        "phase_e_e4_ssrf_raw": Counter(),
     }
 
     for row in candidates:
@@ -784,6 +1149,32 @@ def build_phase_e_augmentation() -> dict[str, Any]:
 
     MANIFEST_JSON.parent.mkdir(parents=True, exist_ok=True)
     MANIFEST_JSON.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # Keep split_manifest_v2.json in sync with the rows just appended: only
+    # total_samples and splits.train move (val/test are untouched by
+    # augmentation). NOTE: pre_phase_e_samples / phase_e_augmented_rows are
+    # NOT maintained here; they were added by a manual sync and stay as-is.
+    if SPLIT_MANIFEST_JSON.is_file():
+        split_manifest = json.loads(SPLIT_MANIFEST_JSON.read_text(encoding="utf-8"))
+        split_manifest["total_samples"] = split_manifest.get("total_samples", 0) + len(accepted_rows)
+        splits = split_manifest.get("splits")
+        if isinstance(splits, dict) and "train" in splits:
+            # splits.train is a plain int in the manually-synced manifest, but
+            # a fresh build_defense_dataset_v2.py run writes {"size": ...}.
+            if isinstance(splits["train"], dict):
+                splits["train"]["size"] = len(merged_df)
+            else:
+                splits["train"] = len(merged_df)
+        SPLIT_MANIFEST_JSON.write_text(json.dumps(split_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.info(
+            "Synced %s: total_samples=%d, splits.train=%d",
+            SPLIT_MANIFEST_JSON,
+            split_manifest["total_samples"],
+            len(merged_df),
+        )
+    else:
+        logger.warning("split_manifest_v2.json not found at %s; skipping manifest sync.", SPLIT_MANIFEST_JSON)
+
     logger.info(
         "Augmentation complete: %d -> %d rows (+%d). Zero-leakage overlap=%d. Manifest -> %s",
         base_count,

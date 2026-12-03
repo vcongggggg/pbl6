@@ -1,7 +1,7 @@
 {
   "metadata": {
     "task_id": "pbl6-v3-4-phase-f-001 / A1.1",
-    "measured_at": "2026-11-25T15:26:35+0700",
+    "measured_at": "2026-12-03T23:25:27+0700",
     "active_rules_total": 28,
     "v3_added_rule_ids": [
       "CMD-005",
@@ -23,10 +23,10 @@
       "fp_strict_schema_off": "Benign request triggering ANY rule match, ML is_attack, IForest >= 60.0, or Decision != ALLOW (risk >= 30.0) with schema_validation_enabled=False.",
       "fp_strict_schema_on": "Same as fp_strict_schema_off PLUS any OpenAPI SchemaValidator violation (missing param, extra field, undocumented sub-route) with schema_validation_enabled=True."
     },
-    "history_snapshot": "docs/reports/history/fp_v3_measurement_20261125_152722_8838c47.json",
-    "git_base_sha": "8838c47f884cd48242509b1ab3a91f6e8475c4f3",
-    "cpu_load_pct": 4.2,
-    "last_pointer_update": "2026-11-25T15:27:22.393387"
+    "history_snapshot": null,
+    "git_base_sha": "288752db9cce61418ae445e2554e34b0e5abd80f",
+    "cpu_load_pct": 47.9,
+    "last_pointer_update": "2026-12-03T23:25:27.335206"
   },
   "corpora": {
     "benchmark_1000_diverse_benign": {
@@ -34,13 +34,15 @@
       "benign_samples": 200,
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
-      "fp_strict_schema_off_count": 0,
-      "fp_strict_schema_off_pct": 0.0,
-      "fp_strict_schema_on_count": 0,
-      "fp_strict_schema_on_pct": 0.0,
+      "fp_strict_schema_off_count": 1,
+      "fp_strict_schema_off_pct": 0.5,
+      "fp_strict_schema_on_count": 1,
+      "fp_strict_schema_on_pct": 0.5,
       "schema_only_additional_fp_count": 0,
       "triggered_rules": {},
-      "pillar_flag_counts": {},
+      "pillar_flag_counts": {
+        "iforest_ge_60": 1
+      },
       "schema_violation_breakdown": {
         "UNDOCUMENTED_ROUTE": 150,
         "UNDECLARED_PARAMETER": 7
@@ -49,17 +51,17 @@
     "csic2010_benign": {
       "corpus": "csic2010_benign",
       "benign_samples": 1500,
-      "fp_operational_count": 0,
-      "fp_operational_pct": 0.0,
-      "fp_strict_schema_off_count": 1,
-      "fp_strict_schema_off_pct": 0.07,
-      "fp_strict_schema_on_count": 1,
-      "fp_strict_schema_on_pct": 0.07,
+      "fp_operational_count": 9,
+      "fp_operational_pct": 0.6,
+      "fp_strict_schema_off_count": 24,
+      "fp_strict_schema_off_pct": 1.6,
+      "fp_strict_schema_on_count": 24,
+      "fp_strict_schema_on_pct": 1.6,
       "schema_only_additional_fp_count": 0,
       "triggered_rules": {},
       "pillar_flag_counts": {
-        "ml_is_attack": 1,
-        "decision_non_allow_ge_30": 1
+        "ml_is_attack": 24,
+        "decision_non_allow_ge_30": 24
       },
       "schema_violation_breakdown": {
         "UNDOCUMENTED_ROUTE": 1500
@@ -88,12 +90,12 @@
   },
   "aggregate_summary": {
     "total_benign_evaluated": 1715,
-    "fp_operational_count": 0,
-    "fp_operational_pct": 0.0,
-    "fp_strict_schema_off_count": 1,
-    "fp_strict_schema_off_pct": 0.058,
-    "fp_strict_schema_on_count": 3,
-    "fp_strict_schema_on_pct": 0.175,
+    "fp_operational_count": 9,
+    "fp_operational_pct": 0.525,
+    "fp_strict_schema_off_count": 25,
+    "fp_strict_schema_off_pct": 1.458,
+    "fp_strict_schema_on_count": 27,
+    "fp_strict_schema_on_pct": 1.574,
     "v3_new_guards_false_positives": 0
   }
 }

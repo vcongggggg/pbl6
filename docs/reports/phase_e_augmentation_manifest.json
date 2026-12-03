@@ -1,17 +1,18 @@
 {
   "baseline_train_rows": 33071,
-  "added_total_rows": 1186,
-  "augmented_train_rows": 34257,
+  "added_total_rows": 1826,
+  "augmented_train_rows": 34897,
   "added_by_source": {
     "phase_e_e2a_sandbox": 418,
-    "phase_e_e3_group_a_synth": 768
+    "phase_e_e3_group_a_synth": 768,
+    "phase_e_e4_ssrf_raw": 640
   },
   "added_by_attack_type": {
     "SQL_INJECTION": 333,
     "COMMAND_INJECTION": 223,
     "XSS": 124,
     "PATH_TRAVERSAL": 93,
-    "SSRF": 3,
+    "SSRF": 643,
     "BENIGN": 410
   },
   "added_breakdown": {
@@ -29,6 +30,9 @@
       "PATH_TRAVERSAL": 80,
       "XSS": 90,
       "BENIGN": 130
+    },
+    "phase_e_e4_ssrf_raw": {
+      "SSRF": 640
     }
   },
   "dedup_and_zero_leakage": {
@@ -54,6 +58,6 @@
     "PATH_TRAVERSAL": 5693,
     "COMMAND_INJECTION": 1867,
     "SQL_INJECTION": 1619,
-    "SSRF": 744
+    "SSRF": 1384
   }
 }

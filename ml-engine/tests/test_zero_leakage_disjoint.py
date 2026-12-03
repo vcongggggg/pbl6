@@ -108,7 +108,7 @@ def test_blind_heldout_vault_v2_lock_integrity():
     assert strange_path.is_file(), "Missing strange_suite_v33.json"
 
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    actual_sha = hashlib.sha256(vault_path.read_bytes()).hexdigest().lower()
+    actual_sha = hashlib.sha256(vault_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().lower()
     assert lock["vault_file_sha256"].lower() == actual_sha
     assert lock["locked_before_e2_e3_retrain"] is True
 

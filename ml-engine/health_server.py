@@ -1,7 +1,7 @@
 """Lightweight ML Engine Health & Artifact Verification Server.
 
 Loads and cryptographically verifies ``xgb_v2.ubj`` and ``iforest_v2.npz``
-against their SHA-256 metadata manifests, executes a 26-D smoke inference
+against their SHA-256 metadata manifests, executes a 27-D smoke inference
 check using ``ml-engine/features``, and exposes ``GET /health`` on port 8001.
 
 Zero dependency on ``attack-lab`` or ``gateway``.
@@ -31,7 +31,7 @@ ML_ENGINE_DIR = Path(__file__).resolve().parent
 if str(ML_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ML_ENGINE_DIR))
 
-from features.extractor import CANONICAL_FEATURE_NAMES_V2, extract_26_from_http  # noqa: E402
+from features.extractor import CANONICAL_FEATURE_NAMES_V2, extract_27_from_http  # noqa: E402
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -60,11 +60,11 @@ def _verify_sha256(artifact_path: Path, meta_path: Path) -> tuple[str, dict[str,
     return actual_hash, metadata
 
 
-def _iforest_npz_raw_score(npz_arrays: dict[str, Any], feat_26: np.ndarray) -> float:
+def _iforest_npz_raw_score(npz_arrays: dict[str, Any], feat_27: np.ndarray) -> float:
     """Computes raw IsolationForest decision_function score from zero-pickle NPZ arrays."""
     center = npz_arrays["scaler_center"]
     scale = npz_arrays["scaler_scale"]
-    x = [(float(feat_26[i]) - float(center[i])) / float(scale[i]) for i in range(26)]
+    x = [(float(feat_27[i]) - float(center[i])) / float(scale[i]) for i in range(27)]
 
     left_arr = npz_arrays["children_left"]
     right_arr = npz_arrays["children_right"]
@@ -101,7 +101,7 @@ def _iforest_npz_raw_score(npz_arrays: dict[str, Any], feat_26: np.ndarray) -> f
 
 
 def verify_and_load_artifacts(artifacts_dir: Path | None = None) -> dict[str, Any]:
-    """Verifies SHA-256 hashes, loads XGBoost + IForest v2, and runs a 26-D smoke check."""
+    """Verifies SHA-256 hashes, loads XGBoost + IForest v2, and runs a 27-D smoke check."""
     t0 = time.perf_counter()
     art_dir = artifacts_dir or Path(
         os.environ.get("ML_ARTIFACTS_DIR", str(ML_ENGINE_DIR / "artifacts"))
@@ -137,27 +137,27 @@ def verify_and_load_artifacts(artifacts_dir: Path | None = None) -> dict[str, An
             raise ValueError(f"iforest_v2.npz missing required arrays: {missing}")
         npz_arrays: dict[str, Any] = {k: npz[k] for k in required_npz_keys}
 
-    if len(CANONICAL_FEATURE_NAMES_V2) != 26:
-        raise RuntimeError(f"Expected 26 features, got {len(CANONICAL_FEATURE_NAMES_V2)}")
+    if len(CANONICAL_FEATURE_NAMES_V2) != 27:
+        raise RuntimeError(f"Expected 27 features, got {len(CANONICAL_FEATURE_NAMES_V2)}")
 
-    vec_benign = extract_26_from_http(
+    vec_benign = extract_27_from_http(
         path="/api/v1/vulnerable/books/search/",
         query_params="q=Clean+Code",
         body=None,
     )
-    vec_sqli = extract_26_from_http(
+    vec_sqli = extract_27_from_http(
         path="/api/v1/vulnerable/books/search/",
         query_params="q=' OR 1=1--",
         body=None,
     )
-    if vec_benign.shape != (26,) or vec_sqli.shape != (26,):
+    if vec_benign.shape != (27,) or vec_sqli.shape != (27,):
         raise RuntimeError(
-            f"26-D smoke feature shape mismatch: benign={vec_benign.shape}, sqli={vec_sqli.shape}"
+            f"27-D smoke feature shape mismatch: benign={vec_benign.shape}, sqli={vec_sqli.shape}"
         )
 
     batch = np.vstack([vec_benign, vec_sqli]).astype(np.float32)
     probs = booster.predict(xgb.DMatrix(batch))
-    if probs.shape != (2, 5) or not np.all(np.isfinite(probs)):
+    if probs.ndim != 2 or probs.shape[0] != 2 or probs.shape[1] != len(xgb_meta.get("classes", [])) or not np.all(np.isfinite(probs)):
         raise RuntimeError(f"Unexpected XGBoost smoke output shape/values: {probs.shape}")
 
     benign_attack_prob = float(1.0 - probs[0][0])
@@ -177,7 +177,7 @@ def verify_and_load_artifacts(artifacts_dir: Path | None = None) -> dict[str, An
     payload: dict[str, Any] = {
         "status": "ok",
         "service": "ml-engine",
-        "feature_dim": 26,
+        "feature_dim": 27,
         "sha256_verified": True,
         "models": {
             "xgb_v2": {
@@ -203,7 +203,7 @@ def verify_and_load_artifacts(artifacts_dir: Path | None = None) -> dict[str, An
         "startup_ms": elapsed_ms,
     }
     logger.info(
-        "ML Engine verified xgb_v2 (%s...) & iforest_v2 (%s...) + 26-D smoke check PASSED in %.2f ms",
+        "ML Engine verified xgb_v2 (%s...) & iforest_v2 (%s...) + 27-D smoke check PASSED in %.2f ms",
         xgb_sha256[:12],
         iforest_sha256[:12],
         elapsed_ms,
@@ -239,7 +239,7 @@ def create_health_handler(health_payload: dict[str, Any]) -> type[BaseHTTPReques
 
 
 def main() -> None:
-    """Entrypoint: verifies artifacts, runs 26-D smoke inference, and serves /health."""
+    """Entrypoint: verifies artifacts, runs 27-D smoke inference, and serves /health."""
     health_payload = verify_and_load_artifacts()
     host = os.environ.get("ML_HEALTH_HOST", "0.0.0.0")
     port = int(os.environ.get("ML_HEALTH_PORT", "8001"))

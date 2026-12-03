@@ -56,7 +56,7 @@ from app.security.anomaly import get_anomaly_detector  # noqa: E402
 from app.security.bola_detector import BOLADetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http, normalize_http_for_ml  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_27_from_http, normalize_http_for_ml  # noqa: E402
 from app.security.models import AttackType, InspectionLocation, RuleMatch, Severity  # noqa: E402
 from app.security.response_dlp import ResponseDLPGuard  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
@@ -245,13 +245,13 @@ class PhaseEInProcessEvaluator:
             det.rule_risk_score = RuleScorer.calculate_score(det.matches)
 
         # Hybrid inference via predict_http on raw HTTP (Wave 7 S-05: no
-        # normalized-string fallback into extract_26_from_http).
+        # normalized-string fallback into extract_27_from_http).
         ml_out = self.ml_detector.predict_http(path=path, query_params=query_str, body=body_text)
         if isinstance(ml_out, tuple) and len(ml_out) == 2:
-            ml_res, vec26 = ml_out
+            ml_res, vec27 = ml_out
         else:
             ml_res = ml_out
-            vec26 = ml_res.feature_vector or extract_26_from_http(
+            vec27 = ml_res.feature_vector or extract_27_from_http(
                 path=path, query_params=query_str, body=body_text
             ).tolist()
         if normalize_http_for_ml is not None:
@@ -260,7 +260,7 @@ class PhaseEInProcessEvaluator:
         else:
             p_txt = canonicalize_http_request(path=path, query_params=query_str, body=body_text)
 
-        anom_res = self.anomaly_detector.predict(p_txt, feature_vector=vec26)
+        anom_res = self.anomaly_detector.predict(p_txt, feature_vector=vec27)
 
         rb = self.risk_engine.calculate_weighted_score(
             rule_score=det.rule_risk_score,

@@ -289,6 +289,15 @@ def main() -> None:
     out_dir = REPO_ROOT / "data" / "processed" / "defense_v2"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # A rebuild invalidates any pre-Phase-E baseline snapshot: the augmentation
+    # script reuses train_pre_phase_e_backup.csv as its base when present, so a
+    # stale backup would silently resurrect the old train.csv. Drop it here,
+    # after zero-leakage verification passed and right before the new CSVs land.
+    stale_backup = out_dir / "train_pre_phase_e_backup.csv"
+    if stale_backup.is_file():
+        stale_backup.unlink()
+        logger.info(f"Removed stale pre-Phase-E backup: {stale_backup}")
+
     cols_to_save = [
         "method", "path", "query_params", "headers", "body",
         "client_ip", "user_agent", "label", "attack_type", "canonical_hash", "source",

@@ -22,7 +22,7 @@ from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
 from app.security.ml_detector import MLDetector  # noqa: E402
 from app.security.scoring import RuleScorer  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,8 @@ def test_xgb_lut_bit_exact_equivalence_on_b1000() -> None:
     lut = detector._compiled_lut
     classes = detector.classes
     threshold = detector._attack_threshold
-    assert len(classes) == 5
+    assert "SSRF" in classes
+    assert len(classes) == 6
 
     max_abs_prob_diff = 0.0
     class_mismatches = 0
@@ -108,16 +109,16 @@ def test_xgb_lut_bit_exact_equivalence_on_b1000() -> None:
 
     for _, row in df.iterrows():
         path, query, body, payload = _extract_http_parts(row)
-        vec26 = extract_26_from_http(path=path, query_params=query, body=body)
+        vec27 = extract_27_from_http(path=path, query_params=query, body=body)
 
-        lut_probs = _eval_lut_probs(lut, vec26)
-        native_probs = booster.inplace_predict(vec26.reshape(1, -1))[0]
+        lut_probs = _eval_lut_probs(lut, vec27)
+        native_probs = booster.inplace_predict(vec27.reshape(1, -1))[0]
 
         row_diff = float(np.max(np.abs(lut_probs - native_probs)))
         if row_diff > max_abs_prob_diff:
             max_abs_prob_diff = row_diff
 
-        det_res = detector.predict(payload, feature_vector=vec26.tolist())
+        det_res = detector.predict(payload, feature_vector=vec27.tolist())
         native_is_attack, native_class = _native_decision(native_probs, classes, threshold)
 
         if det_res.attack_type != native_class:
@@ -154,8 +155,8 @@ def test_anomaly_detector_b1000_zero_fp_and_order_invariance() -> None:
     bare_root_indices: list[int] = []
     for idx, row in benign_df.iterrows():
         path, query, body, payload = _extract_http_parts(row)
-        vec26 = extract_26_from_http(path=path, query_params=query, body=body).tolist()
-        samples.append((int(idx), path, query, body, payload, vec26))
+        vec27 = extract_27_from_http(path=path, query_params=query, body=body).tolist()
+        samples.append((int(idx), path, query, body, payload, vec27))
         if path == "/" and not query and not body:
             bare_root_indices.append(int(idx))
 
@@ -163,8 +164,8 @@ def test_anomaly_detector_b1000_zero_fp_and_order_invariance() -> None:
 
     def _score_order(ordered_items: list[tuple[int, str, str | None, str | None, str, list[float]]]) -> dict[int, float]:
         scores: dict[int, float] = {}
-        for idx, _, _, _, payload, vec26 in ordered_items:
-            res = detector.predict(payload, feature_vector=vec26)
+        for idx, _, _, _, payload, vec27 in ordered_items:
+            res = detector.predict(payload, feature_vector=vec27)
             assert res.model_loaded is True
             assert res.anomaly_score is not None
             scores[idx] = float(res.anomaly_score)

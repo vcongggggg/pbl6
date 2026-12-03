@@ -4,7 +4,7 @@
 1. Sub-millisecond component micro-benchmark directly invoking real Blue Team v2.0 modules:
    - InputNormalizer
    - RuleEngine
-   - extract_26_from_http (Unified 26-D feature vector)
+   - extract_27_from_http (Unified 27-D feature vector)
    - MLDetector (Champion XGBoost v2.0 UBJSON)
    - AnomalyDetector (Calibrated Isolation Forest v2.0 NPZ)
    - RiskEngine + DecisionEngine
@@ -63,7 +63,7 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
     from app.security.anomaly import AnomalyDetector
     from app.security.decision import DecisionEngine
     from app.security.engine import RuleEngine
-    from app.security.ml_detector import MLDetector, extract_26_from_http
+    from app.security.ml_detector import MLDetector, extract_27_from_http
     from app.security.normalizer import InputNormalizer
     from app.security.rate_limiter import SlidingWindowRateLimiter
     from app.security.risk_engine import RiskEngine
@@ -84,7 +84,7 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
     for _ in range(20):
         InputNormalizer.get_canonical_representations(sample_query)
         rule_engine.inspect_request(sample_path, sample_query, sample_headers, b"")
-        fv_warm = extract_26_from_http(sample_path, sample_query, None).tolist()
+        fv_warm = extract_27_from_http(sample_path, sample_query, None).tolist()
         ml_detector.predict(sample_payload, feature_vector=fv_warm)
         anomaly_detector.predict(sample_payload, feature_vector=fv_warm)
 
@@ -103,7 +103,7 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
             "p99_ms": round(float(np.percentile(arr, 99)), 4),
         }
 
-    fv_cached = extract_26_from_http(sample_path, sample_query, None).tolist()
+    fv_cached = extract_27_from_http(sample_path, sample_query, None).tolist()
     sample_breakdown = risk_engine.calculate_weighted_score(
         rule_score=90.0, ml_score=95.0, anomaly_score=72.0
     )
@@ -115,8 +115,8 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
         lambda: rule_engine.inspect_request(sample_path, sample_query, sample_headers, b""),
         iterations,
     )
-    feat26_stats = _measure_ms(
-        lambda: extract_26_from_http(sample_path, sample_query, None), iterations
+    feat27_stats = _measure_ms(
+        lambda: extract_27_from_http(sample_path, sample_query, None), iterations
     )
     ml_stats = _measure_ms(
         lambda: ml_detector.predict(sample_payload, feature_vector=fv_cached), iterations
@@ -137,7 +137,7 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
     )
 
     total_ai_mean_ms = round(
-        feat26_stats["mean_ms"] + ml_stats["mean_ms"] + anom_stats["mean_ms"], 4
+        feat27_stats["mean_ms"] + ml_stats["mean_ms"] + anom_stats["mean_ms"], 4
     )
     total_pipeline_mean_ms = round(
         norm_stats["mean_ms"]
@@ -162,7 +162,7 @@ def benchmark_real_waf_components(iterations: int = 1000) -> dict[str, Any]:
         "components": {
             "input_normalizer": norm_stats,
             "rule_engine": rule_stats,
-            "feature_extractor_26d": feat26_stats,
+            "feature_extractor_27d": feat27_stats,
             "ml_detector_xgb_v2": ml_stats,
             "anomaly_detector_iforest_v2": anom_stats,
             "risk_and_decision_engine": risk_decision_stats,
@@ -404,7 +404,7 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
         )
     lines.extend([
         "",
-        f"- **Combined AI Pipeline Mean (`26-D + XGBoost v2 + IForest v2`):** **{comp['ai_pipeline_mean_ms']:.4f} ms/req**",
+        f"- **Combined AI Pipeline Mean (`27-D + XGBoost v2 + IForest v2`):** **{comp['ai_pipeline_mean_ms']:.4f} ms/req**",
         f"- **Full Synchronous Inspection Mean:** **{comp['full_inspection_pipeline_mean_ms']:.4f} ms/req**",
         "",
         "---",

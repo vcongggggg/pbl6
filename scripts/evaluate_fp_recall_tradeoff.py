@@ -35,7 +35,7 @@ from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
 from app.security.ml_detector import MLDetector  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "fp_recall_tradeoff_v32.json"
 
@@ -119,10 +119,10 @@ def precompute_scores(datasets: dict[str, pd.DataFrame]):
             if bola_res.is_bola:
                 rule_score = max(rule_score, 92.0)
 
-            vec26 = extract_26_from_http(path=path, query_params=query, body=body).tolist()
+            vec27 = extract_27_from_http(path=path, query_params=query, body=body).tolist()
             payload = f"{path} {query or ''} {body or ''}".strip()
-            ml_res = ml_detector.predict(payload, feature_vector=vec26)
-            anom_res = anomaly_detector.predict(payload, feature_vector=vec26)
+            ml_res = ml_detector.predict(payload, feature_vector=vec27)
+            anom_res = anomaly_detector.predict(payload, feature_vector=vec27)
 
             rb = risk_engine.calculate_weighted_score(
                 rule_score=rule_score,

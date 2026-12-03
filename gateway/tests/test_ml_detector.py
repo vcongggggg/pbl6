@@ -9,14 +9,14 @@ from app.security.ml_detector import (
     FEATURE_NAMES,
     MLDetector,
     MLPredictionResult,
-    extract_26_from_http,
+    extract_27_from_http,
     normalize_http_for_ml,
 )
 
 
 def _write_dummy_ubj(path: Path) -> None:
     rng = np.random.RandomState(42)
-    X_train = rng.rand(25, 26).astype(np.float32)
+    X_train = rng.rand(25, 27).astype(np.float32)
     y_train = np.array([0, 1, 2, 3, 4] * 5, dtype=np.int32)
     booster = xgb.train(
         {"max_depth": 2, "objective": "multi:softprob", "num_class": 5, "nthread": 1},
@@ -144,7 +144,7 @@ def test_sec_pbl6_005_fail_closed_on_hash_mismatch():
 
 
 def test_ml_detector_loads_champion_xgb_v2_ubj():
-    """Verifies that MLDetector auto-loads champion xgb_v2.ubj artifact and executes 26-D inference within latency budget."""
+    """Verifies that MLDetector auto-loads champion xgb_v2.ubj artifact and executes 27-D inference within latency budget."""
     repo_root = Path(__file__).resolve().parents[2]
     xgb_path = repo_root / "ml-engine" / "artifacts" / "xgb_v2.ubj"
     if not xgb_path.exists():
@@ -156,7 +156,7 @@ def test_ml_detector_loads_champion_xgb_v2_ubj():
     # Warm-up cold start
     detector.predict("SELECT 1")
 
-    # Check inference with 26-D single-pass feature vector
+    # Check inference with 27-D single-pass feature vector
     res = detector.predict("SELECT * FROM users WHERE '1'='1' UNION SELECT credit_card FROM payments")
     assert res.is_attack is True
     assert res.attack_type in ("SQL_INJECTION", "SQLI")
@@ -202,11 +202,11 @@ def test_predict_http_per_parameter_max_pooling_diluted_attack():
         "&country=Vietnam&sort=asc&limit=20&offset=0"
         "&filter=%27+UNION+SELECT+username,password+FROM+users--"
     )
-    global_vec = extract_26_from_http(path="/api/v1/books", query_params=diluted_query, body=None).tolist()
+    global_vec = extract_27_from_http(path="/api/v1/books", query_params=diluted_query, body=None).tolist()
     global_only_res = detector.predict(f"/api/v1/books {diluted_query}", feature_vector=global_vec)
 
     pooled_res, returned_vec = detector.predict_http("/api/v1/books", query_params=diluted_query, body=None)
-    assert len(returned_vec) == 26
+    assert len(returned_vec) == 27
     assert returned_vec == global_vec
     assert pooled_res.risk_score is not None
     assert global_only_res.risk_score is not None
@@ -220,7 +220,7 @@ def test_predict_http_per_parameter_max_pooling_diluted_attack():
         '"q": "<script>alert(document.cookie)</script>"}'
     )
     xss_res, xss_vec = detector.predict_http("/api/v1/profile", query_params=None, body=diluted_json)
-    assert len(xss_vec) == 26
+    assert len(xss_vec) == 27
     assert xss_res.is_attack is True
     assert (xss_res.risk_score or 0.0) >= 50.0
 
@@ -241,7 +241,7 @@ def test_predict_http_benign_multi_param_and_latency_budget():
         detector.predict_http("/api/v1/users", query_params=benign_query, body=None)
 
     res, vec = detector.predict_http("/api/v1/users", query_params=benign_query, body=None)
-    assert len(vec) == 26
+    assert len(vec) == 27
     assert res.model_loaded is True
     assert res.is_attack is False
     assert (res.risk_score or 0.0) < 50.0

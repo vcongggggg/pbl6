@@ -37,7 +37,7 @@ from app.security.engine import RuleEngine  # noqa: E402
 from app.security.ml_detector import MLDetector, normalize_http_for_ml  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 BENCHMARK_CSV = ROOT_DIR / "data" / "benchmarks" / "csic2010" / "csic_2010_benchmark.csv"
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "csic2010_taxonomy_breakdown.json"
@@ -156,10 +156,10 @@ def _run_ml_prediction(
     """Runs ML inference via predict_http on raw HTTP (no normalized-string fallback)."""
     ml_out = ml_detector.predict_http(path=path, query_params=query, body=body)
     if isinstance(ml_out, tuple) and len(ml_out) == 2:
-        ml_pred, vec26 = ml_out
+        ml_pred, vec27 = ml_out
     else:
         ml_pred = ml_out
-        vec26 = ml_pred.feature_vector or extract_26_from_http(
+        vec27 = ml_pred.feature_vector or extract_27_from_http(
             path=path, query_params=query, body=body
         ).tolist()
     if normalize_http_for_ml is not None:
@@ -167,7 +167,7 @@ def _run_ml_prediction(
         canon_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
     else:
         canon_payload = canonicalize_http_request(path=path, query_params=query, body=body)
-    return ml_pred, vec26, canon_payload
+    return ml_pred, vec27, canon_payload
 
 
 def _summarize_subcategories(records: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
@@ -252,8 +252,8 @@ def audit_csic2010(save_before: bool = False) -> dict[str, Any]:
         else:
             group_b_count += 1
 
-        ml_pred, vec26, canon_payload = _run_ml_prediction(ml_detector, path, query, body)
-        anom_pred = anomaly_detector.predict(canon_payload, feature_vector=vec26)
+        ml_pred, vec27, canon_payload = _run_ml_prediction(ml_detector, path, query, body)
+        anom_pred = anomaly_detector.predict(canon_payload, feature_vector=vec27)
         det = rule_engine.inspect_request(
             path=path,
             query_params=query,
@@ -323,8 +323,8 @@ def audit_csic2010(save_before: bool = False) -> dict[str, Any]:
         query = str(row.get("query_params", "")).strip() if pd.notna(row.get("query_params")) else ""
         body = str(row.get("body", "")).strip() if pd.notna(row.get("body")) else ""
 
-        ml_pred, vec26, canon_payload = _run_ml_prediction(ml_detector, path, query, body)
-        anom_pred = anomaly_detector.predict(canon_payload, feature_vector=vec26)
+        ml_pred, vec27, canon_payload = _run_ml_prediction(ml_detector, path, query, body)
+        anom_pred = anomaly_detector.predict(canon_payload, feature_vector=vec27)
         det = rule_engine.inspect_request(
             path=path,
             query_params=query,

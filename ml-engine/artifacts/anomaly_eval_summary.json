@@ -2,20 +2,20 @@
   "at_60": {
     "threshold": 60.0,
     "total_attacks": 800,
-    "detected_anomalies": 377,
-    "recall": 0.4713,
-    "false_positives": 8,
-    "fpr": 0.04,
+    "detected_anomalies": 393,
+    "recall": 0.4913,
+    "false_positives": 9,
+    "fpr": 0.045,
     "recall_target_met": false,
     "fpr_target_met": true
   },
   "at_30": {
     "threshold": 30.0,
     "total_attacks": 800,
-    "detected_anomalies": 576,
-    "recall": 0.72,
-    "false_positives": 47,
-    "fpr": 0.235,
+    "detected_anomalies": 550,
+    "recall": 0.6875,
+    "false_positives": 65,
+    "fpr": 0.325,
     "recall_target_met": true
   }
 }

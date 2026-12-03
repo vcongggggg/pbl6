@@ -6,11 +6,7 @@
     "total_attack_samples": 1500,
     "group_a_total": 221,
     "group_b_total": 1279,
-    "total_benign_samples": 1500,
-    "history_snapshot": "docs/reports/history/csic2010_phase_e_comparison_20261125_114256_2285ec2.json",
-    "git_base_sha": "2285ec2cba55dadddffd1efdfe25ed66525b9d23",
-    "cpu_load_pct": 16.7,
-    "last_pointer_update": "2026-11-25T11:42:56.679414"
+    "total_benign_samples": 1500
   },
   "parallel_metrics_comparison": {
     "operational_decision_engine_t80": {
@@ -25,18 +21,18 @@
         "fpr_within_target": true
       },
       "after": {
-        "overall_1500_recall_pct": 16.4,
-        "overall_1500_blocked": 246,
+        "overall_1500_recall_pct": 18.4,
+        "overall_1500_blocked": 276,
         "group_a_recall_pct": 100.0,
         "group_a_blocked": 221,
-        "group_b_recall_pct": 1.95,
-        "benign_fpr_pct": 0.0,
-        "benign_fp_count": 0,
-        "fpr_within_target": true
+        "group_b_recall_pct": 4.3,
+        "benign_fpr_pct": 0.6,
+        "benign_fp_count": 9,
+        "fpr_within_target": false
       },
-      "delta_overall_1500_recall_pp": 0.67,
+      "delta_overall_1500_recall_pp": 2.67,
       "delta_group_a_recall_pp": 4.07,
-      "delta_benign_fpr_pp": 0.0
+      "delta_benign_fpr_pp": 0.6
     },
     "loose_monitoring": {
       "before": {
@@ -50,18 +46,18 @@
         "fpr_within_target": true
       },
       "after": {
-        "overall_1500_recall_pct": 17.27,
-        "overall_1500_blocked": 259,
+        "overall_1500_recall_pct": 22.47,
+        "overall_1500_blocked": 337,
         "group_a_recall_pct": 100.0,
         "group_a_blocked": 221,
-        "group_b_recall_pct": 2.97,
-        "benign_fpr_pct": 0.07,
-        "benign_fp_count": 1,
-        "fpr_within_target": true
+        "group_b_recall_pct": 9.07,
+        "benign_fpr_pct": 1.6,
+        "benign_fp_count": 24,
+        "fpr_within_target": false
       },
-      "delta_overall_1500_recall_pp": -0.2,
+      "delta_overall_1500_recall_pp": 5.0,
       "delta_group_a_recall_pp": 3.17,
-      "delta_benign_fpr_pp": -0.06
+      "delta_benign_fpr_pp": 1.47
     },
     "standalone_ml": {
       "before": {
@@ -74,17 +70,17 @@
         "fpr_within_target": true
       },
       "after": {
-        "overall_1500_recall_pct": 15.87,
-        "overall_1500_blocked": 238,
-        "group_a_recall_pct": 93.21,
-        "group_a_blocked": 206,
-        "benign_fpr_pct": 0.07,
-        "benign_fp_count": 1,
-        "fpr_within_target": true
+        "overall_1500_recall_pct": 22.4,
+        "overall_1500_blocked": 336,
+        "group_a_recall_pct": 100.0,
+        "group_a_blocked": 221,
+        "benign_fpr_pct": 1.6,
+        "benign_fp_count": 24,
+        "fpr_within_target": false
       },
-      "delta_overall_1500_recall_pp": -0.86,
-      "delta_group_a_recall_pp": -1.36,
-      "delta_benign_fpr_pp": -0.06
+      "delta_overall_1500_recall_pp": 5.67,
+      "delta_group_a_recall_pp": 5.43,
+      "delta_benign_fpr_pp": 1.47
     }
   },
   "per_subcategory_comparison": {
@@ -140,10 +136,10 @@
       "PARAMETER_TAMPERING": {
         "total": 1279,
         "before_blocked": 24,
-        "after_blocked": 25,
+        "after_blocked": 55,
         "before_recall_pct": 1.88,
-        "after_recall_pct": 1.95,
-        "delta_pp": 0.07
+        "after_recall_pct": 4.3,
+        "delta_pp": 2.42
       }
     },
     "loose_monitoring": {
@@ -198,10 +194,10 @@
       "PARAMETER_TAMPERING": {
         "total": 1279,
         "before_blocked": 48,
-        "after_blocked": 38,
+        "after_blocked": 116,
         "before_recall_pct": 3.75,
-        "after_recall_pct": 2.97,
-        "delta_pp": -0.78
+        "after_recall_pct": 9.07,
+        "delta_pp": 5.32
       }
     },
     "standalone_ml": {
@@ -216,10 +212,10 @@
       "SQLI_BLIND_BOOLEAN": {
         "total": 75,
         "before_blocked": 63,
-        "after_blocked": 60,
+        "after_blocked": 75,
         "before_recall_pct": 84.0,
-        "after_recall_pct": 80.0,
-        "delta_pp": -4.0
+        "after_recall_pct": 100.0,
+        "delta_pp": 16.0
       },
       "SQLI_TSQL_TIME_DELAY": {
         "total": 61,
@@ -256,10 +252,10 @@
       "PARAMETER_TAMPERING": {
         "total": 1279,
         "before_blocked": 42,
-        "after_blocked": 32,
+        "after_blocked": 115,
         "before_recall_pct": 3.28,
-        "after_recall_pct": 2.5,
-        "delta_pp": -0.78
+        "after_recall_pct": 8.99,
+        "delta_pp": 5.71
       }
     }
   }
