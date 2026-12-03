@@ -1,11 +1,10 @@
 import json
-import os
 import random
 import re
-import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent

@@ -49,7 +49,6 @@ for _p in (str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine"), str(ROOT_DIR 
 
 from agent.evasion import TAMPER_CATALOG, EvasionEngine  # noqa: E402
 from agent.synthesizer import OpenAPIPayloadSynthesizer  # noqa: E402
-from app.security.ml_detector import normalize_http_for_ml  # noqa: E402
 from features.canonicalizer import canonicalize_http_request, canonicalize_payload  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")

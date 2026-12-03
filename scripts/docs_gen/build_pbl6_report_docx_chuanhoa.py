@@ -2593,7 +2593,7 @@ def main() -> None:
         page_map_2 = extract_caption_pages(tmp_pdf)
 
         if page_map_2 != page_map_1:
-            print(f"[Pass 2] Page numbers shifted slightly; running Pass 3 convergence...")
+            print("[Pass 2] Page numbers shifted slightly; running Pass 3 convergence...")
             _assemble_docx(metrics, OUT_DOCX, page_map=page_map_2)
             update_fields_and_export_pdf(OUT_DOCX, tmp_pdf)
             page_map_3 = extract_caption_pages(tmp_pdf)

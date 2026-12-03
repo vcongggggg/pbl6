@@ -6,8 +6,7 @@ protected by the WAF Gateway (RFC 7807, RFC 6585, OWASP API Top 10).
 
 import sys
 import time
-import json
-from typing import Any
+
 import httpx
 
 sys.stdout.reconfigure(encoding="utf-8")
