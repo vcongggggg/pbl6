@@ -37,9 +37,9 @@
 │ Vị trí: MÁY 1 (Target API, WAF, SOC UI)│ Vị trí: MÁY 2 (AI Attack Planner Agent)   │
 ├────────────────────────────────────────┼───────────────────────────────────────────┤
 │ • Bookie Bookstore Target API (Port 5k)│ • Feature Engineering (26-D Unified)      │
-│ • High-Concurrency Async WAF Gateway   │ • Zero-Leakage Multi-Source Dataset v2    │
+│ • High-Concurrency Async WAF Gateway   │ • Zero-Leakage Multi-Source Dataset       │
 │ • Rule Engine + Multi-Protocol Sniffer │ • Champion XGBoost (UBJSON)               │
-│ • OpenAPI Schema Validator & Normalizer│ • Calibrated Isolation Forest v2 (NPZ)    │
+│ • OpenAPI Schema Validator & Normalizer│ • Calibrated Isolation Forest (NPZ)       │
 │ • Hybrid Risk + Rate Limiter + AuditLog│ • AI Attack Planner & Recon Agent         │
 │ • Real-time SOC Dashboard UI (Next 14) │ • Adaptive Evasion & Kill-Chain RL        │
 │ • Docker Hardening & CI/CD Pipeline    │ • Đánh giá thực nghiệm & Báo cáo đồ án    │
@@ -52,7 +52,7 @@
 
 ```text
 pbl6/
-├── gateway/              # FastAPI WAF Gateway (Async Reverse Proxy, Rule, ML v2, SQLite WAL)
+├── gateway/              # FastAPI WAF Gateway (Async Reverse Proxy, Rule, ML Zero-Pickle, SQLite WAL)
 │   ├── app/
 │   │   ├── api/          # Route handlers (Health, Proxy, Dashboard REST APIs)
 │   │   ├── core/         # Config, logging, request ID, standardized errors
@@ -122,3 +122,21 @@ docker compose config -q && python scripts/verify_quality_gates.py
 # 5. Chạy đo hiệu năng thực tế Blue Team Hybrid (In-Process ASGI >= 150 RPS @ C=50)
 python scripts/run_gateway_profiling.py --in-process
 ```
+
+---
+
+## 6. Kết Quả Thực Nghiệm Hệ Thống Hoàn Chỉnh
+
+Số liệu kiểm chứng cuối cùng của kiến trúc phòng thủ Hybrid + Red Team Dueling Double-DQN (được đối chiếu tự động 100% với artifact thực nghiệm):
+
+| Hạng mục đánh giá | Kết quả đạt được |
+| :--- | :--- |
+| **Hybrid Defense Ablation** (`Rules Only` / `ML Only` / `Hybrid`) | F1-Score: `69.81%` / `97.50%` / **`98.86%`** (`0.00%` FPR) |
+| **Operational False Positive Rate** ($N = 1{,}715$ benign) | **`0.00%`** (`0.0%` B1000 Strict Schema OFF & ON) |
+| **Zero-Leakage Train/Val/Test Disjoint Check** | **`0 overlaps / 47,372 rows`** |
+| **Độ trễ Inline AI Engine / 2-Hop HTTP E2E** ($N = 3{,}000$) | Inline mean: **`0.716 ms`** · E2E mean: **`3.792 ms`** (`p50: 3.571 ms`, `p95: 5.329 ms`, `p99: 6.007 ms`) |
+| **Thông lượng đồng thời** (`C=50` Benign Passthrough) | **`340.14 RPS`** |
+| **CSIC 2010 Zero-Shot** (FPR / Precision) | **`0.07%` / `99.62%`** (`Group A Recall Op T=80: 100.00% (221/221)`) |
+| **CSIC `/tienda1` OpenAPI Schema** (`Group B` / `Overall`) | **`66.54%` / `71.47%`** |
+| **Đấu đối kháng Live-HTTP** (`Familiar` / `Expanded Strange` / `Blind Vault`) | Chặn Hybrid: **`100.0%` (`45/45`)** / **`100.00%` (`114/114`)** / **`86.67%` (`26/30`)** |
+| **Dueling Double-DQN Training** (`800 episodes`) | Giảm thử mù Stage 3: **`42.31%`** |

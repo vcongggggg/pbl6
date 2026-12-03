@@ -3,148 +3,101 @@
 
 ---
 
-## 1. Tổng Quan Kiến Trúc (Architecture Overview)
+## 1. Tổng Quan Kiến Trúc
 
-Dự án **Web API Security Platform & Autonomous Red Teaming** được thiết kế theo mô hình **Thao trường An ninh Đối kháng Phân tán (Distributed Cyber Range)** triển khai trên **2 máy vật lý độc lập** kết nối qua mạng cục bộ (LAN / Wi-Fi):
+Dự án **Web API Security Platform & Autonomous Red Teaming** triển khai mô hình **Thao trường An ninh Đối kháng Phân tán (Distributed Cyber Range)** trên **2 máy tính độc lập** kết nối qua mạng cục bộ (LAN):
 
-* **MÁY 1 (Blue Team — Phòng thủ — Phụ trách: Ngô Văn Công (Blue Team)):** Vận hành hệ thống phòng vệ gồm WAF Gateway (Reverse Proxy + Rule Engine + ML Detection Engine), ứng dụng mục tiêu tự xây dựng `vulnerable-api`, và trung tâm chỉ huy an ninh SOC Dashboard.
-* **MÁY 2 (Red Team — Tấn công — Phụ trách: Nguyễn Công Minh (Red Team)):** Vận hành hệ thống tấn công tự động gồm **AI Attack Planner (Offensive AI Agent)** và công cụ bắn payload thích ứng (Adaptive Evasion Engine) tấn công từ xa qua mạng LAN vào Máy 1.
+* **MÁY 1 (Blue Team — Phòng thủ — Phụ trách: Ngô Văn Công):** Cụm 4 container Docker bảo vệ API gồm FastAPI AI-WAF Reverse Proxy (`gateway :8000`), ML Health Sidecar (`ml-engine :8001`), Target Web API tự xây dựng (`vulnerable-api :5000`), và Next.js SOC Command Center (`dashboard 127.0.0.1:3000` qua BFF Fail-Closed).
+* **MÁY 2 (Red Team — Tấn công — Phụ trách: Nguyễn Công Minh):** Hệ thống kiểm thử xâm nhập tự động gồm `APIReconAgent` (OpenAPI & Multi-Page Crawler), `OpenAPIPayloadSynthesizer`, **Dueling Double-DQN** (74-D state / 36-action PyTorch nội bộ kèm NPZ pure-NumPy fallback), `EvasionEngine`, `LogicExploitEngine`, Blind/OOB Verifier (HTTP & DNS), và Web Console (`:8080` / proxy `:8081`).
 
 ```mermaid
 graph LR
-    subgraph Machine2["MÁY 2: RED TEAM (ATTACKER) — Nguyễn Công Minh (Red Team)"]
-        AI_Planner["AI Attack Planner\n(Offensive AI Agent)"]
-        Recon["Recon Engine\n(OpenAPI Schema Parser)"]
-        Evasion["Adaptive Evasion Engine\n(Payload Obfuscator)"]
-        AttackEngine["Attack Lab Runner\n(LAN HTTP Client)"]
-        
-        AI_Planner --> Recon
-        AI_Planner --> Evasion
-        Evasion --> AttackEngine
+    subgraph Machine2["MÁY 2: RED TEAM (ATTACKER)"]
+        Recon["OpenAPI Recon & Crawler"]
+        Synth["Payload Synthesizer (12 Họ OWASP)"]
+        DQN["Dueling Double-DQN (74-D / 36-A)\n+ Semantic Evasion Engine"]
+        Runner["CLI Runner & Web Console (:8080/:8081)\n+ Blind/OOB (HTTP & DNS)"]
+        Recon --> Synth --> DQN --> Runner
     end
 
-    subgraph LAN["MẠNG CỤC BỘ (LAN / WI-FI)"]
-        LAN_Traffic["HTTP / REST API Traffic\nTarget: http://192.168.1.X:8000/api/proxy/..."]
+    subgraph LAN["MẠNG CỤC BỘ (LAN)"]
+        LAN_Traffic["HTTP / REST / GraphQL / SOAP / JSON-RPC\nTarget: http://&lt;BLUE_IP&gt;:8000/api/proxy/..."]
     end
 
-    subgraph Machine1["MÁY 1: BLUE TEAM (DEFENDER) — Ngô Văn Công (Blue Team)"]
-        subgraph Gateway["WAF Gateway (Lắng nghe 0.0.0.0:8000)"]
-            ReqID["Request ID Resolver & Header Filter"]
-            Normalizer["Input Normalizer: URL, HTML, Unicode"]
-            
-            subgraph DetectionLayer["Đa Tầng Phát Hiện (Multi-Layer Detection)"]
-                RuleEngine["Rule Engine (16 OWASP Signatures)"]
-                FeatureExt["17-Feature Extractor"]
-                RFEngine["Random Forest Classifier (Supervised)"]
-                IFEngine["Isolation Forest (Anomaly Detection)"]
-            end
-            
-            RiskEngine["Hybrid Risk Scoring & Decision Engine"]
-            RateLimiter["IP Rate Limiter (Sliding Window - 429)"]
+    subgraph Machine1["MÁY 1: BLUE TEAM (DEFENDER — 4 Docker Containers)"]
+        subgraph Gateway["pbl6-gateway (FastAPI :8000)"]
+            Sniffer["Multi-Protocol Sniffer\n& OpenAPI Schema Validator"]
+            Normalizer["ReDoS-Safe Input Normalizer\n(URL/HTML/Unicode/Comment)"]
+            Rules["28 Hardened Rules + 5 OWASP API Guards\n(BOLA, SSRF, NoSQLi, MassAssign, Outbound DLP)"]
+            Feat26["Unified 26-D Feature Extractor\n(Zero Training-Serving Skew)"]
+            XGB["Cost-Sensitive XGBoost (UBJSON LUT)"]
+            IF["Calibrated Isolation Forest (NPZ)"]
+            Decision["Hybrid Risk & Decision Engine\n(0.40 Rule + 0.35 ML + 0.25 Anomaly)\n+ Sliding Window Rate Limiter"]
+            Sniffer --> Normalizer --> Rules --> Decision
+            Sniffer --> Feat26 --> XGB & IF --> Decision
         end
-        
-        subgraph TargetService["Target Web API (Bookie Bookstore - Port 5000)"]
-            VulnAPI["vulnerable-api (Bookie Bookstore)\n• /vulnerable/auth/login/ (SQLi Auth Bypass)\n• /vulnerable/books/search/ (SQLi UNION)\n• /vulnerable/reviews/ (Stored/Reflected XSS)\n• /vulnerable/files/download/ (Path Traversal)\n• /vulnerable/admin/ping/ (Command Injection)\n• /vulnerable/orders/{id}/ (BOLA/IDOR - API1)\n• /vulnerable/books/fetch-cover/ (SSRF - API7)\n• /vulnerable/users/profile/update/ (Mass Assignment - API6)\n• /vulnerable/users/list/ (Data Exposure - API3)\n• /vulnerable/openapi.json (AI Recon Schema)"]
-        end
-        
-        subgraph Storage["Cơ Sở Dữ Liệu"]
-            DB_Req[("SQLite: requests")]
-            DB_Sec[("SQLite: security_events")]
-        end
-        
-        subgraph Monitoring["Giao Diện SOC"]
-            Dashboard["Next.js SOC Dashboard (Port 3000)\n• 5 KPI Cards • Quick Simulator\n• Area & Donut Charts • Event Drawer"]
-        end
+
+        Sidecar["pbl6-ml-engine (Sidecar 127.0.0.1:8001)\nSHA-256 Fail-Closed + 26-D Smoke Check"]
+        Target["pbl6-vulnerable-api (Bookie :5000)\n8 OWASP Top 10 API Scenarios"]
+        DB[("SQLite WAL\nNamed Volume gateway-data")]
+        Dashboard["pbl6-dashboard (Next.js 14 :3000)\nFail-Closed Basic Auth + Origin CSRF BFF"]
+
+        Decision -->|ALLOW / MONITOR| Target
+        Decision -->|Queue Non-Blocking| DB
+        Dashboard <-->|BFF X-API-Key| Gateway
+        Sidecar -.->|Verify Artifacts| XGB & IF
     end
 
-    AttackEngine -->|LAN Network Call| LAN_Traffic
-    LAN_Traffic -->|Gửi tới Gateway| ReqID
-    ReqID --> Normalizer
-    Normalizer --> DetectionLayer
-    RuleEngine & FeatureExt --> RFEngine & IFEngine
-    DetectionLayer --> RiskEngine
-    RiskEngine --> RateLimiter
-    
-    RateLimiter -->|ALLOW: Forward 200 OK| VulnAPI
-    RateLimiter -->|BLOCK: Ngắt kết nối 403 Forbidden| LAN_Traffic
-    
-    Gateway -->|Lưu vết truy cập| DB_Req
-    Gateway -->|Lưu sự kiện bảo mật| DB_Sec
-    Dashboard <-->|REST API Polling| Gateway
+    Runner -->|LAN Requests| LAN_Traffic
+    LAN_Traffic --> Sniffer
+    Decision -->|403 BLOCK / 429 RATE_LIMIT| LAN_Traffic
 ```
 
 ---
 
-## 2. Ranh Giới Và Trách Nhiệm Từng Thành Phần (Component Boundaries)
+## 2. Ranh Giới Và Trách Nhiệm Từng Thành Phần
 
-### 2.1. `vulnerable-api/` (Target Web API Tự Xây Dựng — Bookie Bookstore)
-* **Lý do tự xây dựng:** Theo chỉ đạo của Giảng viên hướng dẫn, việc tự xây dựng Web API giúp nhóm làm chủ 100% mã nguồn, hiểu tường tận cơ chế khai thác các lỗ hổng OWASP Top 10 trên Web API thực tế, và cho phép định hình cấu trúc dữ liệu theo đúng yêu cầu đề tài bằng Bookie Bookstore Target API.
-* **Ứng dụng thực tế:** Nền tảng thương mại điện tử Bookie Bookstore với cơ sở dữ liệu SQLite, quản lý sách, đơn hàng, người dùng và đánh giá.
-* **Cổng dịch vụ:** Chạy nội bộ trên Port `5000` (chỉ cho phép Gateway kết nối qua mạng Docker hoặc localhost).
-* **8 Kịch bản lỗ hổng trọng điểm (OWASP Web & API Top 10):**
-  1. `POST /api/v1/vulnerable/auth/login/`: Xác thực người dùng — Lỗ hổng **SQL Injection Auth Bypass** (`' OR '1'='1`) và **Brute Force**.
-  2. `GET /api/v1/vulnerable/books/search/?q=...`: Tra cứu danh mục — Lỗ hổng **SQL Injection UNION-based** (`' UNION SELECT ...`).
-  3. `GET & POST /api/v1/vulnerable/reviews/`: Đánh giá sách — Lỗ hổng **Stored & Reflected Cross-Site Scripting (XSS)** (`<script>alert(1)</script>`).
-  4. `GET /api/v1/vulnerable/files/download/?file=...`: Tải tài liệu/file — Lỗ hổng **Path Traversal / Local File Inclusion (LFI)** (`../../windows/win.ini` hoặc `../../etc/passwd`).
-  5. `POST /api/v1/vulnerable/admin/ping/`: Quản trị chẩn đoán mạng — Lỗ hổng **Command Injection (RCE)** (`127.0.0.1; whoami`).
-  6. `GET & PUT /api/v1/vulnerable/orders/<int:order_id>/`: Chi tiết đơn hàng — Lỗ hổng **Broken Object Level Authorization (BOLA / IDOR - OWASP API1:2023)** xem và sửa đơn hàng của người khác mà không kiểm tra quyền.
-  7. `GET & POST /api/v1/vulnerable/books/fetch-cover/?url=...`: Tải ảnh bìa sách từ xa — Lỗ hổng **Server-Side Request Forgery (SSRF - OWASP API7:2023)** quét mạng nội bộ hoặc trích xuất metadata server.
-  8. `POST /api/v1/vulnerable/users/profile/update/`: Cập nhật thông tin — Lỗ hổng **Mass Assignment & Privilege Escalation (OWASP API6:2023)** tự gán quyền `is_staff`, `is_superuser`.
-  * **Kèm theo:**
-    * `GET /api/v1/vulnerable/users/list/`: Lỗ hổng **Excessive Data Exposure (OWASP API3:2023)** làm lộ toàn bộ password hashes và tokens nội bộ.
-    * `GET /api/v1/vulnerable/openapi.json`: Cung cấp đặc tả OpenAPI 3.0 chuẩn để AI Attack Planner bên Máy 2 tự động trinh sát (Reconnaissance).
+### 2.1. `vulnerable-api/` (Bookie Bookstore Target Web API — Port 5000)
+* Ứng dụng Django REST mục tiêu tự xây dựng, lắng nghe trên loopback `127.0.0.1:5000` (chỉ nhận lưu lượng đi qua Gateway để tránh đi vòng WAF).
+* Cài cắm 8 kịch bản lỗ hổng OWASP Web & API Top 10:
+  1. `POST /api/v1/vulnerable/auth/login/` — SQL Injection Auth Bypass & Brute Force.
+  2. `GET /api/v1/vulnerable/books/search/?q=...` — SQL Injection UNION-based Search.
+  3. `GET & POST /api/v1/vulnerable/reviews/` — Stored & Reflected XSS.
+  4. `GET /api/v1/vulnerable/files/download/?file=...` — Path Traversal / LFI.
+  5. `POST /api/v1/vulnerable/admin/ping/` — Command Injection (RCE).
+  6. `GET & PUT & PATCH /api/v1/vulnerable/orders/<int:order_id>/` — BOLA / IDOR (OWASP API1:2023).
+  7. `GET & POST /api/v1/vulnerable/books/fetch-cover/?url=...` — SSRF (OWASP API7:2023).
+  8. `POST & PUT /api/v1/vulnerable/users/profile/update/` — Mass Assignment (OWASP API6:2023).
+* **Kèm theo:** `GET /api/v1/vulnerable/users/list/` (Excessive Data Exposure — OWASP API3:2023) và `GET /api/v1/vulnerable/openapi.json` phục vụ trinh sát tự động.
 
-### 2.2. `gateway/` (WAF Reverse Proxy Gateway — Lớp Phòng Thủ Chính)
-* **Vị trí:** Đứng trước `vulnerable-api`, lắng nghe trên `0.0.0.0:8000` để các máy trong mạng LAN đều có thể gửi request tới.
-* **Pipeline xử lý tuần tự (Request Pipeline):**
-  1. **Request Surface Parser & Resolver:** Bóc tách toàn bộ bề mặt request (Path, Query Params, Headers, JSON/Form Body), cấp phát `X-Request-ID`.
-  2. **Input Normalizer:** Chuẩn hóa đa tầng (URL decode đệ quy, HTML unescape, Unicode NFC canonicalization, loại bỏ ký tự rác/khoảng trắng dư thừa).
-  3. **Rule Engine (Phase 2 - Hoàn thành):** Kiểm tra đối sánh 16 signatures tất định (SQLi, XSS, Path, Cmd), chấm điểm rủi ro quy chuẩn 0–100 (`RuleScorer`).
-  4. **Feature Extraction (Phase 3 - Sắp làm):** Trích xuất vector 17 đặc trưng thống kê và ngữ cảnh từ request.
-  5. **Machine Learning Engines (Phase 5 & 6):**
-     * **Random Forest:** Phân loại đa lớp (Benign, SQLi, XSS, Path Traversal, Command Injection).
-     * **Isolation Forest:** Đo lường độ dị biệt (Anomaly Score) phát hiện các cuộc tấn công Zero-day hoặc hành vi bất thường.
-  6. **Hybrid Decision Engine (Phase 7):** Tổng hợp điểm số từ Rule + ML + Anomaly thành Weighted Risk Score và ra quyết định phòng thủ:
-     * `ALLOW` ($< 40$): Cho phép request đi tiếp tới `vulnerable-api`.
-     * `MONITOR` ($40 - 69$): Cho phép đi tiếp nhưng đánh dấu nghi vấn và ghi log chi tiết.
-     * `RATE_LIMIT` / `CHALLENGE`: Trả về `HTTP 429 Too Many Requests`.
-     * `BLOCK` ($\ge 70$): Ngắt kết nối ngay lập tức tại Gateway, trả về `HTTP 403 Forbidden`.
-  7. **Persistence:** Ghi nhận lưu lượng vào bảng `requests` và sự kiện an ninh vào `security_events` trong SQLite (`waf_gateway.db`).
+### 2.2. `gateway/` & `ml-engine/` (AI-WAF Gateway — Port 8000 & ML Health Sidecar — Port 8001)
+1. **Xác thực & Giới hạn biên:** Bắt buộc `ADMIN_API_KEY` (fail-closed nếu thiếu), giới hạn request body `1 MB` và upstream response `10 MB` (miễn `HEAD`).
+2. **Multi-Protocol Sniffer & OpenAPI Validator (`SchemaValidator`):** Tự động bóc tách `REST`, `GraphQL`, `SOAP/XML` (kèm UTF-8 BOM + XXE guard), `JSON-RPC 2.0`; kiểm tra hợp đồng OpenAPI theo chính sách `route_tiered`.
+3. **Input Normalizer & Rule Engine + API Guards:** Chuẩn hóa đệ quy URL/HTML/Unicode/comment tuyến tính chống ReDoS trên cửa sổ trượt 16 KB (`overlap=512`), đối sánh **28 Hardened Rules** và **5 OWASP API Guards** (`BOLADetector` đa tầng/case-insensitive, `SSRF`, `NoSQLi`, `Mass Assignment`, `ResponseDLPInspector`).
+4. **Unified 26-D AI Pipeline (Zero-Pickle & Fail-Closed SHA-256):**
+   * **Feature Extractor 26-D:** Trích `encoding_layer_depth` trên HTTP thô (`path`, `query_params`, `body`) và 25 đặc trưng còn lại trên canonical text, đảm bảo đồng nhất 100% giữa training và serving.
+   * **Cost-Sensitive XGBoost (`xgb_v2.ubj`):** Suy luận bảng tra NumPy không rẽ nhánh kết hợp Per-Parameter Max-Pooling.
+   * **Calibrated Isolation Forest (`iforest_v2.npz`):** Nạp với `allow_pickle=False` phát hiện bất thường Zero-Day theo phân vị thực nghiệm.
+5. **Hybrid Risk & Decision Engine:** Hợp nhất điểm `0.40 × Rule + 0.35 × ML + 0.25 × Anomaly` kèm luật Dual-AI Consensus và high-confidence overrides, ra quyết định `ALLOW` / `MONITOR` / `RATE_LIMIT (429)` / `BLOCK (403)` theo chế độ `OFF` / `MONITOR_ONLY` / `ACTIVE_BLOCKING`.
+6. **Non-blocking Persistence:** Single-writer SQLite WAL worker queue (named volume `gateway-data`), cắt retention định kỳ (`max_sqlite_log_rows = 50,000`) và flush sạch khi tắt ứng dụng.
 
-### 2.3. `dashboard/` (SOC Command Center — Màn Hình Giám Sát Thời Gian Thực)
-* **Công nghệ:** Next.js 14 (App Router), Tailwind CSS, Recharts, Lucide Icons.
-* **Cổng dịch vụ:** Port `3000`.
-* **Tính năng hoàn thành (Phase 9):**
-  * 5 KPI Cards (Total Traffic, Attacks Detected, Threat Score, Safe Request Rate, Quick Simulator).
-  * Area Chart sóng kép biểu diễn lưu lượng sạch vs tấn công theo thời gian thực.
-  * Donut Chart phân bố tỷ lệ các họ tấn công đã nhận diện.
-  * Bảng sự kiện an ninh Live Events và ngăn kéo Payload Evidence Drawer đối chiếu chi tiết Raw Input vs Canonical Normalized.
+### 2.3. `dashboard/` (SOC Command Center — `127.0.0.1:3000`)
+* Giao diện Next.js 14 gồm 2 chế độ **Live SOC** và **Kill Chain Sessions**, đi qua Server-Side BFF (`/api/gateway/[...path]`) giữ `ADMIN_API_KEY` hoàn toàn ở backend.
+* Bảo vệ bằng HTTP Basic Auth (giải mã UTF-8 an toàn), kiểm tra `Origin`/`Host` CSRF (chuẩn hóa cổng mặc định và scheme `http:`/`https:`), cùng các header chống clickjacking (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`).
 
-### 2.4. `attack-lab/` (Offensive AI — AI Attack Planner & PyTorch Evasion Model Trên Máy 2)
-* **Vị trí triển khai:** Chạy độc lập trên **MÁY 2 (Red Team — Nguyễn Công Minh (Red Team))**.
-* **Cơ chế hoạt động:**
-  1. **Tự động Trinh sát (Automated Reconnaissance):** Đọc file đặc tả OpenAPI schema từ Máy 1 qua Gateway (`http://192.168.1.X:8000/api/proxy/api/v1/vulnerable/openapi.json`), lập bản đồ bề mặt tấn công (Attack Surface Mapping).
-  2. **Attack Graph & Action Space:** Xây dựng môi trường mô phỏng chuỗi tấn công (Kill Chain) với không gian trạng thái 17 đặc trưng payload và không gian hành động biến dị (Mutation operators: URL encoding, comment injection `/**/`, case alternation, keyword substitution).
-  3. **Mô Hình AI Tấn Công Né Tránh WAF Tự Huấn Luyện Bằng PyTorch (`evasion_agent.pt`):** Tự xây dựng kiến trúc mạng Deep Reinforcement Learning (DQN / Policy Gradient) bằng **PyTorch nội bộ**, tự học chính sách biến đổi payload tối ưu dựa trên phản hồi Reward/Penalty từ WAF Gateway (Chặn `403` $\rightarrow$ Phạt $-1$, Vượt rào $\rightarrow$ Thưởng $+10$). **Hoàn toàn 100% In-house PyTorch, KHÔNG sử dụng OpenAI API hoặc Ollama.**
-  4. **AI Arena Runner:** CLI runner điều phối các đợt bắn payload qua mạng LAN và ghi nhận telemetry đối kháng.
+### 2.4. `attack-lab/` (Autonomous Red Team Agent)
+* Trinh sát OpenAPI + Crawler đa trang (stream cap 300 KB), sinh test case cho 12 họ tấn công, dùng **Dueling Double-DQN** (`74-D` state / `36-action`, checkpoint `pentest_dqn_v2.pt` kèm fallback `.npz` không cần PyTorch) để chọn toán tử biến dị ngữ nghĩa, kiểm chứng khai thác thực tế (`confirm_exploitation`), hỗ trợ Blind Time-based, HTTP/DNS OOB, SQLMap daemon và Intercepting Proxy (`:8081` bảo vệ bằng `RED_API_KEY`).
 
 ---
 
-## 3. Ma Trận Triển Khai & Phân Chia Trách Nhiệm 2 Máy
+## 3. Thành Phần Triển Khai & Kết Quả Thực Nghiệm Cuối Cùng
 
-| Thành Phần Hệ Thống | Vị Trí Triển Khai | Thành Viên Phụ Trách | Trạng Thái Kỹ Thuật |
-| :--- | :--- | :--- | :---: |
-| **vulnerable-api** (Custom Web API) | **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | 🚀 Tiếp tục xây dựng |
-| **FastAPI WAF Reverse Proxy** | **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | ✅ Hoàn thành Phase 1 |
-| **Rule-based Detection Engine (16 Rules)** | **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | ✅ Hoàn thành Phase 2 |
-| **SOC Dashboard (Next.js 14)** | **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | ✅ Hoàn thành Phase 9 |
-| **Hybrid Decision & Active Blocking (403)**| **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | ⏳ Phase 7 (PR #68) |
-| **IP Sliding Window Rate Limiter (429)** | **MÁY 1 (Blue Team)** | Ngô Văn Công (Blue Team) | ⏳ Phase 8 (PR #69) |
-| **17-Feature Extractor Pipeline** | Dùng chung (Shared) | Ngô Văn Công (Blue Team) | ⏳ Phase 3 (Next) |
-| **Dataset Generation (Raw + Synthetic)** | Dùng chung (Shared) | Ngô Văn Công (Blue Team) | ⏳ Phase 4 |
-| **Random Forest Supervised Classifier** | Model nạp Máy 1 | Ngô Văn Công (Blue Team) | ⏳ Phase 5 |
-| **Isolation Forest Anomaly Detection** | Model nạp Máy 1 | Ngô Văn Công (Blue Team) | ⏳ Phase 6 |
-| **OpenAPI Recon & Attack Graph Environment**| **MÁY 2 (Red Team)** | Nguyễn Công Minh (Red Team) | ⏳ Phase 10 |
-| **In-House PyTorch Evasion Model (`evasion_agent.pt`)**| **MÁY 2 (Red Team)** | Nguyễn Công Minh (Red Team) | ⏳ Phase 10 (100% PyTorch) |
-| **AI Arena Runner & LAN Campaigns** | **MÁY 2 (Red Team)** | Nguyễn Công Minh (Red Team) | ⏳ Phase 10 |
-| **Multi-Method Performance Evaluation** | Cả 2 máy | Nguyễn Công Minh (Red Team) & Ngô Văn Công (Blue Team) | ⏳ Phase 11 |
+| Thành phần / Tiêu chí | Vị trí | Kết quả thực nghiệm cuối cùng |
+| :--- | :---: | :--- |
+| **Hybrid WAF vs Dueling Double-DQN** (In-Process / Live HTTP) | Máy 1 vs Máy 2 | Chặn `100.0% (45/45)` Familiar; `100.00% (114/114)` Expanded Strange; `86.67% (26/30)` Blind Vault |
+| **Ablation Study** (`Rules Only` / `ML Only` / `Hybrid`) | Máy 1 (`gateway`) | F1-Score: `69.81%` / `97.50%` / **`98.86%`** (`0.00%` FPR) |
+| **Operational FPR & Zero-Leakage Disjoint** | Máy 1 (`ml-engine`) | **`0.00%`** Operational FPR ($N = 1{,}715$); **`0 overlaps / 47,372 rows`** |
+| **Độ trễ Inline AI & 2-Hop HTTP E2E** ($N = 3{,}000$) | Máy 1 (`gateway`) | Inline mean: **`0.716 ms`** · E2E mean: **`3.792 ms`** (`p95: 5.329 ms`, `p99: 6.007 ms`) |
+| **Thông lượng đồng thời** (`C=50` Benign Passthrough) | Máy 1 (`gateway`) | **`340.14 RPS`** |
+| **CSIC 2010 Zero-Shot & `/tienda1` Schema** | Máy 1 (`gateway`) | Zero-Shot FPR/Precision: **`0.07% / 99.62%`** · Group A Recall Op `T=80`: **`100.00% (221/221)`** · `/tienda1` Group B/Overall: **`66.54% / 71.47%`** |
+| **Curriculum Dueling Double-DQN** (`800 episodes`) | Máy 2 (`attack-lab`) | Giảm thử mù Stage 3: **`42.31%`** · Live-HTTP `:8056` Greedy Bypass: **`25.0%`** |
