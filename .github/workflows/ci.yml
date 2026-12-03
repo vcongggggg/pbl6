@@ -59,16 +59,16 @@ jobs:
           git diff --exit-code docs/reports/THESIS_ARTIFACT_RECONCILIATION_MATRIX.md
 
   frontend-checks:
-    name: Frontend Lint, Typecheck & Build (Node.js 20)
+    name: Frontend Lint, Typecheck & Build (Node.js 22)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: dashboard/package-lock.json
 

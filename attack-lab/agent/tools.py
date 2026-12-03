@@ -365,7 +365,8 @@ class HttpDispatcher:
         retry_backoff_s: float = 0.5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.proxy_prefix = proxy_prefix
+        clean_prefix = str(proxy_prefix or "").strip("/")
+        self.proxy_prefix = f"/{clean_prefix}" if clean_prefix else ""
         self.timeout = timeout
         # Đã loại bỏ tham số proxies cũ gây lỗi trên httpx >= 0.28.0
         self._client = client or httpx.Client(timeout=timeout)
@@ -436,9 +437,10 @@ class HttpDispatcher:
         if headers:
             req_headers.update(headers)
         # Gắn token phiên (không đè header Authorization đã truyền tường minh).
-        if self.auth is not None and self.auth.header_name not in req_headers:
+        req_header_keys_lower = {k.lower() for k in req_headers}
+        if self.auth is not None and self.auth.header_name.lower() not in req_header_keys_lower:
             req_headers.update(self.auth.auth_headers())
-        if self.xff_rotate and "X-Forwarded-For" not in req_headers:
+        if self.xff_rotate and "x-forwarded-for" not in req_header_keys_lower:
             with self._rng_lock:
                 req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
         with self._rng_lock:
@@ -807,6 +809,9 @@ def build_request_parts(
             params[param_name] = payload_value
         if not params:
             params = None
+
+    if request_type != "path" and "{" in target_path and "}" in target_path:
+        target_path = re.sub(r"\{[^}]+\}", "1", target_path)
 
     target = f"{base_url.rstrip('/')}{target_path}" if base_url is not None else target_path
     return method, target, params, json_data, form_data, files, content, headers

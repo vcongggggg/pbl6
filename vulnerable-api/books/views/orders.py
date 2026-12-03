@@ -146,8 +146,15 @@ def vnpay_return(request):
         messages.error(request, "Thiếu mã đơn hàng trong dữ liệu thanh toán.")
         return redirect("order_list")
 
+    try:
+        parsed_order_id = int(order_id)
+    except (TypeError, ValueError):
+        logger.warning("VNPay return rejected: invalid vnp_TxnRef=%r", order_id)
+        messages.error(request, "Mã đơn hàng thanh toán không hợp lệ.")
+        return redirect("order_list")
+
     with transaction.atomic():
-        order = get_object_or_404(Order.objects.select_for_update(), pk=order_id)
+        order = get_object_or_404(Order.objects.select_for_update(), pk=parsed_order_id)
 
         if order.payment_method != "vnpay":
             logger.warning("VNPay return rejected: order=%s has payment_method=%s", order.pk, order.payment_method)

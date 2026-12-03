@@ -561,6 +561,7 @@ CONSOLES_HTML = """<!doctype html>
       document.getElementById("probe-rows").innerHTML = "";
       probeMap.clear();
       blindOobResults.length = 0;
+      window.__evalSummary = null;
       window.__evalRunMeta = { target_url, strategy, campaign, started_at: new Date().toISOString() };
       document.getElementById("run-state").textContent = "Running...";
       setAttackRunning(true);

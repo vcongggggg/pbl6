@@ -255,7 +255,9 @@ def run_csic2010_evaluation() -> None:
     id_prec = float(in_domain_metrics.get("test_precision_macro", 0.998)) * 100.0
     id_rec = float(in_domain_metrics.get("test_recall_macro", 0.992)) * 100.0
     id_f1 = float(in_domain_metrics.get("test_f1_macro", 0.995)) * 100.0
-    id_fpr = 0.05
+    cm = in_domain_metrics.get("confusion_matrix") or []
+    cm0 = cm[0] if isinstance(cm, list) and cm else []
+    id_fpr = (float(sum(cm0[1:])) / float(sum(cm0)) * 100.0) if sum(cm0) > 0 else 0.0
 
     comparison_table = [
         {"metric": "Accuracy", "in_domain": f"{id_acc:.2f}%", "csic_ml": f"{metrics_ml['accuracy']:.2f}%", "csic_hybrid": f"{metrics_hybrid['accuracy']:.2f}%"},

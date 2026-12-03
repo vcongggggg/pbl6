@@ -198,3 +198,16 @@ def test_dns_real_query_recorded_via_dig() -> None:
         assert len(server.wait_for_hit(token, timeout=5.0)) >= 1
     finally:
         server.stop()
+
+
+def test_dns_ignores_unminted_tokens_and_caps_hits_per_token() -> None:
+    server = DNSCallbackServer(host="127.0.0.1", port=0, domain="oob.pbl6.lab")
+    unminted_sock = _FakeSocket()
+    server._handle(_dns_query_packet("stray-token.oob.pbl6.lab"), ("127.0.0.1", 53535), unminted_sock)  # noqa: SLF001
+    assert unminted_sock.sent == []
+
+    token = server.new_token("ssrf")
+    valid_sock = _FakeSocket()
+    for _ in range(server.MAX_HITS_PER_TOKEN + 3):
+        server._handle(_dns_query_packet(server.dns_name(token)), ("127.0.0.1", 53535), valid_sock)  # noqa: SLF001
+    assert len(server.hits(token)) == server.MAX_HITS_PER_TOKEN

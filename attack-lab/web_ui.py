@@ -588,15 +588,25 @@ async def capture_clear(request: Request) -> dict[str, Any]:
 @app.post("/api/capture/import-har")
 async def capture_import_har(request: Request) -> dict[str, Any]:
     _check_red_api_access(request)
+    max_har_bytes = 5 * 1024 * 1024
     try:
-        payload = await request.json()
+        content_len = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        content_len = 0
+    if content_len > max_har_bytes:
+        raise HTTPException(status_code=413, detail="HAR payload exceeds 5 MB limit.")
+    raw = await request.body()
+    if len(raw) > max_har_bytes:
+        raise HTTPException(status_code=413, detail="HAR payload exceeds 5 MB limit.")
+    try:
+        payload = json.loads(raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="HAR payload must be a JSON object.")
     target_origin = payload.get("target_origin") if isinstance(payload.get("target_origin"), str) else None
     try:
-        imported = _CAPTURE_STORE.import_har(payload, target_origin=target_origin)
+        imported = await asyncio.to_thread(_CAPTURE_STORE.import_har, payload, target_origin=target_origin)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     items = _CAPTURE_STORE.list_entries(redact_secrets=True)
@@ -801,8 +811,10 @@ async def attack_stream(
 
             def _with_auth(headers: dict[str, str]) -> dict[str, str]:
                 if auth_session is not None:
+                    existing_lower = {k.lower() for k in headers}
                     for hk, hv in auth_session.auth_headers().items():
-                        headers.setdefault(hk, hv)
+                        if hk.lower() not in existing_lower:
+                            headers[hk] = hv
                 return headers
 
             async def _request_with_auth_retry(
@@ -892,10 +904,16 @@ async def attack_stream(
                 chain_attempted = False
 
                 def _build_case_headers() -> dict[str, str]:
-                    hdrs = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
-                    for hk, hv in (case.get("replay_headers") or {}).items():
-                        hdrs[str(hk)] = str(hv)
-                    return hdrs
+                    hdrs = _next_stealth_headers(rotate_ua, xff_rotate)
+                    replay = case.get("replay_headers") or {}
+                    if replay:
+                        existing_keys = {k.lower(): k for k in hdrs}
+                        for hk, hv in replay.items():
+                            old_k = existing_keys.get(str(hk).lower())
+                            if old_k and old_k != str(hk):
+                                hdrs.pop(old_k, None)
+                            hdrs[str(hk)] = str(hv)
+                    return _with_auth(hdrs)
 
                 # Benign baseline check (Differential Verification) before security probes
                 benign_val = "1" if request_type == "path" else "clean_baseline_probe"
@@ -906,7 +924,7 @@ async def attack_stream(
                     b_resp = await _request_with_auth_retry(
                         b_method, b_url, b_params, b_json, b_form, b_headers, b_files, b_content, b_theaders
                     )
-                    b_txt = b_resp.text[:2000]
+                    b_txt = b_resp.text[:65536]
                     baseline_obs = {
                         "status_code": int(b_resp.status_code),
                         "length": len(b_txt),
@@ -1014,15 +1032,13 @@ async def attack_stream(
                     body_text = ""
                     content_type = ""
                     try:
-                        req_headers = _with_auth(_next_stealth_headers(rotate_ua, xff_rotate))
-                        for hk, hv in (case.get("replay_headers") or {}).items():
-                            req_headers[str(hk)] = str(hv)
+                        req_headers = _build_case_headers()
                         resp = await _request_with_auth_retry(
                             method, req_url, params, json_data, form_data, req_headers, files_data, req_content, req_theaders
                         )
                         status_code = int(resp.status_code)
                         content_type = resp.headers.get("content-type", "")
-                        body_text = resp.text[:2000]
+                        body_text = resp.text[:65536]
                     except Exception as exc:
                         body_text = str(exc)[:300]
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1059,6 +1075,8 @@ async def attack_stream(
 
                     if verdict == "BLOCKED":
                         consecutive_blocks += 1
+                    else:
+                        consecutive_blocks = 0
 
                     poc_curl = None
                     if verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF"):
@@ -1104,7 +1122,8 @@ async def attack_stream(
                 # (chỉ khi case chưa bypass — để xác nhận lỗ hổng mà response
                 # không thể hiện trực tiếp).
                 case_bypassed = verdict in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF")
-                if blind and not case_bypassed and family.upper() == "SQL_INJECTION":
+                endpoint_reachable = last_status_code not in (0, 404, 405)
+                if blind and not case_bypassed and endpoint_reachable and family.upper() == "SQL_INJECTION":
                     try:
                         benign_payload = "1" if request_type == "path" else "clean_baseline_probe"
                         baseline_samples: list[float] = []
@@ -1149,7 +1168,7 @@ async def attack_stream(
                     except Exception as exc:
                         logger.debug("Blind check failed for case %s: %s", idx_case + 1, exc)
 
-                if oob and not case_bypassed and family.upper() == "SSRF":
+                if oob and not case_bypassed and endpoint_reachable and family.upper() == "SSRF":
                     try:
                         global _OOB_SERVER
                         with _OOB_LOCK:
@@ -1179,7 +1198,7 @@ async def attack_stream(
 
                 # DNS OOB (SSRF/XXE): probe bằng tên miền <token>.<domain>;
                 # cần NS trỏ về listener, nếu không thì không hit được.
-                if oob_dns_domain and not case_bypassed and family.upper() in ("SSRF", "XXE"):
+                if oob_dns_domain and not case_bypassed and endpoint_reachable and family.upper() in ("SSRF", "XXE"):
                     dns_key: tuple[str, int] | None = None
                     try:
                         dns_domain = oob_dns_domain.strip().lower()

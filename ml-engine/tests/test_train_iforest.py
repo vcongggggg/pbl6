@@ -42,14 +42,14 @@ from models.train_iforest import (  # noqa: E402
 @pytest.fixture(scope="module")
 def benign_data() -> tuple[np.ndarray, np.ndarray]:
     """Loads a small sample of benign data for fast unit testing."""
-    X, _ = load_benign_baseline("data")
+    X, _ = load_benign_baseline(str(repo_root / "data"))
     X_train, X_val = split_benign_data(X, val_size=0.20, random_state=42)
     return X_train, X_val
 
 
 def test_load_benign_baseline():
     """Verifies that 10,000 benign samples are loaded with 17 canonical features."""
-    X, df = load_benign_baseline("data")
+    X, df = load_benign_baseline(str(repo_root / "data"))
     assert X.shape[0] == 10000
     assert X.shape[1] == 17
     assert len(df) == 10000
@@ -157,8 +157,8 @@ def test_export_artifacts_and_sha256(tmp_path):
 
 def test_gateway_anomaly_detector_compatibility():
     """Verifies that trained production artifact integrates seamlessly into Gateway WAF."""
-    prod_npz = Path("ml-engine/artifacts/iforest_v2.npz")
-    prod_joblib = Path("ml-engine/artifacts/iforest_model.joblib")
+    prod_npz = repo_root / "ml-engine" / "artifacts" / "iforest_v2.npz"
+    prod_joblib = repo_root / "ml-engine" / "artifacts" / "iforest_model.joblib"
     if prod_npz.exists():
         prod_model_path = prod_npz
     elif prod_joblib.exists():

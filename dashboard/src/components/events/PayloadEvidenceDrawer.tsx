@@ -4,21 +4,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { X, ShieldAlert, Binary, Copy, Check, Network, Laptop, Layers } from "lucide-react";
 import { copyTextSafely } from "@/lib/clipboard";
 import { SecurityEventItem } from "@/types/dashboard";
+import { isLanIp } from "./LiveEventsTable";
 
 interface PayloadEvidenceDrawerProps {
   event: SecurityEventItem | null;
   onClose: () => void;
 }
-
-const isLanIp = (ip: string): boolean => {
-  if (!ip) return false;
-  if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
-  if (ip.startsWith("172.")) {
-    const second = parseInt(ip.split(".")[1] || "", 10);
-    return !Number.isNaN(second) && second >= 16 && second <= 31;
-  }
-  return false;
-};
 
 export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ event, onClose }) => {
   const [activeTab, setActiveTab] = useState<"decision" | "vector">("decision");
@@ -26,6 +17,11 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useEffect(() => {
+    setActiveTab("decision");
+    setCopiedKey(null);
+  }, [event?.event_id]);
 
   const isOpen = event !== null;
   useEffect(() => {
@@ -77,7 +73,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
   const ruleContrib = Number(breakdown?.rule_contribution ?? ruleRaw * wRule);
   const mlContrib = mlRaw != null ? Number(breakdown?.ml_contribution ?? Number(mlRaw) * wMl) : 0;
   const anomContrib = anomRaw != null ? Number(breakdown?.anomaly_contribution ?? Number(anomRaw) * wAnom) : 0;
-  const finalScore = Number(breakdown?.weighted_score ?? event.risk_score ?? ruleContrib + mlContrib + anomContrib);
+  const finalScore = Number(event.risk_score ?? breakdown?.weighted_score ?? ruleContrib + mlContrib + anomContrib);
 
   const evidence = event.evidence || primaryMatch?.evidence || primaryMatch?.raw_input || "N/A";
   const reason = details.reason || "Evaluated by Gateway Hybrid Risk & Decision Engine.";

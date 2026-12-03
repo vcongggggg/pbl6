@@ -226,8 +226,10 @@ class Crawler:
         assert self._client is not None or self._fetch_text_override is not None
         candidates: dict[tuple[str, str], dict[str, Any]] = {}
 
-        def _register(method: str, raw_path: str, param_names: list[str], source: str) -> None:
-            parsed = urlparse(urljoin(self.base_url + "/", raw_path))
+        def _register(
+            method: str, raw_path: str, param_names: list[str], source: str, base: str | None = None
+        ) -> None:
+            parsed = urlparse(urljoin(base or (self.base_url + "/"), raw_path))
             if parsed.netloc and parsed.netloc.lower() != self.base_netloc:
                 return
             path = parsed.path or "/"
@@ -279,8 +281,11 @@ class Crawler:
 
         js_seen: set[str] = set()
         consecutive_transport_errors = 0
-        while queue and self.stats.pages_visited < self.max_pages:
+        fetch_count = 0
+        max_fetches = max(self.max_pages * 3, self.max_pages + 5)
+        while queue and self.stats.pages_visited < self.max_pages and fetch_count < max_fetches:
             page_url, depth = queue.popleft()
+            fetch_count += 1
             html = self._fetch_text(page_url)
             if html is None:
                 if self._last_transport_error:
@@ -300,7 +305,7 @@ class Crawler:
 
             for form in parser.forms:
                 if form["inputs"]:
-                    _register(form["method"], form["action"], form["inputs"], "html_form")
+                    _register(form["method"], form["action"], form["inputs"], "html_form", base=page_url)
             for href in parser.links:
                 self.stats.links_found += 1
                 parsed = urlparse(urljoin(page_url, href))

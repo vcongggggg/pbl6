@@ -30,4 +30,4 @@ if Book.objects.count() == 0:
     call_command("seed_fake_data")
 PY
 
-exec python manage.py runserver "0.0.0.0:${PORT:-5000}"
+exec python manage.py runserver --noreload "0.0.0.0:${PORT:-5000}"

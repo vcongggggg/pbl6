@@ -142,10 +142,20 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
   forwardHeaders.set("Accept", request.headers.get("Accept") || "application/json");
   forwardHeaders.set("X-API-Key", adminApiKey);
 
+  const maxPostBodyBytes = 16_384;
+
   try {
     let body: BodyInit | null = null;
     if (request.method === "POST") {
-      body = await request.text();
+      const contentLength = Number(request.headers.get("content-length") || "0");
+      if (Number.isFinite(contentLength) && contentLength > maxPostBodyBytes) {
+        return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
+      }
+      const rawText = await request.text();
+      if (new TextEncoder().encode(rawText).length > maxPostBodyBytes) {
+        return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
+      }
+      body = rawText;
     }
 
     const upstreamRes = await fetch(targetUrl, {
@@ -157,7 +167,10 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
     });
 
     const contentType = upstreamRes.headers.get("content-type") || "application/json";
-    const responseBody = await upstreamRes.text();
+    const responseBody =
+      upstreamRes.status === 204 || upstreamRes.status === 304
+        ? null
+        : await upstreamRes.text();
     return new NextResponse(responseBody, {
       status: upstreamRes.status,
       headers: {
@@ -171,7 +184,7 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
         { status: 504 }
       );
     }
-    console.error(`BFF Proxy failed to reach Gateway at ${targetUrl}:`, err);
+    console.error(`BFF Proxy failed to reach Gateway at ${backendUrl}/${cleanPath}:`, err);
     return NextResponse.json(
       { error: "Bad Gateway: Unable to connect to WAF Gateway backend." },
       { status: 502 }

@@ -163,6 +163,8 @@ class UnquotedArithmeticTautologyRule(BaseRule):
                     continue
                 conf = 0.98
             else:
+                if not re.search(r"\d", e1) or not re.search(r"\d", e2):
+                    continue
                 is_tautology = False
                 if v1 is not None and v2 is not None:
                     if op_clean in ("=", "LIKE"):
@@ -172,7 +174,7 @@ class UnquotedArithmeticTautologyRule(BaseRule):
                     else:
                         is_tautology = True
                 else:
-                    # Still a structured boolean arithmetic injection probe
+                    # Both sides contain digits (e.g. division by zero / malformed expression)
                     is_tautology = True
                 conf = 0.98 if is_tautology else 0.90
 

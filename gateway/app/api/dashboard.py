@@ -493,9 +493,22 @@ def get_attack_sessions(
         .count()
     )
 
-    # Batch-fetch matching session events in a single query with the same filters (LOGIC-PBL6-005 / A-17)
+    # Batch-fetch matching session events (summary columns only; omit multi-KB details JSON)
     session_ids = [row.session_id for row in session_rows if row.session_id]
-    events_query = db.query(SecurityEvent).filter(SecurityEvent.session_id.in_(session_ids))
+    events_query = (
+        db.query(
+            SecurityEvent.session_id,
+            SecurityEvent.event_id,
+            SecurityEvent.request_id,
+            SecurityEvent.timestamp,
+            SecurityEvent.attack_type,
+            SecurityEvent.severity,
+            SecurityEvent.action,
+            SecurityEvent.risk_score,
+            SecurityEvent.kill_chain_stage,
+        )
+        .filter(SecurityEvent.session_id.in_(session_ids))
+    )
     if client_ip and client_ip.strip():
         events_query = events_query.filter(SecurityEvent.client_ip == client_ip.strip())
     if stage and stage.strip() and stage.upper() != "ALL":
@@ -505,11 +518,12 @@ def get_attack_sessions(
         events_query.order_by(SecurityEvent.timestamp.asc()).all()
     ) if session_ids else []
 
-    events_by_session: dict[str, list[SecurityEvent]] = {}
+    events_by_session: dict[str, list[Any]] = {}
     for ev in all_events:
         if ev.session_id:
             events_by_session.setdefault(ev.session_id, []).append(ev)
 
+    max_session_events = 50
     items = []
     for row in session_rows:
         sess_id = row.session_id
@@ -519,7 +533,6 @@ def get_attack_sessions(
         attack_types_seen = set()
         has_blocked = False
 
-        event_summaries = []
         for ev in sess_events:
             stage_name = ev.kill_chain_stage or "EXPLOITATION"
             if stage_name not in stages_seen:
@@ -528,7 +541,8 @@ def get_attack_sessions(
             if ev.action in ("BLOCK", "BLOCKED"):
                 has_blocked = True
 
-            event_summaries.append({
+        event_summaries = [
+            {
                 "event_id": ev.event_id,
                 "request_id": ev.request_id,
                 "timestamp": _utc_iso(ev.timestamp),
@@ -536,8 +550,10 @@ def get_attack_sessions(
                 "severity": ev.severity,
                 "action": ev.action,
                 "risk_score": ev.risk_score if ev.risk_score is not None else 0.0,
-                "kill_chain_stage": stage_name,
-            })
+                "kill_chain_stage": ev.kill_chain_stage or "EXPLOITATION",
+            }
+            for ev in sess_events[-max_session_events:]
+        ]
 
         duration_sec = 0.0
         if row.start_time and row.end_time:

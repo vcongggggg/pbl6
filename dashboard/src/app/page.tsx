@@ -235,9 +235,12 @@ export default function SOCDashboard() {
       showToast("Đã xóa toàn bộ log sự kiện trong cơ sở dữ liệu.", "info");
       setSelectedEvent(null);
       setSessions([]);
-      // S-04: sau khi xóa hết log, về trang 1 (tránh kẹt ở page vượt total).
-      setPage(1);
-      await loadData(true);
+      // S-04: sau khi xóa hết log, về trang 1 (chỉ loadData ngay nếu đang ở trang 1; nếu page > 1, setPage(1) sẽ tự kích useEffect).
+      if (page === 1) {
+        await loadData(true);
+      } else {
+        setPage(1);
+      }
     } catch (err: any) {
       showToast(`Clear logs failed: ${err.message}`, "error");
     } finally {
@@ -400,11 +403,11 @@ export default function SOCDashboard() {
 
             <div className="col-span-12 lg:col-span-4 h-full min-h-0 flex flex-col gap-3 overflow-hidden">
               <div className="flex-1 min-h-0 bg-slate-900/70 border border-slate-800/80 rounded-xl p-3 shadow flex flex-col overflow-hidden">
-                <ThreatTimelineChart data={timeline} compact />
+                <ThreatTimelineChart data={timeline} />
               </div>
 
               <div className="flex-1 min-h-0 bg-slate-900/70 border border-slate-800/80 rounded-xl p-3 shadow flex flex-col overflow-hidden">
-                <AttackDistributionChart data={distribution} compact />
+                <AttackDistributionChart data={distribution} />
               </div>
             </div>
           </div>
@@ -497,7 +500,7 @@ export default function SOCDashboard() {
                             >
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className="text-slate-500">
-                                  {new Date(ev.timestamp).toLocaleTimeString()}
+                                  {ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "--:--"}
                                 </span>
                                 <span className="px-1.5 py-0.5 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 text-[10px]">
                                   {ev.kill_chain_stage}

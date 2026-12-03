@@ -15,7 +15,6 @@ import { Activity } from "lucide-react";
 
 interface ThreatTimelineChartProps {
   data: TimelinePoint[];
-  compact?: boolean;
 }
 
 export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data }) => {

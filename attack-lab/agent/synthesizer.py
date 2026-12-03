@@ -537,6 +537,8 @@ class OpenAPIPayloadSynthesizer:
                 # File upload: multipart — baseline là TÊN file, nội dung file
                 # đi theo case (upload_content), request builder đóng gói
                 # thành files={param: (filename, content, content_type)}.
+                path_param_names = {p.get("name") for p in params if p.get("location") == "path"}
+                has_non_path_params = bool(body_fields or any(p.get("location") != "path" for p in params))
                 if vuln_type == "FILE_UPLOAD":
                     req_type = "multipart"
                     baseline = str(cfg.get("json") or "pbl6_shell.php")
@@ -565,8 +567,17 @@ class OpenAPIPayloadSynthesizer:
                         if bname and bname != primary_param:
                             ex = bf.get("example")
                             extra[bname] = ex if ex is not None else "test"
-                # Check if target is a path parameter (e.g. {order_id})
-                elif "{" in path and "}" in path and any(p.get("location") == "path" for p in params):
+                # Check if target is a path parameter (e.g. {order_id}); do not hijack query/body targets
+                elif (
+                    "{" in path
+                    and "}" in path
+                    and path_param_names
+                    and (
+                        vuln_type == "BOLA_IDOR"
+                        or (primary_param and primary_param in path_param_names)
+                        or not has_non_path_params
+                    )
+                ):
                     req_type = "path"
                     baseline = str(cfg.get("path", "1"))
                     if not primary_param:

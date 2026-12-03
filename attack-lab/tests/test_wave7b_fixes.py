@@ -277,3 +277,128 @@ def test_wave7b_stream_cancel_concurrency2_no_client_closed_error(_stream_env, c
         full = client.get(f"/api/attack/stream?stream_token={tok2}")
     assert full.status_code == 200
     assert "event: done" in full.text
+
+
+def test_synthesizer_path_plus_body_keeps_json_target_and_fills_placeholder() -> None:
+    from agent.synthesizer import OpenAPIPayloadSynthesizer
+    from agent.tools import HttpDispatcher, build_request_parts
+
+    surface = {
+        "endpoints": [
+            {
+                "path": "/api/orders/{order_id}/review",
+                "method": "POST",
+                "parameters": [{"name": "order_id", "location": "path", "param_type": "integer", "required": True}],
+                "request_body": {
+                    "content_type": "application/json",
+                    "fields": [{"name": "comment", "field_type": "string", "required": True}],
+                },
+                "potential_vulnerabilities": [{"vuln_type": "XSS", "target_params": ["comment"]}],
+            }
+        ]
+    }
+    cases = OpenAPIPayloadSynthesizer(attack_surface_source=surface).synthesize_test_cases(campaign="xss")
+    assert cases and cases[0]["request_type"] == "json"
+    assert cases[0]["param_name"] == "comment"
+
+    _, target_url, _, json_data, *_ = build_request_parts(
+        cases[0], "<script>alert(1)</script>", base_url="http://127.0.0.1:8000"
+    )
+    assert target_url == "http://127.0.0.1:8000/api/orders/1/review"
+    assert json_data["comment"] == "<script>alert(1)</script>"
+
+    disp = HttpDispatcher(base_url="http://127.0.0.1:8000", proxy_prefix="api/proxy")
+    try:
+        assert disp.proxy_prefix == "/api/proxy"
+    finally:
+        disp.close()
+
+
+def test_web_ui_confirm_exploitation_sees_reflected_payload_beyond_2kb(_stream_env) -> None:
+    client = TestClient(web_ui.app)
+    tok = client.post(
+        "/api/attack/token",
+        json={"target_url": "http://127.0.0.1:8000", "max_cases": 1, "max_attempts": 1, "strategy": "static"},
+    ).json()["stream_token"]
+
+    case = [{
+        "endpoint": "/api/v1/books/search/",
+        "method": "GET",
+        "family": "XSS",
+        "param_name": "q",
+        "request_type": "query",
+        "baseline_payload": "<script>alert('PBL6_XSS')</script>",
+    }]
+
+    async def _long_html_req(self, method, url, **kw):
+        q = (kw.get("params") or {}).get("q", "")
+        if "clean_baseline_probe" in str(q):
+            return httpx.Response(200, text="<html><body>ok</body></html>", headers={"content-type": "text/html"})
+        body = ("<!-- " + ("pad" * 1000) + " -->") + str(q)
+        return httpx.Response(200, text=body, headers={"content-type": "text/html"})
+
+    with (
+        patch.object(
+            web_ui,
+            "_synthesize_cases",
+            return_value=(
+                {"spec_source": "stub", "endpoints_discovered": 1, "cases_synthesized": 1, "used_fallback": False, "endpoints": []},
+                case,
+            ),
+        ),
+        patch.object(web_ui.httpx.AsyncClient, "request", _long_html_req),
+    ):
+        res = client.get(f"/api/attack/stream?stream_token={tok}")
+    assert res.status_code == 200
+    assert '"verdict": "EXPLOITED"' in res.text
+
+
+def test_crawler_relative_form_and_oob_ignores_unminted() -> None:
+    from agent.crawler import Crawler
+    from agent.oob import OOBCallbackServer
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/admin/users":
+            return httpx.Response(
+                200,
+                text='<form action="edit" method="post"><input name="role" /></form><a href="/missing1">m1</a>',
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404, text="not found")
+
+    c_client = httpx.Client(transport=httpx.MockTransport(handler), timeout=5.0)
+    rep = Crawler(base_url="http://127.0.0.1:8000", client=c_client, max_pages=3, max_depth=1).crawl(
+        start_paths=["/admin/users"]
+    )
+    paths = {ep["path"] for ep in rep.to_dict()["endpoints"]}
+    assert "/admin/edit" in paths
+
+    srv = OOBCallbackServer()
+    srv.start()
+    try:
+        tok = srv.new_token("ssrf")
+        with httpx.Client(timeout=5.0, trust_env=False) as http_c:
+            http_c.get(f"{srv.base_url}/favicon.ico")
+            http_c.get(f"{srv.base_url}/unminted_random_token")
+            for _ in range(srv.MAX_HITS_PER_TOKEN + 5):
+                http_c.get(srv.callback_url(tok))
+        assert set(srv._hits.keys()) == {tok}
+        assert len(srv.hits(tok)) == srv.MAX_HITS_PER_TOKEN
+    finally:
+        srv.stop()
+
+
+def test_runner_closes_oob_server_when_resume_raises(tmp_path: Path) -> None:
+    import runner
+
+    closed: list[bool] = []
+    orig_stop = runner.OOBCallbackServer.stop
+
+    def _spy_stop(self):
+        closed.append(True)
+        return orig_stop(self)
+
+    with patch.object(runner.OOBCallbackServer, "stop", _spy_stop):
+        with pytest.raises(ValueError):
+            runner.run_campaign(oob=True, dry_run=False, resume="missing-run-id", output=tmp_path / "r.json")
+    assert closed, "OOBCallbackServer must stop on early resume ValueError"

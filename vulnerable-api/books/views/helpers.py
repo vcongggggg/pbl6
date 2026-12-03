@@ -49,11 +49,16 @@ User = get_user_model()
 
 
 def _client_actor(request: HttpRequest) -> str:
-    if request.user.is_authenticated:
-        return f"user:{request.user.pk}"
-    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    ip_address = forwarded_for.split(",", 1)[0].strip() if forwarded_for else request.META.get("REMOTE_ADDR", "unknown")
-    return f"ip:{ip_address or 'unknown'}"
+    user = getattr(request, "user", None)
+    if user is not None and user.is_authenticated:
+        return f"user:{user.pk}"
+    remote_addr = request.META.get("REMOTE_ADDR", "unknown") or "unknown"
+    trusted_proxies = getattr(settings, "TRUSTED_PROXY_IPS", ())
+    if remote_addr in trusted_proxies:
+        forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        if forwarded_for:
+            return f"ip:{forwarded_for.split(',', 1)[0].strip() or remote_addr}"
+    return f"ip:{remote_addr}"
 
 
 def _rate_limit_response(

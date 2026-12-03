@@ -68,27 +68,28 @@ def test_resolve_scope_matches_segments_not_substrings() -> None:
     assert limiter.resolve_scope("/api/v1/vulnerable/files/download/") == "files"
 
 
-def test_record_traffic_hashes_without_sanitize_body() -> None:
+def test_record_traffic_hashes_body_sha256() -> None:
+    import hashlib
+
+    raw_body = b'{"password":"secret"}'
     with SessionLocal() as db:
         db.query(RequestLog).delete()
         db.commit()
-        with patch("app.services.traffic.sanitize_body", side_effect=AssertionError("must not call sanitize_body")):
-            entry = TrafficService.record_traffic(
-                db=db,
-                request_id="req-direct-sha",
-                client_ip="127.0.0.1",
-                method="POST",
-                url="http://localhost:8000/api/test",
-                path="/api/test",
-                headers={"content-type": "application/json"},
-                query_params=None,
-                body_bytes=b'{"password":"secret"}',
-                response_status=200,
-                response_time_ms=1.0,
-                response_size=2,
-            )
-            assert entry.body_hash is not None
-            assert len(entry.body_hash) == 64
+        entry = TrafficService.record_traffic(
+            db=db,
+            request_id="req-direct-sha",
+            client_ip="127.0.0.1",
+            method="POST",
+            url="http://localhost:8000/api/test",
+            path="/api/test",
+            headers={"content-type": "application/json"},
+            query_params=None,
+            body_bytes=raw_body,
+            response_status=200,
+            response_time_ms=1.0,
+            response_size=2,
+        )
+        assert entry.body_hash == hashlib.sha256(raw_body).hexdigest()
 
 
 @respx.mock
@@ -214,3 +215,176 @@ def test_ml_detector_np_none_branch_safe() -> None:
         res = det.predict("/books", feature_vector=[0.0] * 26)
     assert res.model_loaded is True
     assert res.attack_type == "BENIGN"
+
+
+def test_rule_engine_large_json_int_array_bounded_and_detects_tail_attack() -> None:
+    import json
+    import time
+
+    from app.security.engine import RuleEngine
+
+    eng = RuleEngine()
+    body = json.dumps({"nums": list(range(10000)), "note": "<script>alert(1)</script>", "is_admin": True}).encode()
+    t0 = time.perf_counter()
+    result = eng.inspect_request("POST", "/api/test", body_bytes=body)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 500.0
+    assert result.is_attack is True
+    rule_ids = {m.rule_id for m in result.matches}
+    assert any(m.attack_type.value == "XSS" for m in result.matches)
+    assert "MASS-001" in rule_ids
+
+
+def test_sqli_006_skips_space_or_dash_non_numeric_operands() -> None:
+    from app.security.models import InspectionLocation
+    from app.security.rules.sqli import UnquotedArithmeticTautologyRule
+
+    rule = UnquotedArithmeticTautologyRule()
+    assert rule.evaluate("q=foo and   =   bar", InspectionLocation.QUERY) is None
+    assert rule.evaluate("q=a and - = -", InspectionLocation.QUERY) is None
+    assert rule.evaluate("id=105 OR 17-7=10", InspectionLocation.QUERY) is not None
+
+
+def test_schema_validator_collapses_double_slashes() -> None:
+    v = SchemaValidator(enforcement_policy="route_tiered")
+    violations = v.validate_request(
+        method="POST",
+        path="/api/v1/vulnerable//users/profile/update/",
+        body_bytes=b'{"role":"user","is_admin":true}',
+        content_type="application/json",
+    )
+    types = {item.violation_type for item in violations}
+    assert "UNDOCUMENTED_ROUTE" not in types
+    assert "ADDITIONAL_PROPERTY_NOT_ALLOWED" in types
+
+
+@respx.mock
+def test_protocol_anomaly_blocks_with_specific_attack_type(client: TestClient) -> None:
+    prev = _set_waf_mode("ACTIVE_BLOCKING")
+    try:
+        with SessionLocal() as db:
+            db.query(SecurityEvent).delete()
+            db.commit()
+
+        deep_query = '{"query":"{a{b{c{d{e{f{g{h{i{id}}}}}}}}}"}'
+        res = client.post(
+            "/api/proxy/graphql",
+            headers={"Content-Type": "application/json"},
+            content=deep_query,
+        )
+        assert res.status_code == 403
+        assert res.json().get("attack_type") == "GRAPHQL_DOS"
+
+        with SessionLocal() as db:
+            ev = db.query(SecurityEvent).order_by(SecurityEvent.id.desc()).first()
+            assert ev is not None
+            assert ev.attack_type == "GRAPHQL_DOS"
+    finally:
+        _restore_waf_mode(prev)
+
+
+def test_dashboard_sessions_caps_events_per_session(client: TestClient) -> None:
+    import datetime
+
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    with SessionLocal() as db:
+        db.query(SecurityEvent).delete()
+        for idx in range(65):
+            db.add(
+                SecurityEvent(
+                    event_id=f"ev-cap-{idx}",
+                    request_id=f"req-cap-{idx}",
+                    session_id="sess_cap_test",
+                    timestamp=now + datetime.timedelta(seconds=idx),
+                    client_ip="10.0.0.99",
+                    attack_type="XSS",
+                    severity="HIGH",
+                    action="BLOCKED",
+                    rule_score=90.0,
+                    risk_score=90.0,
+                    details='{"huge":"' + ("x" * 200) + '"}',
+                    kill_chain_stage="EXPLOITATION",
+                )
+            )
+        db.commit()
+
+    api_key = get_settings().admin_api_key
+    res = client.get("/api/dashboard/sessions", headers={"X-API-Key": api_key})
+    assert res.status_code == 200
+    items = res.json()["items"]
+    assert len(items) == 1
+    assert items[0]["total_events"] == 65
+    assert len(items[0]["events"]) == 50
+    assert items[0]["events"][-1]["event_id"] == "ev-cap-64"
+
+
+@respx.mock
+def test_response_dlp_monitor_only_records_monitor_event(client: TestClient) -> None:
+    prev = _set_waf_mode("MONITOR_ONLY")
+    try:
+        with SessionLocal() as db:
+            db.query(SecurityEvent).delete()
+            db.commit()
+
+        respx.get("http://vulnerable-api:5000/api/v1/books/1").mock(
+            return_value=HttpxResponse(
+                200,
+                json={"id": 1, "secret_key": "AKIA1234567890EXAMPLEKEY1234"},
+            )
+        )
+        res = client.get("/api/proxy/api/v1/books/1")
+        assert res.status_code == 200
+        with SessionLocal() as db:
+            ev = db.query(SecurityEvent).order_by(SecurityEvent.id.desc()).first()
+            assert ev is not None
+            assert ev.action == "MONITOR"
+    finally:
+        _restore_waf_mode(prev)
+
+
+def test_response_dlp_skips_body_over_512kb_cap() -> None:
+    from app.security.response_dlp import ResponseDLPGuard
+
+    guard = ResponseDLPGuard()
+    small = b'{"secret_key":"AKIA1234567890EXAMPLEKEY1234"}'
+    assert guard.inspect_and_redact(small, "application/json", 200).redacted is True
+
+    oversized = b'{"secret_key":"AKIA1234567890EXAMPLEKEY1234","pad":"' + (b"x" * guard.MAX_INSPECT_BYTES) + b'"}'
+    assert len(oversized) > guard.MAX_INSPECT_BYTES
+    res = guard.inspect_and_redact(oversized, "application/json", 200)
+    assert res.has_leak is False
+    assert res.redacted is False
+
+
+def test_persist_background_logs_drops_oldest_and_signals_when_pending_hits_2048() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from app.api import proxy as proxy_mod
+
+    fake_bind = object()
+    bind_key = id(fake_bind)
+    oldest_event = threading.Event()
+    with proxy_mod._QUEUE_LOCK:
+        proxy_mod._PENDING_WRITES[bind_key] = [
+            (fake_bind, None, None, None, oldest_event if i == 0 else threading.Event())
+            for i in range(2048)
+        ]
+
+    try:
+        with (
+            patch.object(proxy_mod, "_ensure_writer_started"),
+            patch.object(proxy_mod, "get_settings", return_value=SimpleNamespace(app_env="production")),
+        ):
+            proxy_mod._persist_background_logs(fake_bind, traffic_kwargs={"request_id": "new-item"})
+
+        assert oldest_event.is_set() is True
+        with proxy_mod._QUEUE_LOCK:
+            queued = proxy_mod._PENDING_WRITES.get(bind_key, [])
+            assert len(queued) == 2048
+            assert queued[-1][3] == {"request_id": "new-item"}
+    finally:
+        with proxy_mod._QUEUE_LOCK:
+            proxy_mod._PENDING_WRITES.pop(bind_key, None)
+            proxy_mod._BIND_CACHE.pop(bind_key, None)
+            proxy_mod._SCHEDULED_BINDS.discard(bind_key)

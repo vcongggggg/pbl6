@@ -494,11 +494,6 @@ def get_bola_detector() -> BOLADetector:
     return _bola_detector
 
 
-def get_response_dlp() -> ResponseDLPGuard:
-    """Dependency injecting the outbound response DLP guard instance."""
-    return _response_dlp
-
-
 def get_proxy_service(
     request: Request,
     settings: Settings = Depends(get_settings),
@@ -982,6 +977,13 @@ async def proxy_endpoint(
 
     # 8. Prepare security event record payload if attacks or elevated risk observed
     has_penalty_violations = any(v.is_penalty for v in schema_violations)
+    protocol_attack_label = (
+        "GRAPHQL_DOS"
+        if api_protocol == ApiProtocol.GRAPHQL
+        else "XXE_INJECTION"
+        if api_protocol == ApiProtocol.SOAP_XML
+        else "PROTOCOL_ANOMALY"
+    ) if extracted_api.is_protocol_anomaly else None
     detection_kwargs: dict[str, Any] | None = None
     dlp_kwargs: dict[str, Any] | None = None
     record_security_event = (
@@ -1000,7 +1002,9 @@ async def proxy_endpoint(
         )
         override_type = None
         if not detection_result or not detection_result.is_attack:
-            if settings.schema_validation_enabled and has_penalty_violations:
+            if protocol_attack_label is not None:
+                override_type = protocol_attack_label
+            elif settings.schema_validation_enabled and has_penalty_violations:
                 override_type = "SCHEMA_VIOLATION"
             elif not ml_is_available:
                 override_type = "ML_UNAVAILABLE"
@@ -1045,6 +1049,8 @@ async def proxy_endpoint(
     if decision.is_blocked:
         if detection_result.attack_families:
             primary_family = detection_result.attack_families[0].value
+        elif protocol_attack_label is not None:
+            primary_family = protocol_attack_label
         elif anomaly_result and anomaly_result.is_anomaly:
             primary_family = "ANOMALY_ZERO_DAY"
         elif ml_result and ml_result.is_attack:

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs
@@ -306,7 +305,6 @@ class SchemaValidator:
             tuple(strict_route_prefixes) if strict_route_prefixes is not None else None
         )
         self.strict_route_prefixes: tuple[str, ...] = self._resolve_strict_prefixes(spec)
-        self._last_fetch: float = time.time() if spec else 0.0
         self._compiled_paths: list[tuple[re.Pattern[str], str, dict[str, Any]]] = []
         self._compile_path_patterns()
 
@@ -316,13 +314,6 @@ class SchemaValidator:
         if spec is None or spec is BUILTIN_TARGET_SPEC:
             return ("/api/v1/vulnerable",)
         return _derive_strict_prefixes(spec)
-
-    def set_spec(self, spec: dict[str, Any]) -> None:
-        """Explicitly sets OpenAPI schema specification and re-compiles paths."""
-        self._spec = spec
-        self.strict_route_prefixes = self._resolve_strict_prefixes(spec)
-        self._last_fetch = time.time()
-        self._compile_path_patterns()
 
     def _compile_path_patterns(self) -> None:
         """Converts OpenAPI paths like '/orders/{order_id}/' to compiled regular expressions."""
@@ -338,7 +329,7 @@ class SchemaValidator:
 
     def _match_path(self, path: str) -> tuple[str, dict[str, Any], dict[str, str]] | None:
         """Finds matching OpenAPI path template and captured path parameters."""
-        clean_path = "/" + path.strip("/")
+        clean_path = re.sub(r"/+", "/", "/" + path.strip("/"))
         # 1. Exact match attempt
         paths = self._spec.get("paths", {})
         if clean_path in paths:
@@ -370,7 +361,7 @@ class SchemaValidator:
 
         violations: list[SchemaViolation] = []
         clean_method = method.lower()
-        normalized_path = "/" + path.strip("/")
+        normalized_path = re.sub(r"/+", "/", "/" + path.strip("/"))
 
         matched = self._match_path(normalized_path)
         if not matched:

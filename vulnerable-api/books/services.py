@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 class ServiceError(Exception):
     pass
 
-def validate_coupon_for_order(coupon_code: str, subtotal: Decimal) -> dict:
+def validate_coupon_for_order(coupon_code: str, subtotal: Decimal, *, lock: bool = False) -> dict:
     """Validate a coupon against subtotal.
     Returns:
         dict: {"status": "ok", "coupon": Coupon, "discount": Decimal, "final_total": Decimal}
@@ -27,7 +27,8 @@ def validate_coupon_for_order(coupon_code: str, subtotal: Decimal) -> dict:
         return {"status": "ok", "coupon": None, "discount": Decimal("0"), "final_total": subtotal}
 
     try:
-        coupon = Coupon.objects.get(code__iexact=coupon_code)
+        qs = Coupon.objects.select_for_update() if lock else Coupon.objects
+        coupon = qs.get(code__iexact=coupon_code)
         if not coupon.is_valid:
             return {"status": "error", "message": "Mã giảm giá đã hết hạn hoặc hết lượt dùng."}
 
@@ -86,7 +87,7 @@ def create_order_from_cart(user, shipping_address: str, note: str, coupon_code: 
             applied_coupon = None
 
             if coupon_code:
-                coupon_res = validate_coupon_for_order(coupon_code, locked_subtotal)
+                coupon_res = validate_coupon_for_order(coupon_code, locked_subtotal, lock=True)
                 if coupon_res["status"] == "ok":
                     applied_coupon = coupon_res["coupon"]
                     discount_amount = coupon_res["discount"]
@@ -123,9 +124,14 @@ def create_order_from_cart(user, shipping_address: str, note: str, coupon_code: 
                 )
                 Book.objects.filter(pk=row["book"].pk).update(stock=F("stock") - row["quantity"])
 
-            # Increment coupon usage
+            # Increment coupon usage atomically while enforcing max_uses
             if applied_coupon:
-                Coupon.objects.filter(pk=applied_coupon.pk).update(used_count=F("used_count") + 1)
+                updated = Coupon.objects.filter(
+                    pk=applied_coupon.pk,
+                    used_count__lt=F("max_uses"),
+                ).update(used_count=F("used_count") + 1)
+                if not updated:
+                    raise ServiceError("Mã giảm giá đã hết lượt dùng.")
 
             logger.info(f"Order created successfully: Order #{order.pk} by User={user.username}, Total={order.total}")
 

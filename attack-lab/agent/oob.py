@@ -34,11 +34,28 @@ from urllib.parse import urlparse
 logger = logging.getLogger("attack_lab.agent.oob")
 
 
+def _register_minted_token(
+    lock: threading.Lock,
+    minted: dict[str, None],
+    hits: dict[str, list[dict[str, Any]]],
+    token: str,
+    max_tokens: int,
+) -> None:
+    """Tracks a minted OOB token with FIFO eviction aligned across hits storage."""
+    with lock:
+        minted[token] = None
+        while len(minted) > max_tokens:
+            evicted = next(iter(minted))
+            minted.pop(evicted, None)
+            hits.pop(evicted, None)
+
+
 class OOBCallbackServer:
     """HTTP server nhỏ ghi lại mọi request chạm vào URL callback có token."""
 
-    # Giới hạn bộ nhớ: chỉ giữ 200 token gần nhất (dict giữ thứ tự chèn).
+    # Giới hạn bộ nhớ: chỉ giữ 200 token gần nhất và tối đa 20 hit/token.
     MAX_TOKENS = 200
+    MAX_HITS_PER_TOKEN = 20
     # Giới hạn đọc body một request: header độc hại không được ép server đọc
     # vô hạn; body lưu trữ vẫn chỉ giữ 500 ký tự đầu (xem _record).
     MAX_BODY_READ = 65536
@@ -49,6 +66,7 @@ class OOBCallbackServer:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._minted_tokens: dict[str, None] = {}
         self._hits: dict[str, list[dict[str, Any]]] = {}
 
     # -- vòng đời ---------------------------------------------------------
@@ -80,9 +98,11 @@ class OOBCallbackServer:
                     "body": body[:500].decode("utf-8", errors="replace"),
                 }
                 with server._lock:
-                    server._hits.setdefault(token, []).append(hit)
-                    while len(server._hits) > server.MAX_TOKENS:
-                        server._hits.pop(next(iter(server._hits)))
+                    if not token or token not in server._minted_tokens:
+                        return
+                    bucket = server._hits.setdefault(token, [])
+                    if len(bucket) < server.MAX_HITS_PER_TOKEN:
+                        bucket.append(hit)
                 logger.info("OOB callback hit: token=%s method=%s", token, self.command)
 
             def do_GET(self) -> None:  # noqa: N802
@@ -132,7 +152,9 @@ class OOBCallbackServer:
         # Nhãn chỉ giữ ký tự an toàn cho URL path: "/" trong nhãn sẽ làm
         # _record tách path sai và hit không bao giờ khớp token.
         safe_label = "".join(ch for ch in label if ch.isalnum() or ch in "-_")
-        return f"{safe_label}-{secrets.token_urlsafe(8)}" if safe_label else secrets.token_urlsafe(12)
+        token = f"{safe_label}-{secrets.token_urlsafe(8)}" if safe_label else secrets.token_urlsafe(12)
+        _register_minted_token(self._lock, self._minted_tokens, self._hits, token, self.MAX_TOKENS)
+        return token
 
     def callback_url(self, token: str) -> str:
         return f"{self.base_url}/{token}"
@@ -182,6 +204,7 @@ class DNSCallbackServer:
     """
 
     MAX_TOKENS = 200
+    MAX_HITS_PER_TOKEN = 20
 
     def __init__(self, host: str = "0.0.0.0", port: int = 53, domain: str = "oob.pbl6.lab") -> None:
         self.host = host
@@ -196,6 +219,7 @@ class DNSCallbackServer:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._minted_tokens: dict[str, None] = {}
         self._hits: dict[str, list[dict[str, Any]]] = {}
 
     def add_domain(self, domain: str) -> None:
@@ -278,9 +302,11 @@ class DNSCallbackServer:
             "client": addr[0],
         }
         with self._lock:
-            self._hits.setdefault(token, []).append(hit)
-            while len(self._hits) > self.MAX_TOKENS:
-                self._hits.pop(next(iter(self._hits)))
+            if token not in self._minted_tokens:
+                return
+            bucket = self._hits.setdefault(token, [])
+            if len(bucket) < self.MAX_HITS_PER_TOKEN:
+                bucket.append(hit)
         logger.info("DNS OOB hit: token=%s qname=%s", token, qname)
         # Chỉ phản hồi DNS khi token hợp lệ thuộc domain đã đăng ký (tránh open UDP responder).
         question = data[12:offset + 4]
@@ -328,7 +354,9 @@ class DNSCallbackServer:
         """Sinh token hex an toàn cho DNS label."""
         safe_label = "".join(ch for ch in label.lower() if ch.isalnum() or ch == "-")
         suffix = secrets.token_hex(6)
-        return f"{safe_label}-{suffix}" if safe_label else suffix
+        token = f"{safe_label}-{suffix}" if safe_label else suffix
+        _register_minted_token(self._lock, self._minted_tokens, self._hits, token, self.MAX_TOKENS)
+        return token
 
     def dns_name(self, token: str, domain: str | None = None) -> str:
         """Tên miền đầy đủ cho token; domain=None dùng domain chính.

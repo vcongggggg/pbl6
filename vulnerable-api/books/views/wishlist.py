@@ -1,5 +1,9 @@
+from django.utils.http import url_has_allowed_host_and_scheme
+
 from .helpers import *
 
+
+@require_POST
 def wishlist_add(request, book_id: int):
     if not request.user.is_authenticated:
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -20,12 +24,17 @@ def wishlist_add(request, book_id: int):
             "wishlist_count": wishlist_count
         })
     messages.success(request, f"Đã thêm '{book.title}' vào danh sách yêu thích.")
-    next_url = request.GET.get("next") or request.META.get("HTTP_REFERER") or "book_detail"
-    if "book_detail" in str(next_url) or not next_url:
-        return redirect("book_detail", pk=book.pk)
-    return redirect(next_url)
+    next_url = request.POST.get("next") or request.GET.get("next") or request.META.get("HTTP_REFERER") or ""
+    if next_url and url_has_allowed_host_and_scheme(
+        next_url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return redirect(next_url)
+    return redirect("book_detail", pk=book.pk)
 
 
+@require_POST
 def wishlist_remove(request, book_id: int):
     if not request.user.is_authenticated:
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":

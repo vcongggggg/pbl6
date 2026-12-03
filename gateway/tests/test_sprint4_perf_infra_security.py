@@ -316,7 +316,7 @@ def test_infra_and_arch_hardening_artifacts():
     assert "USER appuser" in vuln_df and "appuser" in vuln_df
 
     dash_df = (REPO_ROOT / "dashboard" / "Dockerfile").read_text(encoding="utf-8")
-    assert "node:20-alpine" in dash_df and "npm ci" in dash_df
+    assert ("node:20-alpine" in dash_df or "node:22-alpine" in dash_df) and "npm ci" in dash_df
 
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "${WAF_MODE:-ACTIVE_BLOCKING}" in compose

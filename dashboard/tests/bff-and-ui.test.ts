@@ -16,6 +16,13 @@ import SOCDashboard from "@/app/page";
 import { Header } from "@/components/Header";
 import { LiveEventsTable, PayloadEvidenceDrawer } from "@/components/events";
 import { copyTextSafely } from "@/lib/clipboard";
+import {
+  fetchAttackSessions,
+  fetchDashboardEvents,
+  fetchDashboardStats,
+  resetLogsData,
+  toggleWafMode,
+} from "@/services/api";
 import type { SecurityEventItem } from "@/types/dashboard";
 
 const TEST_USER = "pbl6admin";
@@ -497,4 +504,111 @@ test("Wave 7 #12: LiveEventsTable attack-type filter uses gateway enums", async 
   assert.ok(!tableHtml.includes('value="BOLA"'), "stale filter option BOLA must be gone");
   assert.ok(!tableHtml.includes('value="SENSITIVE_DATA_EXPOSURE"'), "stale filter option SENSITIVE_DATA_EXPOSURE must be gone");
   assert.ok(tableHtml.includes("BOLA_IDOR"));
+});
+
+test("PayloadEvidenceDrawer prefers override event.risk_score over weighted_score and BFF enforces 16KB POST cap", async () => {
+  const overrideEvent: SecurityEventItem = {
+    event_id: "evt-override-1",
+    request_id: "req-override-1",
+    timestamp: "2026-12-03T12:00:00Z",
+    client_ip: "192.168.1.50",
+    attack_type: "SQL_INJECTION",
+    severity: "CRITICAL",
+    action: "BLOCKED",
+    risk_score: 95,
+    rule_score: 95,
+    ml_score: 10,
+    anomaly_score: 0,
+    rule_id: "SQLI-001",
+    rule_name: "SQL Injection",
+    location: "QUERY",
+    evidence: "q=' OR 1=1--",
+    details: {
+      breakdown: {
+        rule_score: 95,
+        ml_score: 10,
+        anomaly_score: 0,
+        weighted_score: 41.5,
+      },
+    },
+  };
+  const html = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, {
+      event: overrideEvent,
+      onClose: () => {},
+    })
+  );
+  assert.ok(html.includes("95.0/100"));
+  assert.ok(!html.includes("41.5/100"));
+
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+      BACKEND_URL: "http://127.0.0.1:8000",
+    },
+    async () => {
+      const largeBody = "a".repeat(20_000);
+      const res = await bffRoute.POST(
+        makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/toggle-waf-mode", {
+          method: "POST",
+          headers: {
+            Authorization: BASIC_HEADER,
+            Host: "127.0.0.1:3000",
+            Origin: "http://127.0.0.1:3000",
+          },
+          body: largeBody,
+        }),
+        { params: { path: ["api", "dashboard", "toggle-waf-mode"] } }
+      );
+      assert.equal(res.status, 413);
+    }
+  );
+});
+
+test("Frontend api.ts omits ALL filters, encodes query params, and throws on HTTP error", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string }> = [];
+  try {
+    globalThis.fetch = async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method || "GET" });
+      if (url.includes("/stats")) {
+        return new Response("upstream down", { status: 503 });
+      }
+      if (url.includes("/reset-demo")) {
+        return new Response("err", { status: 500 });
+      }
+      if (url.includes("/toggle-waf-mode")) {
+        return new Response("err", { status: 502 });
+      }
+      return new Response(JSON.stringify({ total: 0, page: 1, limit: 12, items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    await fetchDashboardEvents({
+      page: 2,
+      limit: 12,
+      severity: "ALL",
+      attack_type: "SQL_INJECTION",
+      q: " ' OR 1=1 ",
+    });
+    assert.ok(calls[0].url.startsWith("/api/gateway/api/dashboard/events?"));
+    assert.ok(!calls[0].url.includes("severity="));
+    assert.ok(calls[0].url.includes("attack_type=SQL_INJECTION"));
+    assert.ok(calls[0].url.includes("q=%27+OR+1%3D1"));
+
+    await fetchAttackSessions({ stage: "ALL", client_ip: " 10.0.0.1 " });
+    assert.ok(!calls[1].url.includes("stage="));
+    assert.ok(calls[1].url.includes("client_ip=10.0.0.1"));
+
+    await assert.rejects(() => fetchDashboardStats(), /HTTP 503/);
+    await assert.rejects(() => resetLogsData(), /HTTP 500/);
+    await assert.rejects(() => toggleWafMode(), /HTTP 502/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

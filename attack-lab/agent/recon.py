@@ -782,7 +782,7 @@ class _HTMLSurfaceParser(HTMLParser):
             method = (attr_map.get("method") or "GET").strip().upper()
             if method not in ("GET", "POST"):
                 method = "GET"
-            self._current_form = {"action": attr_map.get("action") or "/", "method": method, "inputs": []}
+            self._current_form = {"action": attr_map.get("action") or "", "method": method, "inputs": []}
         elif t in ("input", "textarea", "select") and self._current_form is not None:
             in_type = attr_map.get("type", "text").lower()
             name = (attr_map.get("name") or "").strip()

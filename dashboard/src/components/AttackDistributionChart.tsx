@@ -7,7 +7,6 @@ import { PieChart as PieIcon } from "lucide-react";
 
 interface AttackDistributionChartProps {
   data: AttackDistributionItem[];
-  compact?: boolean;
 }
 
 export const AttackDistributionChart: React.FC<AttackDistributionChartProps> = ({ data }) => {

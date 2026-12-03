@@ -347,7 +347,7 @@ def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
         "datasets": results,
     }
 
-    summary_path = ARTIFACTS_DIR / "anomaly_eval_summary.json"
+    summary_path = ARTIFACTS_DIR / "anomaly_v1_eval_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(f"Evaluation summary saved to {summary_path}")
 

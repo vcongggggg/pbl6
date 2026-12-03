@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from app.security.models import AttackType, InspectionLocation, RuleMatch, Severity
@@ -102,10 +102,10 @@ class BOLADetector:
         self.enumeration_threshold = enumeration_threshold
         self.max_keys = max_keys
         self._lock = threading.Lock()
-        self._history: OrderedDict[tuple[str, str], deque[tuple[float, str]]] = OrderedDict()
+        self._history: OrderedDict[tuple[str, str], OrderedDict[str, float]] = OrderedDict()
         # Tier-1 IP-level sliding window catches cookie/session rotation bypasses
         # while allowing multiple legitimate users behind the same NAT.
-        self._ip_history: OrderedDict[tuple[str, str], deque[tuple[float, str]]] = OrderedDict()
+        self._ip_history: OrderedDict[tuple[str, str], OrderedDict[str, float]] = OrderedDict()
 
     def reset(self) -> None:
         """Clears in-memory tracking state (used in isolated unit tests)."""
@@ -115,25 +115,31 @@ class BOLADetector:
 
     def _record_window(
         self,
-        store: OrderedDict[tuple[str, str], deque[tuple[float, str]]],
+        store: OrderedDict[tuple[str, str], OrderedDict[str, float]],
         key: tuple[str, str],
         object_id: str,
         now: float,
         cutoff: float,
     ) -> int:
-        dq = store.get(key)
-        if dq is None:
+        bucket = store.get(key)
+        if bucket is None:
             if len(store) >= self.max_keys:
                 store.popitem(last=False)
-            dq = deque()
-            store[key] = dq
+            bucket = OrderedDict()
+            store[key] = bucket
         else:
             store.move_to_end(key)
 
-        while dq and dq[0][0] < cutoff:
-            dq.popleft()
-        dq.append((now, object_id))
-        return len({oid for _, oid in dq})
+        while bucket:
+            first_ts = next(iter(bucket.values()))
+            if first_ts >= cutoff:
+                break
+            bucket.popitem(last=False)
+
+        if object_id in bucket:
+            bucket.move_to_end(object_id)
+        bucket[object_id] = now
+        return len(bucket)
 
     def inspect(
         self,

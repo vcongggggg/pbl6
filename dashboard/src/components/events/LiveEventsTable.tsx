@@ -18,6 +18,16 @@ import {
 import { copyTextSafely } from "@/lib/clipboard";
 import { SecurityEventItem } from "@/types/dashboard";
 
+export function isLanIp(ip: string): boolean {
+  if (!ip) return false;
+  if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+  if (ip.startsWith("172.")) {
+    const second = parseInt(ip.split(".")[1] || "", 10);
+    return !Number.isNaN(second) && second >= 16 && second <= 31;
+  }
+  return false;
+}
+
 interface LiveEventsTableProps {
   events: SecurityEventItem[];
   totalEvents: number;
@@ -113,19 +123,6 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
       default:
         return "text-purple-400 bg-purple-950/60 border-purple-800/60";
     }
-  };
-
-  const isLanAttacker = (ip: string) => {
-    if (!ip) return false;
-    if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
-    if (ip.startsWith("172.")) {
-      const octets = ip.split(".");
-      if (octets.length >= 2) {
-        const second = parseInt(octets[1], 10);
-        return !Number.isNaN(second) && second >= 16 && second <= 31;
-      }
-    }
-    return false;
   };
 
   const exportToJson = () => {
@@ -272,7 +269,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                 const timeStr = ev.timestamp
                   ? new Date(ev.timestamp).toLocaleTimeString()
                   : "--:--:--";
-                const isLan = isLanAttacker(ev.client_ip);
+                const isLan = isLanIp(ev.client_ip);
 
                 return (
                   <tr

@@ -533,13 +533,17 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
             stderr=subprocess.STDOUT,
         )
         # Wait upstream
+        upstream_ready = False
         for _ in range(40):
             try:
                 with urllib.request.urlopen("http://127.0.0.1:5055/ping", timeout=1.0) as r:
                     if r.status == 200:
+                        upstream_ready = True
                         break
             except Exception:
                 time.sleep(0.2)
+        if not upstream_ready:
+            raise RuntimeError("FastAPI stub upstream failed to start on 127.0.0.1:5055")
 
         env_gw = os.environ.copy()
         # Wave 7A #6: ephemeral admin key + debug headers so x-waf-* telemetry
@@ -565,13 +569,17 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
             stdout=gw_log,
             stderr=subprocess.STDOUT,
         )
+        gateway_ready = False
         for _ in range(50):
             try:
                 with urllib.request.urlopen("http://127.0.0.1:8055/health", timeout=1.0) as r:
                     if r.status == 200:
+                        gateway_ready = True
                         break
             except Exception:
                 time.sleep(0.25)
+        if not gateway_ready:
+            raise RuntimeError("Gateway uvicorn subprocess failed to pass /health on 127.0.0.1:8055")
 
         df_csic = pd.read_csv(ROOT_DIR / "data" / "benchmarks" / "csic2010" / "csic_2010_benchmark.csv")
         e2e_latencies: list[float] = []
@@ -686,16 +694,19 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
         print("  SLA Conclusion:", out["sla_evaluation"]["conclusion"])
         return out
     finally:
+        import shutil
+
         for proc in (p_gw, p_up):
-            if proc is not None:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
         up_log.close()
         gw_log.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ============================================================================

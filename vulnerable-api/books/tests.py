@@ -1196,7 +1196,7 @@ class EnterpriseCVUpgradeTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-        # POST adding on top of an existing cart quantity beyond stock
+        # POST add on top of an existing cart quantity beyond stock
         session = self.client.session
         session["cart"] = {str(self.book.pk): self.book.stock}
         session.save()
@@ -1224,3 +1224,83 @@ class EnterpriseCVUpgradeTests(TestCase):
             content_type="application/json"
         )
         self.assertEqual(response.status_code, 400)
+
+
+class StorefrontSecurityHardeningTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="secuser", password="secret-pass-123")
+        self.cat = Category.objects.create(name="SecCat")
+        self.book = Book.objects.create(title="Sec Book", author="Auth", category=self.cat, price=100, stock=5)
+
+    def test_wishlist_add_rejects_get_and_external_open_redirect(self):
+        self.client.force_login(self.user)
+        get_res = self.client.get(reverse("wishlist_add", args=[self.book.pk]) + "?next=https://evil.example")
+        self.assertEqual(get_res.status_code, 405)
+
+        post_res = self.client.post(
+            reverse("wishlist_add", args=[self.book.pk]) + "?next=https://evil.example",
+        )
+        self.assertEqual(post_res.status_code, 302)
+        self.assertEqual(post_res["Location"], reverse("book_detail", args=[self.book.pk]))
+
+    def test_client_actor_ignores_spoofed_xff_unless_trusted_proxy(self):
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from books.views.helpers import _client_actor
+
+        rf = RequestFactory()
+        req = rf.get("/", HTTP_X_FORWARDED_FOR="1.2.3.4", REMOTE_ADDR="10.10.10.10")
+        req.user = AnonymousUser()
+        self.assertEqual(_client_actor(req), "ip:10.10.10.10")
+
+        with override_settings(TRUSTED_PROXY_IPS=("10.10.10.10",)):
+            self.assertEqual(_client_actor(req), "ip:1.2.3.4")
+
+    def test_coupon_cannot_exceed_max_uses_and_popular_cache_invalidates(self):
+        from decimal import Decimal
+        from books.services import ServiceError, create_order_from_cart
+
+        coupon = Coupon.objects.create(
+            code="ONCE",
+            discount_type="fixed",
+            discount_value=Decimal("10"),
+            max_uses=1,
+            used_count=0,
+            valid_to=timezone.now() + timedelta(days=1),
+        )
+        items = [{"book": self.book, "quantity": 1}]
+        create_order_from_cart(self.user, "Addr", "", "ONCE", "cod", items, idempotency_key="k1")
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+
+        with self.assertRaises(ServiceError):
+            Coupon.objects.filter(pk=coupon.pk).update(used_count=1)
+            # Simulate second concurrent order that already held stale coupon object
+            with patch("books.services.validate_coupon_for_order", return_value={"status": "ok", "coupon": coupon, "discount": Decimal("10"), "final_total": Decimal("90")}):
+                create_order_from_cart(self.user, "Addr", "", "ONCE", "cod", items, idempotency_key="k2")
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+
+        cache.set("popular_books_with_covers_8", ["stale"], 3600)
+        self.book.title = "Sec Book Updated"
+        self.book.save()
+        self.assertIsNone(cache.get("popular_books_with_covers_8"))
+
+    def test_non_integer_vnp_txnref_and_category_do_not_500(self):
+        self.client.force_login(self.user)
+        vnp_res = self.client.get(reverse("vnpay_return"), {"vnp_TxnRef": "not-an-int"})
+        self.assertEqual(vnp_res.status_code, 302)
+
+        staff = User.objects.create_user(username="staff1", password="p", is_staff=True, is_superuser=True)
+        self.client.force_login(staff)
+        dash_res = self.client.get(reverse("dashboard_books"), {"category": "abc"})
+        self.assertEqual(dash_res.status_code, 200)
+
+    def test_update_cart_clamps_quantity_to_stock(self):
+        session = self.client.session
+        key = f"{self.book.pk}_physical"
+        session["cart"] = {key: 1}
+        session.save()
+        res = self.client.post(reverse("update_cart"), {f"qty_{key}": str(self.book.stock + 50)})
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(self.client.session["cart"][key], self.book.stock)

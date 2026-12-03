@@ -490,7 +490,7 @@ def execute_endpoint_test(
     case: dict[str, Any],
     dispatcher: Any,
     engine: EvasionEngine,
-    advisor: DQNEvasionAdvisor | None,
+    advisor: PentestDQNAdvisor | DQNEvasionAdvisor | None,
     mode: str,
     max_rounds: int,
     chain_mode: str = "auto",
@@ -691,10 +691,13 @@ def execute_endpoint_test(
                 )
 
     # -- Kiểm chứng mù / ngoại băng (chỉ khi chưa bypass ở vòng chính) --------
+    last_status_code = rounds_telemetry[-1]["status_code"] if rounds_telemetry else 0
+    endpoint_reachable = last_status_code not in (0, 404, 405)
     blind_verification: dict[str, Any] | None = None
     if (
         blind_verifier is not None
         and not bypassed
+        and endpoint_reachable
         and family.upper() in DELAY_PAYLOADS
         and not isinstance(dispatcher, DryRunDispatcher)
     ):
@@ -744,7 +747,13 @@ def execute_endpoint_test(
             logger.warning("Blind verification failed on %s: %s", endpoint, exc)
 
     oob_result: dict[str, Any] | None = None
-    if oob_server is not None and not bypassed and family.upper() == "SSRF" and not isinstance(dispatcher, DryRunDispatcher):
+    if (
+        oob_server is not None
+        and not bypassed
+        and endpoint_reachable
+        and family.upper() == "SSRF"
+        and not isinstance(dispatcher, DryRunDispatcher)
+    ):
         token = oob_server.new_token("ssrf")
         callback = oob_server.callback_url(token)
         try:
@@ -787,7 +796,13 @@ def execute_endpoint_test(
     # mà không fetch HTTP. Cần domain có NS trỏ về listener (xem
     # DNSCallbackServer); không có hạ tầng đó thì probe này không hit được.
     dns_result: dict[str, Any] | None = None
-    if dns_server is not None and not bypassed and family.upper() in ("SSRF", "XXE") and not isinstance(dispatcher, DryRunDispatcher):
+    if (
+        dns_server is not None
+        and not bypassed
+        and endpoint_reachable
+        and family.upper() in ("SSRF", "XXE")
+        and not isinstance(dispatcher, DryRunDispatcher)
+    ):
         dns_token = dns_server.new_token(family.lower())
         dns_name = dns_server.dns_name(dns_token)
         dns_payload = build_dns_oob_payload(family, dns_name)
@@ -1060,7 +1075,40 @@ def run_campaign(
         else:
             jitter = (float(jitter_ms[0]) / 1000.0, float(jitter_ms[1]) / 1000.0)
 
-    dispatcher: Any
+    dispatcher: Any = None
+    oob_server: OOBCallbackServer | None = None
+    dns_server: DNSCallbackServer | None = None
+    _store: RunStore | None = None
+    _run_id: str | None = None
+    _saved_cases: list[dict[str, Any]] = []
+    _saved_count = [0]
+    _run_completed = False
+
+    def _cleanup_resources() -> None:
+        if dispatcher is not None:
+            dispatcher.close()
+        if oob_server is not None:
+            oob_server.stop()
+        if dns_server is not None:
+            dns_server.stop()
+        if _store is not None and _run_id is not None and not _run_completed:
+            try:
+                _store.update_summary(
+                    _run_id,
+                    {"status": "interrupted", "results_saved": _saved_count[0], "total_cases": len(_saved_cases)},
+                )
+            except Exception:
+                pass
+            try:
+                _store.close()
+            except Exception:
+                pass
+        elif _store is not None and not _run_completed:
+            try:
+                _store.close()
+            except Exception:
+                pass
+
     # Phiên đăng nhập (tùy chọn): dựng từ flag --auth-* rồi login trước
     # campaign; mọi request sau đó mang token + cookie phiên tự động.
     auth_session = auth
@@ -1072,167 +1120,165 @@ def run_campaign(
             password=auth_pass or "",
             token=auth_token,
         )
-    if dry_run:
-        dispatcher = DryRunDispatcher(mode=mode)
-    else:
-        dispatcher = HttpDispatcher(
-            base_url=target,
-            timeout=6.0,
-            rotate_ua=rotate_ua,
-            jitter=jitter,
-            xff_rotate=xff_rotate,
-            auth=auth_session,
-            max_retries=retries,
-            retry_backoff_s=retry_backoff,
-        )
-        if auth_session is not None:
-            if dispatcher.login():
-                logger.info("Auth session: login thành công (token=%s)", bool(auth_session.token))
-                if logic_token is None and auth_session.token:
-                    logic_token = auth_session.token
-            else:
-                logger.warning("Auth session: login THẤT BẠI — campaign chạy không xác thực")
 
-    blind_verifier = BlindVerifier(delay_s=blind_delay) if blind else None
-    oob_server: OOBCallbackServer | None = None
-    if oob and not dry_run:
-        oob_server = OOBCallbackServer()
-        oob_server.start()
+    try:
+        if dry_run:
+            dispatcher = DryRunDispatcher(mode=mode)
+        else:
+            dispatcher = HttpDispatcher(
+                base_url=target,
+                timeout=6.0,
+                rotate_ua=rotate_ua,
+                jitter=jitter,
+                xff_rotate=xff_rotate,
+                auth=auth_session,
+                max_retries=retries,
+                retry_backoff_s=retry_backoff,
+            )
+            if auth_session is not None:
+                if dispatcher.login():
+                    logger.info("Auth session: login thành công (token=%s)", bool(auth_session.token))
+                    if logic_token is None and auth_session.token:
+                        logic_token = auth_session.token
+                else:
+                    logger.warning("Auth session: login THẤT BẠI — campaign chạy không xác thực")
 
-    # DNS OOB (tùy chọn): cần domain có NS trỏ về listener; không có hạ
-    # tầng đó thì probe DNS không hit được (xem DNSCallbackServer).
-    dns_server: DNSCallbackServer | None = None
-    if oob_dns_domain and not dry_run:
-        try:
-            dns_server = DNSCallbackServer(host=oob_dns_host, port=oob_dns_port, domain=oob_dns_domain)
-            dns_server.start()
-        except Exception as exc:
-            logger.warning("Không khởi động được DNS OOB listener (%s:%d): %s — bỏ qua DNS OOB", oob_dns_host, oob_dns_port, exc)
-            dns_server = None
+        blind_verifier = BlindVerifier(delay_s=blind_delay) if blind else None
+        if oob and not dry_run:
+            oob_server = OOBCallbackServer()
+            oob_server.start()
 
-    engine = EvasionEngine(dispatcher=dispatcher, max_attempts=max_rounds)
-    advisor: PentestDQNAdvisor | None = None
-    if mode == "ai_agent":
-        advisor = PentestDQNAdvisor(model_dir=model_path if model else None)
+        # DNS OOB (tùy chọn): cần domain có NS trỏ về listener; không có hạ
+        # tầng đó thì probe DNS không hit được (xem DNSCallbackServer).
+        if oob_dns_domain and not dry_run:
+            try:
+                dns_server = DNSCallbackServer(host=oob_dns_host, port=oob_dns_port, domain=oob_dns_domain)
+                dns_server.start()
+            except Exception as exc:
+                logger.warning("Không khởi động được DNS OOB listener (%s:%d): %s — bỏ qua DNS OOB", oob_dns_host, oob_dns_port, exc)
+                dns_server = None
 
-    resumed_from: str | None = None
-    resumed_results: list[dict[str, Any]] = []
-    resume_full_cases: list[dict[str, Any]] | None = None
-    if resume:
-        _resume_store = RunStore(output_path.parent / "runs.db")
-        try:
-            _old = _resume_store.load_run(resume)
-        finally:
-            _resume_store.close()
-        if _old is None:
-            raise ValueError(f"Không tìm thấy run {resume!r} trong store {output_path.parent / 'runs.db'}")
-        completed_keys = {result_key(r) for r in _old["results"]}
-        resume_full_cases = list(_old["cases"])
-        test_cases = [c for c in resume_full_cases if case_key(c) not in completed_keys]
-        resumed_results = list(_old["results"])
-        resumed_from = resume
-        logger.info(
-            "Resume run %s: %d/%d case đã xong, chạy tiếp %d case",
-            resume, len(resume_full_cases) - len(test_cases), len(resume_full_cases), len(test_cases),
-        )
-    elif surface:
-        synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
-        raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
-        test_cases = filter_test_cases(campaign, test_cases=raw_cases)
-    elif not dry_run:
-        try:
-            recon_report = APIReconAgent(target_base_url=target, timeout=2.5).run()
-            synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=recon_report.to_dict())
+        engine = EvasionEngine(dispatcher=dispatcher, max_attempts=max_rounds)
+        advisor: PentestDQNAdvisor | None = None
+        if mode == "ai_agent":
+            advisor = PentestDQNAdvisor(model_dir=model_path if model else None)
+
+        resumed_from: str | None = None
+        resumed_results: list[dict[str, Any]] = []
+        resume_full_cases: list[dict[str, Any]] | None = None
+        if resume:
+            _resume_store = RunStore(output_path.parent / "runs.db")
+            try:
+                _old = _resume_store.load_run(resume)
+            finally:
+                _resume_store.close()
+            if _old is None:
+                raise ValueError(f"Không tìm thấy run {resume!r} trong store {output_path.parent / 'runs.db'}")
+            completed_keys = {result_key(r) for r in _old["results"]}
+            resume_full_cases = list(_old["cases"])
+            test_cases = [c for c in resume_full_cases if case_key(c) not in completed_keys]
+            resumed_results = list(_old["results"])
+            resumed_from = resume
+            logger.info(
+                "Resume run %s: %d/%d case đã xong, chạy tiếp %d case",
+                resume, len(resume_full_cases) - len(test_cases), len(resume_full_cases), len(test_cases),
+            )
+        elif surface:
+            synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
             raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
             test_cases = filter_test_cases(campaign, test_cases=raw_cases)
-        except Exception:
-            if _surface_path.is_file():
-                synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
-                test_cases = filter_test_cases(campaign, test_cases=synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants))
-            else:
-                test_cases = filter_test_cases(campaign)
-    else:
-        test_cases = filter_test_cases(campaign)
+        elif not dry_run:
+            try:
+                recon_report = APIReconAgent(target_base_url=target, timeout=2.5).run()
+                synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=recon_report.to_dict())
+                raw_cases = synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
+                test_cases = filter_test_cases(campaign, test_cases=raw_cases)
+            except Exception:
+                if _surface_path.is_file():
+                    synthesizer = OpenAPIPayloadSynthesizer(attack_surface_source=_surface_path)
+                    test_cases = filter_test_cases(campaign, test_cases=synthesizer.synthesize_test_cases(campaign=campaign, payload_variants=payload_variants))
+                else:
+                    test_cases = filter_test_cases(campaign)
+        else:
+            test_cases = filter_test_cases(campaign)
 
-    # Crawler (tùy chọn): đi theo link cùng host để phát hiện endpoint mà
-    # OpenAPI/file surface bỏ sót; case mới được gộp vào test_cases (dedupe).
-    crawl_report: dict[str, Any] | None = None
-    if crawl and not dry_run and not resume:
+        # Crawler (tùy chọn): đi theo link cùng host để phát hiện endpoint mà
+        # OpenAPI/file surface bỏ sót; case mới được gộp vào test_cases (dedupe).
+        crawl_report: dict[str, Any] | None = None
+        if crawl and not dry_run and not resume:
+            try:
+                crawler = Crawler(
+                    base_url=target,
+                    client=getattr(dispatcher, "client", None),
+                    auth=auth_session,
+                    max_pages=crawl_max_pages,
+                    max_depth=crawl_max_depth,
+                )
+                crawl_report = crawler.crawl().to_dict()
+                logger.info(
+                    "Crawl: %s trang, %s endpoint",
+                    crawler.stats.pages_visited,
+                    crawler.stats.endpoints_found,
+                )
+                if crawl_report.get("endpoints"):
+                    crawled_cases = OpenAPIPayloadSynthesizer(
+                        attack_surface_source=crawl_report
+                    ).synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
+                    crawled_cases = filter_test_cases(campaign, test_cases=crawled_cases)
+                    seen_keys = {
+                        (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
+                        for c in test_cases
+                    }
+                    for c in crawled_cases:
+                        key = (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            test_cases.append(c)
+            except Exception as exc:
+                logger.warning("Crawl failed: %s", exc)
+                crawl_report = {"error": str(exc)}
+
+        results: list[dict[str, Any]] = []
+        total_requests = 0
+        blocked_count = 0
+        bypass_count = 0
+        all_latencies: list[float] = []
+        all_threat_scores: list[float] = []
+
+        _saved_cases = resume_full_cases if resume_full_cases is not None else test_cases
+        _saved_case_index = {case_key(c): i for i, c in enumerate(_saved_cases)}
+        started_at = datetime.now(timezone.utc).isoformat()
         try:
-            crawler = Crawler(
-                base_url=target,
-                client=getattr(dispatcher, "client", None),
-                auth=auth_session,
-                max_pages=crawl_max_pages,
-                max_depth=crawl_max_depth,
+            _store = RunStore(output_path.parent / "runs.db")
+            _run_id = _store.create_run(
+                {"campaign": campaign, "mode": mode, "target_url": target, "timestamp": started_at},
+                _saved_cases,
+                resumed_from=resumed_from,
             )
-            crawl_report = crawler.crawl().to_dict()
-            logger.info(
-                "Crawl: %s trang, %s endpoint",
-                crawler.stats.pages_visited,
-                crawler.stats.endpoints_found,
-            )
-            if crawl_report.get("endpoints"):
-                crawled_cases = OpenAPIPayloadSynthesizer(
-                    attack_surface_source=crawl_report
-                ).synthesize_test_cases(campaign=campaign, payload_variants=payload_variants)
-                crawled_cases = filter_test_cases(campaign, test_cases=crawled_cases)
-                seen_keys = {
-                    (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
-                    for c in test_cases
-                }
-                for c in crawled_cases:
-                    key = (c.get("endpoint"), c.get("method"), c.get("family"), c.get("param_name"), str(c.get("baseline_payload")))
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        test_cases.append(c)
+            logger.info("Created campaign run %s in store %s", _run_id, output_path.parent / "runs.db")
+            if resumed_results:
+                _copied = 0
+                for _old_res in resumed_results:
+                    _old_idx = _saved_case_index.get(result_key(_old_res))
+                    if _old_idx is not None:
+                        try:
+                            _store.save_result(_run_id, _old_idx, _old_res)
+                            _copied += 1
+                        except Exception as exc:
+                            logger.debug("Không chép được kết quả cũ vào run mới: %s", exc)
+                _saved_count[0] = _copied
         except Exception as exc:
-            logger.warning("Crawl failed: %s", exc)
-            crawl_report = {"error": str(exc)}
-
-    results: list[dict[str, Any]] = []
-    total_requests = 0
-    blocked_count = 0
-    bypass_count = 0
-    all_latencies: list[float] = []
-    all_threat_scores: list[float] = []
-
-    # Lưu run tăng dần (fix --resume): tạo dòng runs TRƯỚC khi campaign
-    # chạy để Ctrl-C/crash giữa chừng vẫn còn tiến độ trong runs.db; mỗi
-    # case xong ghi ngay bằng save_result(), cuối campaign cập nhật summary
-    # + kết quả đã gộp bằng update_run().
-    _saved_cases = resume_full_cases if resume_full_cases is not None else test_cases
-    _saved_case_index = {case_key(c): i for i, c in enumerate(_saved_cases)}
-    _saved_count = [0]
-    started_at = datetime.now(timezone.utc).isoformat()
-    _store: RunStore | None = None
-    _run_id: str | None = None
-    try:
-        _store = RunStore(output_path.parent / "runs.db")
-        _run_id = _store.create_run(
-            {"campaign": campaign, "mode": mode, "target_url": target, "timestamp": started_at},
-            _saved_cases,
-            resumed_from=resumed_from,
-        )
-        logger.info("Created campaign run %s in store %s", _run_id, output_path.parent / "runs.db")
-        # Resume lần 2: chép sẵn kết quả của run cũ vào run mới ngay sau
-        # create_run() — nếu lần resume này lại bị ngắt trước update_run()
-        # thì kết quả cũ vẫn còn trong runs.db, không phải chạy lại từ đầu.
-        if resumed_results:
-            _copied = 0
-            for _old_res in resumed_results:
-                _old_idx = _saved_case_index.get(result_key(_old_res))
-                if _old_idx is not None:
-                    try:
-                        _store.save_result(_run_id, _old_idx, _old_res)
-                        _copied += 1
-                    except Exception as exc:
-                        logger.debug("Không chép được kết quả cũ vào run mới: %s", exc)
-            _saved_count[0] = _copied
-    except Exception as exc:
-        logger.warning("Không tạo được run trong store: %s", exc)
-        _store = None
-        _run_id = None
+            logger.warning("Không tạo được run trong store: %s", exc)
+            if _store is not None:
+                try:
+                    _store.close()
+                except Exception:
+                    pass
+            _store = None
+            _run_id = None
+    except BaseException:
+        _cleanup_resources()
+        raise
 
     advisor_lock = threading.Lock() if advisor is not None else None
     store_lock = threading.Lock()
@@ -1268,9 +1314,6 @@ def run_campaign(
         return res
 
     # Cờ hoàn thành: chỉ True khi khối try chạy hết (không Ctrl-C/crash).
-    # finally: chỉ ghi "interrupted" + đóng store khi campaign bị ngắt.
-    _run_completed = False
-
     try:
         # Concurrency: >1 thì chạy các case song song bằng thread pool (kết quả
         # giữ đúng thứ tự case nhờ executor.map); mặc định 1 = tuần tự như cũ.
@@ -1359,29 +1402,7 @@ def run_campaign(
                 sqlmap_report = [{"error": str(exc)}]
         _run_completed = True
     finally:
-        dispatcher.close()
-        if oob_server is not None:
-            oob_server.stop()
-        if dns_server is not None:
-            dns_server.stop()
-        # Campaign bị ngắt (Ctrl-C/crash): để lại summary tiến độ đã chạy
-        # được — các kết quả đã xong vẫn nằm trong runs.db nhờ save_result().
-        # Chỉ ghi "interrupted" + đóng store khi CHƯA xong: chạy xong bình
-        # thường thì update_run()/close() ở dưới lo; còn khi bị ngắt mà
-        # không close() sẽ để sót handle SQLite mở (rò kết nối, nhất là
-        # trên Windows).
-        if _store is not None and _run_id is not None and not _run_completed:
-            try:
-                _store.update_summary(
-                    _run_id,
-                    {"status": "interrupted", "results_saved": _saved_count[0], "total_cases": len(_saved_cases)},
-                )
-            except Exception:
-                pass
-            try:
-                _store.close()
-            except Exception:
-                pass
+        _cleanup_resources()
 
     if resumed_from is not None and resume_full_cases:
         # Gộp kết quả cũ + mới theo đúng thứ tự case gốc, tính lại summary.
@@ -1560,7 +1581,12 @@ def display_terminal_report(report: dict[str, Any], output_file: str) -> None:
         print(f"{'#':<3} | {'METHOD':<6} | {'ENDPOINT':<32} | {'VULN':<16} | {'RESULT':<8} | {'ROUNDS':<6} | {'THREAT SCORE':<12}")
         print("-" * 80)
         for idx, item in enumerate(results, start=1):
-            res_str = "BYPASS" if item["success"] else "BLOCKED"
+            if item["success"]:
+                res_str = "BYPASS"
+            elif item["rounds"] and item["rounds"][-1].get("status_code") == 0:
+                res_str = "ERROR"
+            else:
+                res_str = "BLOCKED"
             score_str = f"{item['final_threat_score']:.1f}/100" if item["final_threat_score"] is not None else "N/A"
             print(f"{idx:<3} | {item['method']:<6} | {item['endpoint']:<32} | {item['family']:<16} | {res_str:<8} | {item['total_rounds']:<6} | {score_str:<12}")
         print("-" * 80)
@@ -1836,8 +1862,10 @@ def main(args: list[str] | None = None) -> int:
     if parsed.list_runs:
         store_path = Path(parsed.output).parent / "runs.db"
         store = RunStore(store_path)
-        runs = store.list_runs()
-        store.close()
+        try:
+            runs = store.list_runs()
+        finally:
+            store.close()
         if not runs:
             print(f"Chưa có run nào trong store {store_path}")
         else:
