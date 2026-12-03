@@ -1,97 +1,55 @@
 # Giao Kèo Tích Hợp ML (ML Integration Contract)
 
-Tài liệu này xác định giao diện (Interface Contract) kết nối giữa **FastAPI WAF Gateway** và **ML Engine**. Đây là đặc tả chuẩn để đảm bảo sự đồng bộ giữa đội ngũ Backend và đội ngũ ML/Data.
+Tài liệu này mô tả giao diện kỹ thuật thống nhất giữa **FastAPI WAF Gateway** (`gateway/`) và **ML Engine** (`ml-engine/`), đảm bảo đồng nhất 100% đặc trưng giữa huấn luyện và phục vụ thực tế (Zero Training-Serving Skew).
 
 ---
 
-## 1. Đầu Vào Phân Tích (Input Representation)
+## 1. Pipeline Trích Xuất Đặc Trưng Hợp Nhất 26 Chiều (Unified 26-D Feature Extractor)
 
-Module trích xuất đặc trưng (`features.py`) sẽ chuẩn hóa mỗi HTTP request thành một vector số học gồm 2 nhóm chính:
+Module dùng chung duy nhất đặt tại `ml-engine/features/extractor.py` (`extract_26_from_http`), kết hợp `ml-engine/features/canonicalizer.py`:
 
-### A. Payload & Content Features (17 đặc trưng)
-```json
-{
-  "length": 45,
-  "entropy": 4.12,
-  "count_single_quote": 2,
-  "count_double_quote": 0,
-  "count_less_than": 0,
-  "count_greater_than": 0,
-  "count_semicolon": 1,
-  "count_hyphen": 2,
-  "count_slash": 0,
-  "count_backslash": 0,
-  "count_parenthesis": 0,
-  "special_char_ratio": 0.11,
-  "sql_keyword_count": 2,
-  "xss_keyword_count": 0,
-  "sqli_regex_matches": 1,
-  "xss_regex_matches": 0,
-  "path_traversal_matches": 0
-}
-```
-
-### B. Behavior & Context Features (Time-window Tracking)
-```json
-{
-  "requests_per_ip_window": 12,
-  "unique_endpoints_per_ip": 3,
-  "failed_requests_per_ip": 0,
-  "request_rate": 1.2,
-  "response_time_ms": 14.5
-}
-```
+* **Đặc trưng mã hóa thô (`encoding_layer_depth`):** Tính trực tiếp trên chuỗi HTTP gốc (`path`, `query_params`, `body`) **trước** chuẩn hóa để bảo toàn tín hiệu obfuscation đa tầng (Double URL encoding, HTML entities). Lưu ý: Cả huấn luyện trên CSV và phục vụ tại `MLDetector.predict_http` đều không trộn header vào chuỗi thô để giữ sai lệch đặc trưng `0/26`.
+* **25 đặc trưng còn lại:** Tính trên chuỗi chuẩn hóa canonical (`canonicalize_payload`), gồm 3 nhóm:
+  1. **Payload Morphology (`payload.py`):** Độ dài, Shannon entropy, số lần xuất hiện dấu nháy đơn `'`, nháy kép `"`, `<`, `>`, `;`, `--`, `/`, `\`, ngoặc `()`, ký tự chữ số, tỷ lệ ký tự đặc biệt.
+  2. **Keyword & Pattern Frequencies (`keywords.py`):** Tần suất từ khóa và mẫu biểu thức cho SQLi, XSS, Path Traversal, Command Injection.
+  3. **HTTP Context & Protocol Cues (`extractor.py`):** Độ sâu cấu trúc request và mật độ bất thường của ngữ cảnh HTTP.
 
 ---
 
-## 2. Đầu Ra Phân Loại Có Giám Sát (Supervised ML Output)
+## 2. Hai Trụ Cột Mô Hình Zero-Pickle & Kiểm Chứng Toàn Vẹn SHA-256
 
-Mô hình **Random Forest Classifier** sẽ nhận vector đặc trưng và trả về kết quả định dạng:
+Toàn bộ artifact được nạp qua `gateway/app/security/integrity.py` với kiểm chứng hash **SHA-256 fail-closed** trước khi giải mã (từ chối định dạng pickle/joblib để triệt tiêu lỗ hổng CWE-502):
 
-```json
-{
-  "detected": true,
-  "attack_type": "SQLI",
-  "confidence": 0.96,
-  "probabilities": {
-    "BENIGN": 0.04,
-    "SQLI": 0.96,
-    "XSS": 0.00,
-    "PATH_TRAVERSAL": 0.00,
-    "COMMAND_INJECTION": 0.00,
-    "BRUTE_FORCE": 0.00,
-    "API_ABUSE": 0.00
-  },
-  "top_features": [
-    {"feature": "sqli_regex_matches", "value": 1, "importance": 0.35},
-    {"feature": "sql_keyword_count", "value": 2, "importance": 0.28}
-  ]
-}
-```
+1. **Supervised Classifier — Cost-Sensitive XGBoost (`xgb_v2.ubj` + `xgb_v2_metadata.json`):**
+   * Chuyển đổi cây quyết định sang **bảng tra NumPy (LUT) không rẽ nhánh**, nạp thẳng từ UBJSON.
+   * Với JSON/Form request nhiều trường, áp dụng **Per-Parameter Max-Pooling** để tránh pha loãng tín hiệu tấn công nằm trong một tham số con.
+   * Trả về nhãn đa lớp (`BENIGN`, `SQLI`, `XSS`, `PATH_TRAVERSAL`, `CMD_INJECTION`, ...), độ tin cậy và điểm `ml_score` trên thang `0.0 – 100.0`.
+2. **Anomaly Detector — Calibrated Isolation Forest (`iforest_v2.npz` + `iforest_v2_metadata.json`):**
+   * Lưu dưới dạng mảng cây NumPy thuần (`np.load(..., allow_pickle=False)`).
+   * Điểm bất thường thô được hiệu chuẩn theo phân vị thực nghiệm (`p_low`, `p_high`) sang thang chuẩn hóa `anomaly_score` từ `0.0 – 100.0` phục vụ phát hiện tấn công Zero-Day (`ANOMALY_ZERO_DAY`).
 
 ---
 
-## 3. Đầu Ra Phát Hiện Bất Thường (Anomaly Detection Output)
+## 3. Tích Hợp Risk Scoring & Decision Engine
 
-Mô hình **Isolation Forest** sẽ nhận vector hành vi và trả về:
+`gateway/app/security/risk_engine.py` và `gateway/app/security/decision.py` tổng hợp điểm nguy cơ cuối cùng trên thang `0.0 – 100.0`:
 
-```json
-{
-  "is_anomaly": false,
-  "anomaly_score": 0.25,
-  "raw_decision_function": 0.12
-}
-```
+$$\text{R}_{\text{hybrid}} = \text{clamp}\left(w'_{\text{rule}} \cdot S_{\text{rule}} + w'_{\text{ml}} \cdot S_{\text{ml}} + w'_{\text{anomaly}} \cdot S_{\text{anomaly}},\ 0,\ 100\right)$$
 
----
-
-## 4. Tích Hợp Vào Risk Scoring Engine
-
-Gateway sẽ chuẩn hóa các kết quả trên về thang điểm $0 - 100$:
-* `ml_score = confidence * 100` (nếu `detected == True`)
-* `anomaly_score = normalized(anomaly_score)`
-* Kết hợp cùng `rule_score` và `behavior_score` để tính tổng điểm nguy cơ (Risk Score) theo trọng số cấu hình.
+* **Trọng số mặc định:** $w_{\text{rule}} = 0.40$, $w_{\text{ml}} = 0.35$, $w_{\text{anomaly}} = 0.25$ (tự động chuẩn hóa lại khi một trụ cột bị tắt hoặc bật chế độ ablation `rules_only` / `ml_only` / `anomaly_only`; nếu ML không khả dụng sẽ cộng `ml_unavailable_risk_penalty = 15.0`).
+* **Ngưỡng quyết định mặc định (`DecisionEngine`):**
+  * `< 30.0`: `ALLOW` (cho qua)
+  * `30.0 – < 60.0`: `MONITOR` (cho qua và ghi nhận `SecurityEvent`)
+  * `60.0 – < 80.0`: `RATE_LIMIT` (`HTTP 429`)
+  * `>= 80.0`: `BLOCK` (`HTTP 403`)
+* **Ghi đè độ tin cậy cao & Dual-AI Consensus:** Khối khi $S_{\text{rule}} \ge 85.0$, hoặc $S_{\text{ml}} \ge 90.0$, hoặc khi cả hai mô hình AI đồng thuận ($S_{\text{ml}} \ge 75.0$ và $S_{\text{anomaly}} \ge 70.0$).
 
 ---
 
-> **LƯU Ý:** Tài liệu này là đặc tả giao diện kỹ thuật. Việc triển khai mô hình thực tế sẽ được thực hiện tại **Phase 5** và **Phase 6**.
+## 4. Kết Quả Kiểm Định Mô Hình & Sidecar Sức Khỏe
+
+* **Sidecar Health Check (`ml-engine/health_server.py` tại `127.0.0.1:8001`):** Kiểm tra toàn vẹn SHA-256 của cả hai artifact và chạy smoke test vector 26-D trước khi báo container Gateway sẵn sàng nhận traffic.
+* **Hiệu năng đo kiểm cuối cùng:**
+  * **Hybrid F1-Score:** **`98.86%`** (Rules Only: `69.81%`, ML Only: `97.50%`), Operational FPR: **`0.00%`** ($N = 1{,}715$ benign).
+  * **Zero-Leakage Disjoint:** `0 overlaps / 47,372 rows`.
+  * **Độ trễ Inline AI Engine trung bình:** **`0.716 ms`** (E2E HTTP 2-hop: **`3.792 ms`**).

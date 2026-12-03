@@ -2,10 +2,10 @@ import asyncio
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.proxy import get_rate_limiter
+from app.api.proxy import _is_browser_html_request, flush_background_logs, get_rate_limiter, proxy_endpoint
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
         while True:
             try:
                 await asyncio.sleep(300)  # Runs every 5 minutes
-                removed = limiter.cleanup_expired_records(max_idle_seconds=300.0)
+                removed = await asyncio.to_thread(limiter.cleanup_expired_records, max_idle_seconds=300.0)
                 if removed > 0:
                     logger.info(f"RateLimiter periodic cleanup: evicted {removed} stale client records.")
             except asyncio.CancelledError:
@@ -105,6 +105,9 @@ async def lifespan(app: FastAPI):
         await cleanup_task
     except asyncio.CancelledError:
         pass
+    # Wave 7 S-01: flush queued background SQLite logs before disposing the
+    # engine so the last logs are not lost on shutdown.
+    await asyncio.to_thread(flush_background_logs)
     engine.dispose()
     logger.info("Periodic RateLimiter cleanup task cancelled cleanly.")
 
@@ -115,6 +118,9 @@ def create_application() -> FastAPI:
         title=settings.app_name,
         version="0.1.0",
         description="Web API Security Platform — Gateway Component (Phase 1 Proxy Infrastructure)",
+        docs_url="/docs" if settings.expose_debug_headers else None,
+        redoc_url="/redoc" if settings.expose_debug_headers else None,
+        openapi_url="/openapi.json" if settings.expose_debug_headers else None,
         lifespan=lifespan,
     )
 
@@ -143,15 +149,35 @@ def create_application() -> FastAPI:
     # Mount API routers
     application.include_router(api_router)
 
-    # Direct root health endpoint for standard container orchestrators
+    # Direct root health endpoint for standard container orchestrators,
+    # or transparent Bookie Bookstore entry for browser navigations (Accept: text/html)
     @application.get("/", tags=["Health"])
-    async def root_ping():
+    async def root_ping(request: Request, background_tasks: BackgroundTasks):
+        if not get_settings().expose_debug_headers or _is_browser_html_request(request):
+            return await proxy_endpoint(path="", request=request, background_tasks=background_tasks)
         return {
             "status": "ok",
             "message": "Web API Security Platform Gateway is operational.",
-            "proxy_target": settings.target_api_url,
             "docs": "/docs",
         }
+
+    # Catch-all transparent reverse proxy mounted LAST after built-in & Gateway routes
+    _RESERVED_GATEWAY_PREFIXES = ("health", "docs", "redoc", "openapi.json", "dashboard", "api/dashboard")
+
+    @application.api_route(
+        "/{full_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        include_in_schema=False,
+    )
+    async def transparent_catchall_proxy(
+        full_path: str,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ):
+        norm = full_path.lstrip("/").lower()
+        if any(norm == p or norm.startswith(f"{p}/") for p in _RESERVED_GATEWAY_PREFIXES):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return await proxy_endpoint(path=full_path, request=request, background_tasks=background_tasks)
 
     return application
 

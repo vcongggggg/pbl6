@@ -9,6 +9,7 @@ Starts and health-checks all 3 core Machine 1 services:
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import subprocess
 import sys
@@ -24,9 +25,54 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 
-def check_port(url: str, name: str, timeout: float = 2.5) -> bool:
+def _load_dotenv_if_present() -> None:
+    env_file = ROOT_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and not os.environ.get(key):
+            os.environ[key] = val
+
+
+def _require_env(var_names: tuple[str, ...]) -> dict[str, str]:
+    _load_dotenv_if_present()
+    values = {k: os.environ.get(k, "").strip() for k in var_names}
+    missing = [k for k, v in values.items() if not v]
+    if missing:
+        raise SystemExit(
+            f"[ERROR] Missing required environment variable(s): {', '.join(missing)}. "
+            "Configure them in .env or export them in your shell before running."
+        )
+    return values
+
+
+def _dashboard_auth_headers() -> dict[str, str]:
+    _load_dotenv_if_present()
+    user = os.environ.get("DASHBOARD_ADMIN_USER", "").strip()
+    passwd = os.environ.get("DASHBOARD_ADMIN_PASS", "")
+    if not user or not passwd:
+        return {}
+    token = base64.b64encode(f"{user}:{passwd}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
+
+
+def check_port(
+    url: str,
+    name: str,
+    timeout: float = 2.5,
+    extra_headers: dict[str, str] | None = None,
+) -> bool:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "PBL6-HealthChecker/2.0"})
+        headers = {"User-Agent": "PBL6-HealthChecker/2.0"}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             print(f"  [OK] {name} is reachable at {url} (HTTP {resp.status})")
             return True
@@ -48,6 +94,7 @@ def check_all_services() -> bool:
     d_ok = check_port(
         "http://127.0.0.1:3000",
         "SOC Dashboard UI (Port 3000)",
+        extra_headers=_dashboard_auth_headers(),
     )
 
     if v_ok and g_ok and d_ok:
@@ -82,7 +129,8 @@ def start_docker() -> None:
 
 def start_local(prod_dashboard: bool = False) -> None:
     print("\nStarting PBL6 Blue Team v2.0 services as local processes...")
-    admin_key = os.environ.get("ADMIN_API_KEY", "dev-admin-secret-key-change-me")
+    secrets = _require_env(("ADMIN_API_KEY", "DASHBOARD_ADMIN_USER", "DASHBOARD_ADMIN_PASS"))
+    admin_key = secrets["ADMIN_API_KEY"]
     creation_flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
 
     # 1. Vulnerable API (isolated to loopback 127.0.0.1:5000)
@@ -109,14 +157,15 @@ def start_local(prod_dashboard: bool = False) -> None:
     print(f"Launching WAF Gateway v2.0 in {gateway_dir}...")
     subprocess.Popen(gateway_cmd, cwd=str(gateway_dir), env=gateway_env, creationflags=creation_flags)
 
-    # 3. Next.js SOC Dashboard (with server-side BFF credentials)
+    # 3. Next.js SOC Dashboard (with server-side BFF credentials & loopback bind)
     dashboard_dir = ROOT_DIR / "dashboard"
     dashboard_env = os.environ.copy()
     dashboard_env["BACKEND_URL"] = "http://127.0.0.1:8000"
     dashboard_env["ADMIN_API_KEY"] = admin_key
-    dashboard_env.setdefault("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8000")
+    dashboard_env["DASHBOARD_ADMIN_USER"] = secrets["DASHBOARD_ADMIN_USER"]
+    dashboard_env["DASHBOARD_ADMIN_PASS"] = secrets["DASHBOARD_ADMIN_PASS"]
     npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-    dashboard_cmd = [npm_cmd, "run", "start" if prod_dashboard else "dev"]
+    dashboard_cmd = [npm_cmd, "run", "start" if prod_dashboard else "dev", "--", "-H", "127.0.0.1"]
     print(f"Launching SOC Dashboard ({'prod' if prod_dashboard else 'dev'}) in {dashboard_dir}...")
     subprocess.Popen(dashboard_cmd, cwd=str(dashboard_dir), env=dashboard_env, creationflags=creation_flags)
 

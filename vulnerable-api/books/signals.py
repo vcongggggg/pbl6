@@ -14,8 +14,9 @@ def clear_book_catalog_caches(sender, **kwargs):
         cache.delete_pattern("top_rated_books_*")
     except AttributeError:
         # Fallback if delete_pattern is not supported (e.g. LocMemCache)
-        for limit in [8, 12, 15, 20]:
+        for limit in [4, 6, 8, 12, 15, 20]:
             cache.delete(f"popular_books_{limit}")
+            cache.delete(f"popular_books_with_covers_{limit}")
             cache.delete(f"top_rated_books_{limit}")
             
     # Clear category list cache

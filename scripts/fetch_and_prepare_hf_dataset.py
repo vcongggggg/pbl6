@@ -11,14 +11,13 @@ Standardized PBL6 Schema:
 from __future__ import annotations
 
 import json
-import random
-import sys
 import urllib.parse
 from pathlib import Path
+
 import pandas as pd
 from datasets import load_dataset
 
-ROOT_DIR = Path(r"C:\Study\HocKy6\PBL6")
+ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = ROOT_DIR / "data" / "external" / "hf_http_attacks"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -45,23 +44,23 @@ USER_AGENTS = [
 def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
     print(f"Processing split: {split_name} ({len(dataset_split)} rows)...")
     records = []
-    
+
     for idx, row in enumerate(dataset_split):
         raw_url = row["request"]
         raw_label = row["label"]
-        
+
         parsed = urllib.parse.urlsplit(raw_url)
         path = parsed.path or "/"
         query = parsed.query or ""
-        
+
         # If query is empty but URL had params without leading ?
         if not query and "?" in raw_url:
             query = raw_url.split("?", 1)[1]
-            
+
         mapped_label, attack_type = LABEL_MAPPING.get(raw_label, (1, "ATTACK_GENERIC"))
         ua = USER_AGENTS[idx % len(USER_AGENTS)]
         host = parsed.netloc or "localhost:8000"
-        
+
         headers_dict = {
             "Host": host,
             "User-Agent": ua,
@@ -70,9 +69,9 @@ def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
             "Accept-Encoding": "gzip, deflate, br",
             "Connection": "keep-alive",
         }
-        
+
         client_ip = f"192.168.1.{ (idx % 250) + 1 }"
-        
+
         records.append({
             "method": "GET",
             "path": path,
@@ -84,7 +83,7 @@ def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
             "label": mapped_label,
             "attack_type": attack_type,
         })
-        
+
     df = pd.DataFrame(records)
     out_file = OUTPUT_DIR / f"{split_name}.csv"
     df.to_csv(out_file, index=False, encoding="utf-8")
@@ -96,11 +95,11 @@ def parse_hf_split(dataset_split, split_name: str) -> pd.DataFrame:
 def main():
     print("Loading 'SecureAI-SE/http-attack-requests' from Hugging Face...")
     ds = load_dataset("SecureAI-SE/http-attack-requests")
-    
+
     train_df = parse_hf_split(ds["train"], "train")
     val_df = parse_hf_split(ds["validation"], "val")
     test_df = parse_hf_split(ds["test"], "test")
-    
+
     total_samples = len(train_df) + len(val_df) + len(test_df)
     print(f"Successfully generated dataset at: {OUTPUT_DIR}")
     print(f"Total samples: {total_samples}")

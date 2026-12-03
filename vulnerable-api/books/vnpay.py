@@ -3,6 +3,7 @@ import hmac
 import urllib.parse
 from datetime import datetime
 
+
 class VNPay:
     def __init__(self, tmn_code, hash_key, return_url, api_url):
         self.tmn_code = tmn_code
@@ -28,28 +29,32 @@ class VNPay:
 
         # Sắp xếp params theo alphabet
         vnp_params = dict(sorted(vnp_params.items()))
-        
+
         # Tạo chuỗi query
         query_string = urllib.parse.urlencode(vnp_params)
-        
+
         # Tạo mã hash checksum
+        if not self.hash_key or not self.tmn_code or not self.api_url:
+            raise ValueError("VNPay configuration missing (VNP_TMN_CODE, VNP_HASH_KEY, VNP_URL).")
         hash_data = query_string
         hmac_algo = hmac.new(self.hash_key.encode('utf-8'), hash_data.encode('utf-8'), hashlib.sha512)
         vnp_secure_hash = hmac_algo.hexdigest()
-        
+
         payment_url = f"{self.api_url}?{query_string}&vnp_SecureHash={vnp_secure_hash}"
         return payment_url
 
     def validate_response(self, query_params):
+        if not self.hash_key:
+            return False
         vnp_secure_hash = query_params.get('vnp_SecureHash')
         # Loại bỏ vnp_SecureHash và vnp_SecureHashType khỏi params để tính toán lại hash
         params = {k: v for k, v in query_params.items() if k not in ['vnp_SecureHash', 'vnp_SecureHashType']}
         params = dict(sorted(params.items()))
-        
+
         query_string = urllib.parse.urlencode(params)
         hmac_algo = hmac.new(self.hash_key.encode('utf-8'), query_string.encode('utf-8'), hashlib.sha512)
         expected_hash = hmac_algo.hexdigest()
-        
+
         if not vnp_secure_hash or not isinstance(vnp_secure_hash, str):
             return False
         return hmac.compare_digest(vnp_secure_hash.lower(), expected_hash.lower())

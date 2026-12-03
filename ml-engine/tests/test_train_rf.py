@@ -172,10 +172,14 @@ def test_evaluate_classifier_metrics():
 
 
 def test_gateway_mldetector_compatibility():
-    """Tests that trained model file is compatible with Gateway MLDetector."""
-    model_file = repo_root / "ml-engine" / "artifacts" / "rf_model.joblib"
+    """Tests that zero-pickle xgb_v2.ubj loads cleanly into Gateway MLDetector and rejects .joblib."""
+    legacy_joblib = repo_root / "ml-engine" / "artifacts" / "rf_model.joblib"
+    if legacy_joblib.exists():
+        assert MLDetector(model_path=legacy_joblib).is_loaded is False
+
+    model_file = repo_root / "ml-engine" / "artifacts" / "xgb_v2.ubj"
     if not model_file.exists():
-        pytest.skip("Model artifact not yet compiled in artifacts directory.")
+        pytest.skip("v2 XGBoost artifact not yet compiled in artifacts directory.")
 
     detector = MLDetector(model_path=model_file)
     assert detector.is_loaded is True

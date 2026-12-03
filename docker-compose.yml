@@ -61,19 +61,27 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - APP_ENV=development
+      - APP_ENV=${APP_ENV:-development}
       - APP_HOST=0.0.0.0
       - APP_PORT=8000
       - LOG_LEVEL=INFO
       - OMP_NUM_THREADS=1
       - DATABASE_URL=sqlite:////app/data/waf_security.db
-      - TARGET_API_URL=http://vulnerable-api:5000
+      - TARGET_API_URL=${TARGET_API_URL:-http://vulnerable-api:5000}
       - WAF_MODE=${WAF_MODE:-ACTIVE_BLOCKING}
-      - ADMIN_API_KEY=${ADMIN_API_KEY:-dev-admin-secret-key-change-me}
+      - ML_ENABLED=${ML_ENABLED:-true}
+      - ANOMALY_ENABLED=${ANOMALY_ENABLED:-true}
+      - RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED:-true}
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-60}
+      - RISK_BLOCK_THRESHOLD=${RISK_BLOCK_THRESHOLD:-80}
+      - RISK_RATE_LIMIT_THRESHOLD=${RISK_RATE_LIMIT_THRESHOLD:-60}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - GIT_HEAD_SHA=${GIT_HEAD_SHA:-}
       - PYTHONPATH=/app:/app/ml-engine
     volumes:
-      - ./data:/app/data
+      # Wave 7A #6: named volume (a ./data bind-mount is created root:root by
+      # Docker on Linux, breaking the image's chown to appuser uid 1001).
+      - gateway-data:/app/data
       - ./ml-engine/artifacts:/app/ml-engine/artifacts:ro
       - ./ml-engine/features:/app/ml-engine/features:ro
     depends_on:
@@ -90,7 +98,7 @@ services:
     networks:
       - pbl6-network
 
-  # Next.js Dashboard Frontend
+  # Next.js Dashboard Frontend (loopback-bound for operator-only access)
   dashboard:
     build:
       context: ./dashboard
@@ -98,16 +106,17 @@ services:
     container_name: pbl6-dashboard
     restart: unless-stopped
     ports:
-      - "${DASHBOARD_PORT:-3000}:3000"
+      - "127.0.0.1:${DASHBOARD_PORT:-3000}:3000"
     environment:
       - BACKEND_URL=${BACKEND_URL:-http://gateway:8000}
-      - NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
-      - ADMIN_API_KEY=${ADMIN_API_KEY:-dev-admin-secret-key-change-me}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - DASHBOARD_ADMIN_USER=${DASHBOARD_ADMIN_USER:-}
+      - DASHBOARD_ADMIN_PASS=${DASHBOARD_ADMIN_PASS:-}
     depends_on:
       gateway:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "const u=process.env.DASHBOARD_ADMIN_USER||'',p=process.env.DASHBOARD_ADMIN_PASS||'';fetch('http://127.0.0.1:3000',{headers:{Authorization:'Basic '+Buffer.from(u+':'+p).toString('base64')}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -119,3 +128,7 @@ networks:
   pbl6-network:
     name: pbl6-network
     driver: bridge
+
+volumes:
+  gateway-data:
+    name: pbl6-gateway-data

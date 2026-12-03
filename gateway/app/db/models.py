@@ -48,7 +48,7 @@ class SecurityEvent(Base):
     client_ip: Mapped[str] = mapped_column(String(45), index=True)
     attack_type: Mapped[str] = mapped_column(String(50), index=True)  # e.g., SQLI, XSS, BENIGN
     severity: Mapped[str] = mapped_column(String(20))  # LOW, MEDIUM, HIGH, CRITICAL
-    action: Mapped[str] = mapped_column(String(20))  # ALLOW, MONITOR, RATE_LIMIT, BLOCK
+    action: Mapped[str] = mapped_column(String(20), index=True)  # ALLOW, MONITOR, RATE_LIMIT, BLOCK
     risk_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     rule_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     ml_score: Mapped[float | None] = mapped_column(Float, nullable=True)

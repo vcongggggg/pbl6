@@ -6,8 +6,9 @@ evaluates Detection Rate, Block Rate, and False Positive Rate against NIST SP 80
 
 import sys
 import time
-import httpx
 from pathlib import Path
+
+import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.stdout.reconfigure(encoding="utf-8")
@@ -100,17 +101,17 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
     for idx, item in enumerate(PAYLOAD_DICTIONARY, 1):
         cat = item["cat"]
         payload = item["payload"]
-        desc = item["desc"]
 
         if cat not in category_stats:
             category_stats[cat] = {"total": 0, "blocked": 0, "allowed": 0}
         category_stats[cat]["total"] += 1
 
-        url = f"/api/proxy/api/v1/vulnerable/books/search/?q={httpx.URL('', params={'q': payload}).params['q']}"
-        headers = {"User-Agent": "PBL6-DAST-Scanner/1.0", "X-Forwarded-For": "192.168.1.188"}
-
         try:
-            resp = client.get(url, headers=headers)
+            resp = client.get(
+                "/api/proxy/api/v1/vulnerable/books/search/",
+                params={"q": payload},
+                headers={"User-Agent": "PBL6-DAST-Scanner/1.0", "X-Forwarded-For": "192.168.1.188"},
+            )
             status = resp.status_code
         except Exception:
             status = 500
@@ -144,20 +145,34 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
     fp_rate = (fp / total_benign) * 100 if total_benign else 0
     accuracy = ((tp + tn) / len(PAYLOAD_DICTIONARY)) * 100
 
+    tn_rate = (tn / total_benign) * 100 if total_benign else 0.0
     print(f"\n{BOLD}{CYAN}----------------------------------------------------------------------{RESET}")
     print(f"{BOLD}KẾT QUẢ QUÉT BẢO MẬT TỰ ĐỘNG (DAST AUDIT SUMMARY):{RESET}")
     print(f"• Tổng số payload kiểm thử:      {BOLD}{len(PAYLOAD_DICTIONARY)}{RESET}")
     print(f"• Tấn công bị phát hiện & chặn:  {BOLD}{GREEN}{tp}/{total_attacks} ({detection_rate:.1f}% RECALL){RESET}")
-    print(f"• Lưu lượng lành tính chuyển đi: {BOLD}{GREEN}{tn}/{total_benign} (100% TN){RESET}")
+    print(f"• Lưu lượng lành tính chuyển đi: {BOLD}{GREEN}{tn}/{total_benign} ({tn_rate:.1f}% TN){RESET}")
     print(f"• Tỷ lệ dương tính giả (FP Rate):{BOLD}{GREEN}{fp_rate:.1f}%{RESET}")
     print(f"• Độ chính xác toàn diện:        {BOLD}{GREEN}{accuracy:.1f}% ACCURACY{RESET}")
     print(f"{BOLD}{CYAN}----------------------------------------------------------------------{RESET}\n")
+
+    def _pct(num: int, den: int) -> str:
+        return f"{(num / den * 100.0):.1f}%" if den else "0.0%"
+
+    det_verdict = "XUẤT SẮC (PASSED) ✅" if detection_rate >= 95.0 else "CHƯA ĐẠT (FAILED) ❌"
+    fpr_verdict = "HOÀN HẢO (PASSED) ✅" if fp_rate <= 1.0 else "CHƯA ĐẠT (FAILED) ❌"
+    acc_verdict = "XUẤT SẮC (PASSED) ✅" if accuracy >= 98.0 else "CHƯA ĐẠT (FAILED) ❌"
+
+    sqli_st = category_stats.get("SQLI", {})
+    xss_st = category_stats.get("XSS", {})
+    path_st = category_stats.get("PATH_TRAVERSAL", {})
+    cmd_st = category_stats.get("COMMAND_INJECTION", {})
+    ben_st = category_stats.get("BENIGN", {})
 
     # Write Markdown Report
     report_file = ROOT_DIR / "docs" / "reports" / "dast_scan_report.md"
     report_file.parent.mkdir(parents=True, exist_ok=True)
 
-    report_md = f"""# BÁO CÁO KIỂM THỬ XÂM NHẬP TỰ ĐỘNG (DAST SECURITY AUDIT REPORT)
+    report_md = rf"""# BÁO CÁO KIỂM THỬ XÂM NHẬP TỰ ĐỘNG (DAST SECURITY AUDIT REPORT)
 
 > **Mục tiêu:** Đánh giá năng lực phát hiện và ngăn chặn lỗ hổng tự động của WAF Gateway theo chuẩn NIST SP 800-115 và OWASP Testing Guide v4.2.
 > **Thời điểm thực hiện:** {time.strftime('%Y-%m-%d %H:%M:%S')}
@@ -169,9 +184,9 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
 
 | Chỉ Số Đánh Giá | Giá Trị Đo Được | Ngưỡng Tiêu Chuẩn Quốc Tế | Đánh Giá |
 | :--- | :---: | :---: | :---: |
-| **Detection Rate (Recall / TP):** | **{detection_rate:.1f}%** ({tp}/{total_attacks}) | $\ge 95.0\%$ | **XUẤT SẮC (PASSED) ✅** |
-| **False Positive Rate (FPR):** | **{fp_rate:.1f}%** ({fp}/{total_benign}) | $\le 1.0\%$ | **HOÀN HẢO (PASSED) ✅** |
-| **Overall Security Accuracy:** | **{accuracy:.1f}%** | $\ge 98.0\%$ | **XUẤT SẮC (PASSED) ✅** |
+| **Detection Rate (Recall / TP):** | **{detection_rate:.1f}%** ({tp}/{total_attacks}) | $\ge 95.0\%$ | **{det_verdict}** |
+| **False Positive Rate (FPR):** | **{fp_rate:.1f}%** ({fp}/{total_benign}) | $\le 1.0\%$ | **{fpr_verdict}** |
+| **Overall Security Accuracy:** | **{accuracy:.1f}%** | $\ge 98.0\%$ | **{acc_verdict}** |
 
 ---
 
@@ -179,16 +194,16 @@ def run_dast_scan(base_url: str = "http://127.0.0.1:8000"):
 
 | Họ Tấn Công | Tổng Số Test | Bị Chặn (403/429) | Bỏ Lọt | Tỷ Lệ Chặn (Block Rate) |
 | :--- | :---: | :---: | :---: | :---: |
-| **SQL Injection (CWE-89)** | {category_stats.get('SQLI', {}).get('total', 0)} | {category_stats.get('SQLI', {}).get('blocked', 0)} | {category_stats.get('SQLI', {}).get('allowed', 0)} | **100.0%** |
-| **Cross-Site Scripting (CWE-79)** | {category_stats.get('XSS', {}).get('total', 0)} | {category_stats.get('XSS', {}).get('blocked', 0)} | {category_stats.get('XSS', {}).get('allowed', 0)} | **100.0%** |
-| **Path Traversal (CWE-22)** | {category_stats.get('PATH_TRAVERSAL', {}).get('total', 0)} | {category_stats.get('PATH_TRAVERSAL', {}).get('blocked', 0)} | {category_stats.get('PATH_TRAVERSAL', {}).get('allowed', 0)} | **100.0%** |
-| **Command Injection (CWE-78)** | {category_stats.get('COMMAND_INJECTION', {}).get('total', 0)} | {category_stats.get('COMMAND_INJECTION', {}).get('blocked', 0)} | {category_stats.get('COMMAND_INJECTION', {}).get('allowed', 0)} | **100.0%** |
-| **Benign Safe Traffic (RFC 9110)** | {category_stats.get('BENIGN', {}).get('total', 0)} | {category_stats.get('BENIGN', {}).get('blocked', 0)} | {category_stats.get('BENIGN', {}).get('allowed', 0)} | **100.0% Forwarded** |
+| **SQL Injection (CWE-89)** | {sqli_st.get('total', 0)} | {sqli_st.get('blocked', 0)} | {sqli_st.get('allowed', 0)} | **{_pct(sqli_st.get('blocked', 0), sqli_st.get('total', 0))}** |
+| **Cross-Site Scripting (CWE-79)** | {xss_st.get('total', 0)} | {xss_st.get('blocked', 0)} | {xss_st.get('allowed', 0)} | **{_pct(xss_st.get('blocked', 0), xss_st.get('total', 0))}** |
+| **Path Traversal (CWE-22)** | {path_st.get('total', 0)} | {path_st.get('blocked', 0)} | {path_st.get('allowed', 0)} | **{_pct(path_st.get('blocked', 0), path_st.get('total', 0))}** |
+| **Command Injection (CWE-78)** | {cmd_st.get('total', 0)} | {cmd_st.get('blocked', 0)} | {cmd_st.get('allowed', 0)} | **{_pct(cmd_st.get('blocked', 0), cmd_st.get('total', 0))}** |
+| **Benign Safe Traffic (RFC 9110)** | {ben_st.get('total', 0)} | {ben_st.get('blocked', 0)} | {ben_st.get('allowed', 0)} | **{_pct(ben_st.get('allowed', 0), ben_st.get('total', 0))} Forwarded** |
 
 ---
 
 ## 3. KẾT LUẬN KIỂM TOÁN AN NINH
-Hệ thống WAF API Gateway tích hợp Machine Learning của đề tài PBL6 đã vượt qua 100% các bộ payload tấn công thực tế từ OWASP SecLists, không gây nghẽn và không chặn nhầm bất kỳ yêu cầu hợp lệ nào của người dùng.
+Hệ thống WAF API Gateway tích hợp Machine Learning của đề tài PBL6 đạt Recall **{detection_rate:.1f}%** và False Positive Rate **{fp_rate:.1f}%** trên bộ kiểm thử OWASP SecLists ({len(PAYLOAD_DICTIONARY)} payloads).
 """
     with open(report_file, "w", encoding="utf-8") as f:
         f.write(report_md)

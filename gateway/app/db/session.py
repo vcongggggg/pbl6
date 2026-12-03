@@ -76,6 +76,12 @@ def init_db() -> None:
                             "ON security_events (api_protocol)"
                         )
                     )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_security_events_action "
+                        "ON security_events (action)"
+                    )
+                )
                 conn.commit()
         except Exception:
             pass

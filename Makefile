@@ -17,13 +17,15 @@ install:
 	cd dashboard && npm install
 
 test:
-	python -m pytest gateway/tests
+	NO_PROXY=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
+	NO_PROXY=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
+	cd vulnerable-api && python manage.py test
 
 lint:
-	ruff check gateway
+	ruff check gateway/ ml-engine/ attack-lab/ tests/ scripts/
 
 format:
-	ruff format gateway
+	ruff format gateway/ ml-engine/ attack-lab/ tests/ scripts/
 
 build:
 	cd dashboard && npm run build

@@ -20,8 +20,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import joblib
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import xgboost as xgb
@@ -96,6 +94,11 @@ def benchmark_candidate_models(
     y_val: np.ndarray,
 ) -> dict[str, dict[str, float]]:
     """Benchmarks 5 candidate classifiers on validation set."""
+    # Wave 7A #3: lightgbm is imported lazily here (not at module top level)
+    # so importing this module / the models package no longer fails on CI
+    # images where lightgbm is not installed.
+    import lightgbm as lgb
+
     logger.info(">>> Benchmarking 5 Candidate Classifiers on 26-D Canonical Features <<<")
     candidates: dict[str, Any] = {
         "LogisticRegression": LogisticRegression(max_iter=300, random_state=42),
@@ -391,7 +394,8 @@ def train_calibrated_isolation_forest_v2(
             c_n_table[n] = 1.0
         else:
             c_n_table[n] = 2.0 * (np.log(n - 1) + 0.5772156649) - 2.0 * (n - 1) / n
-    c_max = float(c_n_table[512])
+    c_max_n = min(512, int(iforest.max_samples_))
+    c_max = float(c_n_table[c_max_n])
 
     npz_path = artifacts_dir / "iforest_v2.npz"
     np.savez_compressed(
@@ -406,14 +410,10 @@ def train_calibrated_isolation_forest_v2(
         c_n_table=c_n_table,
         c_max=np.float32(c_max),
         offset=np.float32(iforest.offset_),
-        max_samples=np.int32(512),
+        max_samples=np.int32(c_max_n),
     )
     npz_sha256 = compute_file_sha256(npz_path)
     logger.info(f"Saved Zero-Pickle IForest v2 to {npz_path} (SHA-256: {npz_sha256})")
-
-    # Save fallback joblib for backward compatibility
-    out_model_path = artifacts_dir / "iforest_v2.joblib"
-    joblib.dump({"scaler": scaler, "model": iforest}, out_model_path)
 
     metadata = {
         "model_name": "Zero-Pickle Calibrated IsolationForest v2.0",

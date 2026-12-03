@@ -200,13 +200,20 @@ class RuleEngine:
         # SEC-PBL6-002: decode with errors="replace" so non-UTF-8 prefix cannot bypass inspection
         text = body_bytes.decode("utf-8", errors="replace")
 
-        # Attempt full JSON traversal with depth guard (object_pairs_hook preserves duplicate JSON keys!)
+        # Attempt full JSON traversal with depth and node caps (object_pairs_hook preserves duplicate keys)
         try:
             data = json.loads(text, object_pairs_hook=list)
-            self._inspect_json_recursive(data=data, on_match=on_match, prefix="body", depth=0, max_depth=32)
+            self._inspect_json_recursive(
+                data=data,
+                on_match=on_match,
+                prefix="body",
+                depth=0,
+                max_depth=32,
+                node_budget=[1000],
+            )
             return
         except Exception:
-            # Fallback to plain text + URL-encoded form inspection if JSON parsing fails or depth exceeds max_depth
+            # Fallback to plain text + URL-encoded form inspection if JSON fails or caps trigger
             pass
 
         self._inspect_text(
@@ -217,9 +224,10 @@ class RuleEngine:
         )
 
         # Inspect URL-encoded form parameters (application/x-www-form-urlencoded) so + and %XX decode per field
-        if "=" in text and not text.lstrip().startswith("<"):
+        stripped_text = text.lstrip()
+        if "=" in text and not stripped_text.startswith(("<", "{", "[")):
             try:
-                parsed_form = parse_qs(text, keep_blank_values=True)
+                parsed_form = parse_qs(text, keep_blank_values=True, max_num_fields=1000)
                 for fk, fvals in parsed_form.items():
                     self._inspect_text(
                         text=fk,
@@ -238,11 +246,21 @@ class RuleEngine:
                 pass
 
     def _inspect_json_recursive(
-        self, data: Any, on_match: Any, prefix: str, depth: int = 0, max_depth: int = 32
+        self,
+        data: Any,
+        on_match: Any,
+        prefix: str,
+        depth: int = 0,
+        max_depth: int = 32,
+        node_budget: list[int] | None = None,
     ) -> None:
-        """Recursively inspects keys and values in nested JSON objects/pairs with depth protection."""
+        """Recursively inspects keys and string values in nested JSON with depth and node caps."""
         if depth > max_depth:
             raise ValueError(f"JSON nesting depth exceeded maximum threshold ({max_depth})")
+        if node_budget is not None:
+            if node_budget[0] <= 0:
+                raise ValueError("JSON node inspection cap exceeded")
+            node_budget[0] -= 1
 
         if isinstance(data, dict):
             pairs = list(data.items())
@@ -261,22 +279,32 @@ class RuleEngine:
                     on_match=on_match,
                 )
                 self._inspect_json_recursive(
-                    data=v, on_match=on_match, prefix=f"{prefix}.{k_str}", depth=depth + 1, max_depth=max_depth
+                    data=v,
+                    on_match=on_match,
+                    prefix=f"{prefix}.{k_str}",
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    node_budget=node_budget,
                 )
         elif isinstance(data, list):
             for i, item in enumerate(data):
-                self._inspect_json_recursive(
-                    data=item, on_match=on_match, prefix=f"{prefix}[{i}]", depth=depth + 1, max_depth=max_depth
-                )
-        elif isinstance(data, (str, int, float, bool)) and data is not None:
-            text_val = str(data)
+                if isinstance(item, (str, dict, list)):
+                    self._inspect_json_recursive(
+                        data=item,
+                        on_match=on_match,
+                        prefix=f"{prefix}[{i}]",
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                        node_budget=node_budget,
+                    )
+        elif isinstance(data, str):
             self._inspect_text(
-                text=text_val,
+                text=data,
                 location=InspectionLocation.BODY,
                 location_key=prefix,
                 on_match=on_match,
             )
-            if isinstance(data, str) and depth < max_depth and data.lstrip().startswith(("{", "[")):
+            if depth < max_depth and data.lstrip().startswith(("{", "[")):
                 try:
                     nested = json.loads(data, object_pairs_hook=list)
                 except Exception:
@@ -288,4 +316,5 @@ class RuleEngine:
                         prefix=prefix,
                         depth=depth + 1,
                         max_depth=max_depth,
+                        node_budget=node_budget,
                     )

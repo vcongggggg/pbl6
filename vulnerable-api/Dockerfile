@@ -8,11 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system build dependencies
+# Install runtime system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    build-essential \
-    libpq-dev \
+    iputils-ping \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -23,7 +22,7 @@ COPY entrypoint.sh /app/entrypoint.sh
 
 # Migrate SQLite DB, collect static, prepare LF entrypoint, drop to non-root (INFRA-PBL6-001)
 RUN python manage.py migrate --noinput \
-    && (python manage.py collectstatic --noinput || true) \
+    && python manage.py collectstatic --noinput \
     && (sed -i 's/\r$//' /app/entrypoint.sh || true) \
     && chmod 755 /app/entrypoint.sh \
     && groupadd --system --gid 1001 appuser \

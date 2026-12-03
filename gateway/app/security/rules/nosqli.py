@@ -54,7 +54,7 @@ class NoSQLOperatorRule(BaseRule):
             return None
 
         stripped = input_text.strip().lower()
-        if location_key and (".key(" in location_key or location_key.startswith("key:")):
+        if location_key and (".key(" in location_key or location_key.startswith(("key:", "form_key:"))):
             if stripped in _NOSQL_OPERATORS:
                 return RuleMatch(
                     rule_id=self.rule_id,

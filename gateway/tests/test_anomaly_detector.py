@@ -3,23 +3,39 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from app.security.anomaly import AnomalyDetector, AnomalyResult
 
-try:
-    import joblib
-    from sklearn.ensemble import IsolationForest
-except ImportError:
-    joblib = None
-    IsolationForest = None
+
+def _write_dummy_npz(path: Path) -> None:
+    np.savez(
+        path,
+        scaler_center=np.zeros(26, dtype=np.float32),
+        scaler_scale=np.ones(26, dtype=np.float32),
+        children_left=np.array([[1, -1, -1]], dtype=np.int32),
+        children_right=np.array([[2, -1, -1]], dtype=np.int32),
+        feature=np.array([[0, -2, -2]], dtype=np.int32),
+        threshold=np.array([[40.0, -2.0, -2.0]], dtype=np.float32),
+        n_node_samples=np.array([[257, 256, 1]], dtype=np.int32),
+        c_n_table=np.linspace(0.0, 8.0, 513, dtype=np.float32),
+        c_max=np.array(10.0, dtype=np.float32),
+        offset=np.array(-0.75, dtype=np.float32),
+    )
 
 
 def test_anomaly_detector_graceful_fallback() -> None:
-    """Verifies that AnomalyDetector operates gracefully when no model file exists (NIST SP 800-115)."""
-    detector = AnomalyDetector(model_path="non_existent_model_file.joblib")
+    """Verifies that AnomalyDetector fails closed on missing or unsafe .joblib paths (NIST SP 800-115)."""
+    detector = AnomalyDetector(model_path="non_existent_model_file.npz")
     assert not detector.is_loaded
     assert detector.model_path is None
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        unsafe_path = Path(tmp_dir) / "unsafe.joblib"
+        unsafe_path.write_bytes(b"pickle-stub")
+        assert not detector.load_model(unsafe_path, allow_unverified=True)
+        assert not detector.is_loaded
 
     result = detector.predict("GET /api/books HTTP/1.1")
     assert isinstance(result, AnomalyResult)
@@ -48,29 +64,11 @@ def test_anomaly_score_normalization() -> None:
     assert AnomalyDetector.normalize_anomaly_score(-0.15) == 100.0
 
 
-@pytest.mark.skipif(
-    joblib is None or IsolationForest is None,
-    reason="scikit-learn and joblib required for model training test",
-)
 def test_anomaly_detector_trained_model_inference() -> None:
-    """Verifies real-time inference, sub-10ms latency, and anomaly scoring using an active Isolation Forest model."""
-    from app.security.ml_detector import MLDetector
-
-    benign_urls = [
-        f"/api/books/{i}" for i in range(1, 50)
-    ] + [
-        f"/api/books?category=fiction&page={i}" for i in range(1, 50)
-    ] + [
-        f"/rest/products/search?q=book{i}" for i in range(1, 50)
-    ]
-    benign_samples = [MLDetector.extract_features(u) for u in benign_urls]
-
-    model = IsolationForest(n_estimators=20, random_state=42)
-    model.fit(benign_samples)
-
-    with tempfile.NamedTemporaryFile(suffix=".joblib", delete=False) as tmp:
+    """Verifies real-time inference, sub-10ms latency, and anomaly scoring using an active NPZ Isolation Forest model."""
+    with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
         tmp_path = Path(tmp.name)
-        joblib.dump(model, tmp_path)
+    _write_dummy_npz(tmp_path)
 
     try:
         detector = AnomalyDetector(model_path=tmp_path, anomaly_threshold=50.0, allow_unverified=True)
@@ -93,28 +91,20 @@ def test_anomaly_detector_trained_model_inference() -> None:
         anomaly_res = detector.predict(anomalous_payload)
         assert anomaly_res.model_loaded
         assert anomaly_res.anomaly_score is not None
-        # Anomalous payload should have higher anomaly score than benign
         assert anomaly_res.anomaly_score > benign_result.anomaly_score
     finally:
         if tmp_path.exists():
             tmp_path.unlink()
 
 
-@pytest.mark.skipif(
-    joblib is None or IsolationForest is None,
-    reason="scikit-learn and joblib required for hot reload test",
-)
 def test_anomaly_detector_hot_reload() -> None:
-    """Verifies that AnomalyDetector can hot-reload without gateway restart."""
-    model = IsolationForest(n_estimators=10, random_state=42)
-    model.fit([[10.0] + [0.0] * 16 for _ in range(20)])
-
-    with tempfile.NamedTemporaryFile(suffix=".joblib", delete=False) as tmp:
+    """Verifies that AnomalyDetector can hot-reload NPZ artifact without gateway restart."""
+    with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
         tmp_path = Path(tmp.name)
-        joblib.dump(model, tmp_path)
+    _write_dummy_npz(tmp_path)
 
     try:
-        detector = AnomalyDetector(model_path="non_existent_init.joblib")
+        detector = AnomalyDetector(model_path="non_existent_init.npz")
         assert not detector.is_loaded
 
         success = detector.load_model(tmp_path, allow_unverified=True)
@@ -129,11 +119,11 @@ def test_anomaly_detector_hot_reload() -> None:
 
 
 def test_anomaly_detector_production_artifact_sha256_and_latency() -> None:
-    """Verifies that the production Isolation Forest artifact loads with SHA-256 verification and meets sub-10ms latency."""
+    """Verifies that the production NPZ Isolation Forest artifact loads with SHA-256 verification and meets latency budget."""
     repo_root = Path(__file__).resolve().parents[2]
-    model_path = repo_root / "ml-engine" / "artifacts" / "iforest_model.joblib"
+    model_path = repo_root / "ml-engine" / "artifacts" / "iforest_v2.npz"
     if not model_path.exists():
-        pytest.skip("Production artifact iforest_model.joblib not present")
+        pytest.skip("Production artifact iforest_v2.npz not present")
 
     detector = AnomalyDetector(model_path=model_path)
     assert detector.is_loaded

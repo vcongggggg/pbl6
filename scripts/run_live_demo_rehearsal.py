@@ -13,6 +13,7 @@ Cleanly terminates all 3 services upon completion.
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import sys
@@ -25,19 +26,31 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 LOG_PATH = ROOT_DIR / "docs" / "reports" / "demo_rehearsal_v3_run.log"
 
 
-def is_service_ready(url: str, timeout: float = 1.0) -> bool:
+def is_service_ready(
+    url: str,
+    timeout: float = 1.0,
+    extra_headers: dict[str, str] | None = None,
+) -> bool:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "PBL6-RehearsalChecker/3.0"})
+        headers = {"User-Agent": "PBL6-RehearsalChecker/3.0"}
+        if extra_headers:
+            headers.update(extra_headers)
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status in (200, 304, 404)
     except Exception:
         return False
 
 
-def wait_until_ready(name: str, url: str, max_wait: float = 35.0) -> bool:
+def wait_until_ready(
+    name: str,
+    url: str,
+    max_wait: float = 35.0,
+    extra_headers: dict[str, str] | None = None,
+) -> bool:
     deadline = time.time() + max_wait
     while time.time() < deadline:
-        if is_service_ready(url):
+        if is_service_ready(url, extra_headers=extra_headers):
             print(f"  [READY] {name} is alive at {url}")
             return True
         time.sleep(0.5)
@@ -61,6 +74,21 @@ def terminate_process(proc: subprocess.Popen[str] | subprocess.Popen[bytes] | No
             pass
 
 
+def _load_dotenv_if_present() -> None:
+    env_file = ROOT_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and val and not os.environ.get(key):
+            os.environ[key] = val
+
+
 def main() -> int:
     print("\n" + "=" * 78)
     print(" [C5] PBL6 v3.0 LIVE DEMO REHEARSAL ORCHESTRATOR")
@@ -70,19 +98,27 @@ def main() -> int:
     import shutil
     import tempfile
 
+    _load_dotenv_if_present()
+    required = ("ADMIN_API_KEY", "DASHBOARD_ADMIN_USER", "DASHBOARD_ADMIN_PASS")
+    missing = [k for k in required if not os.environ.get(k, "").strip()]
+    if missing:
+        print(
+            f"[ERROR] Missing required environment variable(s): {', '.join(missing)}. "
+            "Set them in .env or export them before running rehearsal."
+        )
+        return 1
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="pbl6_c5_rehearsal_"))
     db_file = tmp_dir / "rehearsal_waf.db"
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
-    env["ADMIN_API_KEY"] = "dev-admin-secret-key-change-me"
     env["TARGET_API_URL"] = "http://127.0.0.1:5000"
     env["WAF_MODE"] = "ACTIVE_BLOCKING"
     env["RATE_LIMIT_ENABLED"] = "true"
     env["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
     env["PORT"] = "3000"
     env["BACKEND_URL"] = "http://127.0.0.1:8000"
-    env["NEXT_PUBLIC_API_BASE_URL"] = "http://127.0.0.1:8000"
 
     procs: list[tuple[str, subprocess.Popen[Any]]] = []
 
@@ -120,7 +156,7 @@ def main() -> int:
         d_env = dict(env)
         npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
         p_dash = subprocess.Popen(
-            [npm_cmd, "run", "start", "--", "-p", "3000"],
+            [npm_cmd, "run", "start", "--", "-H", "127.0.0.1", "-p", "3000"],
             cwd=str(ROOT_DIR / "dashboard"),
             env=d_env,
             stdout=subprocess.DEVNULL,
@@ -130,9 +166,17 @@ def main() -> int:
 
         # Wait for health checks
         print("\nWaiting for all 3 services to respond...")
+        dash_token = base64.b64encode(
+            f"{env['DASHBOARD_ADMIN_USER']}:{env['DASHBOARD_ADMIN_PASS']}".encode("utf-8")
+        ).decode("ascii")
         v_ok = wait_until_ready("Vulnerable API", "http://127.0.0.1:5000/api/v1/vulnerable/openapi.json", 25.0)
         g_ok = wait_until_ready("WAF Gateway", "http://127.0.0.1:8000/health", 25.0)
-        d_ok = wait_until_ready("SOC Dashboard", "http://127.0.0.1:3000", 25.0)
+        d_ok = wait_until_ready(
+            "SOC Dashboard",
+            "http://127.0.0.1:3000",
+            25.0,
+            extra_headers={"Authorization": f"Basic {dash_token}"},
+        )
 
         if not (v_ok and g_ok and d_ok):
             print(f"\n[ERROR] Service health check failed: Vuln={v_ok}, Gateway={g_ok}, Dashboard={d_ok}")
@@ -150,7 +194,7 @@ def main() -> int:
             "--gateway-url",
             "http://127.0.0.1:8000",
             "--api-key",
-            "dev-admin-secret-key-change-me",
+            env["ADMIN_API_KEY"],
         ]
 
         res = subprocess.run(

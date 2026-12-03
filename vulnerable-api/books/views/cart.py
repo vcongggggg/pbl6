@@ -74,7 +74,17 @@ def update_cart(request):
                 if n <= 0:
                     del cart[key]
                 else:
-                    cart[key] = n
+                    try:
+                        book_pk = int(str(key).split("_", 1)[0])
+                        stock = Book.objects.filter(pk=book_pk).values_list("stock", flat=True).first()
+                        if stock is not None:
+                            n = min(n, max(stock, 0))
+                    except (TypeError, ValueError):
+                        pass
+                    if n <= 0:
+                        del cart[key]
+                    else:
+                        cart[key] = n
             except (TypeError, ValueError):
                 pass
     _set_cart(request, cart)

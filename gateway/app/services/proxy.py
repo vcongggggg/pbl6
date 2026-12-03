@@ -28,6 +28,10 @@ SENSITIVE_GATEWAY_HEADERS = {
     "x-api-key",
 }
 
+# Response headers stripped before returning upstream responses to clients
+# (httpx already decompresses gzip/brotli bodies into upstream_response.content)
+RESPONSE_STRIP_HEADERS = HOP_BY_HOP_HEADERS | {"content-encoding"}
+
 
 def filter_request_headers(
     request_headers: dict[str, str] | list[tuple[str, str]],
@@ -42,20 +46,11 @@ def filter_request_headers(
     return filtered
 
 
-def filter_response_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
-    """Strip hop-by-hop response headers (single-value dict helper for backward compatibility)."""
-    filtered: dict[str, str] = {}
-    for key, value in upstream_headers.items():
-        if key.lower() not in HOP_BY_HOP_HEADERS:
-            filtered[key] = value
-    return filtered
-
-
 def filter_response_header_items(upstream_headers: httpx.Headers) -> list[tuple[str, str]]:
-    """Strip hop-by-hop response headers while preserving multi-value headers like Set-Cookie (SEC-PBL6-007)."""
+    """Strip hop-by-hop and content-encoding response headers while preserving multi-value headers like Set-Cookie (SEC-PBL6-007)."""
     items: list[tuple[str, str]] = []
     for key, value in upstream_headers.multi_items():
-        if key.lower() not in HOP_BY_HOP_HEADERS:
+        if key.lower() not in RESPONSE_STRIP_HEADERS:
             items.append((key, value))
     return items
 
@@ -108,24 +103,72 @@ class ProxyService:
         close_client = self._client is None
         client = self.get_client()
         start_time = time.perf_counter()
+        max_resp_bytes = int(getattr(self.settings, "max_response_body_bytes", 10485760))
+
+        def _too_large_response() -> tuple[Response, float, int]:
+            latency_ms = round((time.perf_counter() - start_time) * 1000.0, 3)
+            resp = JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "error": {
+                        "code": "RESPONSE_TOO_LARGE",
+                        "message": f"Upstream response body exceeded {max_resp_bytes} byte buffer limit.",
+                    },
+                },
+                headers={"X-Request-ID": request_id},
+            )
+            return resp, latency_ms, len(resp.body)
 
         try:
-            upstream_response = await client.request(
-                method=request.method,
-                url=target_url,
-                headers=forward_headers,
-                content=body_bytes if body_bytes else None,
-            )
+            if type(client) is httpx.AsyncClient:
+                async with client.stream(
+                    method=request.method,
+                    url=target_url,
+                    headers=forward_headers,
+                    content=body_bytes if body_bytes else None,
+                ) as upstream_response:
+                    cl_raw = upstream_response.headers.get("content-length")
+                    # Wave 7 S-02: HEAD responses have no body, so a large
+                    # Content-Length must not trigger a false 502.
+                    if (
+                        request.method.upper() != "HEAD"
+                        and cl_raw
+                        and cl_raw.isdigit()
+                        and int(cl_raw) > max_resp_bytes
+                    ):
+                        return _too_large_response()
+                    chunks: list[bytes] = []
+                    total_resp_bytes = 0
+                    async for chunk in upstream_response.aiter_bytes():
+                        total_resp_bytes += len(chunk)
+                        if total_resp_bytes > max_resp_bytes:
+                            return _too_large_response()
+                        chunks.append(chunk)
+                    response_content = b"".join(chunks)
+                    resp_status = upstream_response.status_code
+                    resp_header_items = filter_response_header_items(upstream_response.headers)
+            else:
+                upstream_response = await client.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=forward_headers,
+                    content=body_bytes if body_bytes else None,
+                )
+                response_content = upstream_response.content
+                if len(response_content) > max_resp_bytes:
+                    return _too_large_response()
+                resp_status = upstream_response.status_code
+                resp_header_items = filter_response_header_items(upstream_response.headers)
 
             latency_ms = round((time.perf_counter() - start_time) * 1000.0, 3)
-            response_content = upstream_response.content
             response_size = len(response_content)
 
             response = Response(
                 content=response_content,
-                status_code=upstream_response.status_code,
+                status_code=resp_status,
             )
-            for key, value in filter_response_header_items(upstream_response.headers):
+            for key, value in resp_header_items:
                 response.headers.append(key, value)
             response.headers["X-Request-ID"] = request_id
             return response, latency_ms, response_size

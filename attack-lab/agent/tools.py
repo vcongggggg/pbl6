@@ -1,19 +1,324 @@
-"""Tool Registry and DAST Wrappers for the Offensive AI Red Team Agent.
-
-Task 10.3: Provides HTTP Dispatching, telemetry collection, and DAST
-(e.g., SQLMap REST API) integration for automated testing against WAF Gateway.
-"""
-
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import random
+import re
+import threading
 import time
+import urllib.parse
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 
 logger = logging.getLogger("attack_lab.agent.tools")
+
+# User-Agent cố định của lab (dùng khi không xoay UA — hành vi mặc định cũ).
+LAB_USER_AGENT = "PBL6-AttackLab-RedTeamAgent/1.0"
+
+# Pool User-Agent trình duyệt thật — chỉ dùng khi bật xoay UA (stealth).
+# Mục đích lab: đo xem WAF có luật nào dựa vào UA / fingerprint hay không.
+DEFAULT_USER_AGENTS: tuple[str, ...] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edge/131.0.0.0 Safari/537.36",
+)
+
+
+def pick_user_agent(rng: random.Random, pool: Sequence[str] | None = None) -> str:
+    """Chọn một User-Agent ngẫu nhiên từ pool (seed được để test lặp lại được)."""
+    candidates = list(pool) if pool else list(DEFAULT_USER_AGENTS)
+    return rng.choice(candidates)
+
+
+def random_xff_ip(rng: random.Random) -> str:
+    """Sinh IP riêng (RFC1918) ngẫu nhiên cho header X-Forwarded-For (chỉ dùng trong lab).
+
+    Mục đích: kiểm thử luật WAF dựa trên IP nguồn. Không bao giờ dùng IP thật
+    của người khác; chỉ sinh IP trong dải 10/8 và 192.168/16.
+    """
+    if rng.random() < 0.5:
+        return f"10.{rng.randint(0, 255)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+    return f"192.168.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+
+
+# Dấu hiệu nội dung file khi khai thác path traversal thành công (vd: đọc
+# được /etc/passwd hoặc settings/base.py của Django).
+_TRAVERSAL_CONTENT_SIGNS: tuple[str, ...] = (
+    r"root:x:0:0",
+    r"root:.*:0:0:",
+    r"SECRET_KEY\s*=",
+    r"INSTALLED_APPS\s*=",
+    r"DATABASES\s*=",
+    r"\[extensions\]",
+)
+
+# Dấu hiệu output lệnh khi command injection thành công (vd: `id`, `whoami`,
+# `ping` — output thật của lệnh, không phải echo lại payload).
+_CMD_OUTPUT_SIGNS: tuple[str, ...] = (
+    r"uid=\d+\(",
+    r"gid=\d+\(",
+    r"bytes from \d",
+    r"ttl=\d+",
+    r"(?m)^root$",
+)
+
+
+def needs_exploitation_confirmation(family: str) -> bool:
+    """True khi verdict EXPLOITED của họ này phải có bằng chứng xác nhận
+    (confirm_exploitation) mới được giữ — áp dụng cho XSS, traversal và
+    command injection, nơi keyword heuristic rất dễ false positive. SQLi
+    giữ nguyên vì đã có blind/OOB; SSRF có OOB; auth bypass / BOLA / mass
+    assignment có tín hiệu riêng (token, dữ liệu đối tượng) đủ mạnh.
+    """
+    fam = (family or "").upper()
+    return (
+        "XSS" in fam
+        or "TRAVERSAL" in fam
+        or "PATH" in fam
+        or "LFI" in fam
+        or "CMD" in fam
+        or "COMMAND" in fam
+        or "SSTI" in fam
+        or "XXE" in fam
+        or "UPLOAD" in fam
+    )
+
+
+def confirm_exploitation(
+    family: str,
+    payload: str,
+    body_text: str,
+    status_code: int | None = None,
+    content_type: str | None = None,
+) -> bool:
+    """Xác nhận khai thác thành công bằng bằng chứng trong response, thay vì
+    chỉ tin keyword heuristic (verdict EXPLOITED cũ).
+
+    - XSS: canary `PBL6_XSS` trong payload xuất hiện NGUYÊN VĂN (không qua
+      html.unescape) trong ngữ cảnh thực thi — thẻ `<script>` thô, event
+      handler (`on*=...`) hoặc `javascript:` URL — trên response 2xx
+      text/html. Trang đã escape (`&lt;script&gt;...`) hoặc API JSON chỉ
+      echo lại canary trong `{"error": ...}` KHÔNG được tính: đó là phản
+      chiếu đã vô hại, không phải XSS thật. Chỉ canary mới được tính: kiểm
+      tra thẻ `<script` chung chung sẽ false positive vì trang bình thường
+      cũng chứa thẻ script. Mọi payload XSS do tool sinh ra đều mang
+      canary này (baseline + mọi tamper đều giữ nguyên nó).
+    - Traversal: response chứa nội dung thật của file đích (dòng `root:x:0:0`
+      của /etc/passwd, `SECRET_KEY`/`INSTALLED_APPS` của settings/base.py...).
+    - Command injection: response chứa output thật của lệnh (`uid=...`,
+      `gid=...`, `bytes from ...`, `ttl=...`, dòng `root` của `whoami`).
+    - SQLi và họ khác: False — SQLi đã có xác nhận riêng bằng time-based
+      blind (BlindVerifier) và OOB; các họ còn lại chưa có cơ chế xác nhận.
+
+    Khi caller truyền status_code thì chỉ xác nhận trên 2xx (response 403
+    của WAF echo lại payload KHÔNG phải khai thác thành công). Trả False
+    khi body trống hoặc không khớp dấu hiệu nào. Đây là tín hiệu xác nhận
+    (confirmation), không phải chẩn đoán tuyệt đối: phản chiếu vẫn có thể
+    chưa đủ để thực thi (vd: XSS bị CSP chặn), nhưng đã mạnh hơn nhiều so
+    với việc chỉ thấy keyword trong response.
+    """
+    if not body_text or not payload:
+        return False
+    if status_code is not None and not (200 <= status_code < 300):
+        return False
+    fam = (family or "").upper()
+    if "XSS" in fam:
+        if content_type is not None:
+            ctype = content_type.lower()
+            if "text/html" not in ctype and "application/xhtml+xml" not in ctype:
+                return False
+        raw = body_text.lower()
+        sent = payload.lower()
+        if "pbl6_xss" not in sent or "pbl6_xss" not in raw:
+            return False
+        # Canary phải nằm trong ngữ cảnh thực thi CHƯA escape: thẻ <script>
+        # thô, event handler, hoặc javascript: URL. Dạng đã escape
+        # (&lt;script&gt;...) không khớp các mẫu này nên bị loại.
+        if re.search(r"<script[^>]*>[^<]*pbl6_xss", raw, re.DOTALL):
+            return True
+        if re.search(r"on\w+\s*=\s*[^>]*pbl6_xss", raw):
+            return True
+        if re.search(r"javascript\s*:[^>]*pbl6_xss", raw):
+            return True
+        return False
+    if "TRAVERSAL" in fam or "PATH" in fam or "LFI" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
+    if "CMD" in fam or "COMMAND" in fam:
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _CMD_OUTPUT_SIGNS)
+    if "SSTI" in fam:
+        # Biểu thức 7*7 (hoặc 7+7+...) phải ĐƯỢC TÍNH: body chứa 49 nhưng
+        # KHÔNG chứa nguyên văn chuỗi template đã gửi (nếu echo nguyên văn
+        # thì chưa chứng minh template được thực thi).
+        if "7*7" not in payload and "7+7" not in payload:
+            return False
+        return bool(re.search(r"\b49\b", body_text)) and payload not in body_text
+    if "XXE" in fam:
+        # Đọc được nội dung file thật qua external entity (cùng dấu hiệu
+        # như traversal: /etc/passwd, settings...).
+        return any(re.search(pat, body_text, re.IGNORECASE) for pat in _TRAVERSAL_CONTENT_SIGNS)
+    if "UPLOAD" in fam:
+        # Nội dung file đính kèm chứa canary PBL6_UPLOAD xuất hiện trong
+        # response (file được lưu/trả lại) — chứng minh upload thành công.
+        # Canary nằm trong nội dung file (upload_content), không nằm trong
+        # tên file (payload), nên chỉ kiểm tra body.
+        return "PBL6_UPLOAD" in body_text
+    if "BRUTE" in fam:
+        # Mật khẩu thử đăng nhập thành công: response chứa token phiên
+        # (access_token/token/jwt/...) — chứng minh credential đó hợp lệ.
+        try:
+            data = json.loads(body_text)
+        except Exception:
+            return False
+        return _extract_token_from_json(data) is not None
+    return False
+
+
+# Các key JSON thường chứa token sau khi login thành công (thử theo thứ tự,
+# cả ở cấp gốc lẫn trong dict "data").
+_TOKEN_JSON_KEYS: tuple[str, ...] = ("access_token", "access", "token", "jwt", "auth_token")
+
+
+def _extract_token_from_json(data: Any) -> str | None:
+    """Tìm token trong body JSON trả về sau login (gốc hoặc lồng trong "data")."""
+    if not isinstance(data, dict):
+        return None
+    for key in _TOKEN_JSON_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    nested = data.get("data")
+    if isinstance(nested, dict):
+        for key in _TOKEN_JSON_KEYS:
+            value = nested.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+@dataclass
+class AuthSession:
+    """Phiên đăng nhập cho chiến dịch: login một lần, giữ cookie + bearer
+    token cho mọi request sau đó, tự login lại khi gặp 401.
+
+    Cookie phiên (Set-Cookie) được giữ tự động bởi httpx.Client dùng chung
+    (client có sẵn cookie jar). Token JSON (access_token/...) được gắn vào
+    header Authorization cho mọi request. Nếu server chỉ dùng cookie thì
+    token là None và phiên vẫn hoạt động nhờ cookie jar.
+    """
+
+    base_url: str = "http://localhost:8000"
+    login_path: str = "/api/v1/vulnerable/auth/login/"
+    username: str = ""
+    password: str = ""
+    username_field: str = "username"
+    password_field: str = "password"
+    token: str | None = None
+    header_name: str = "Authorization"
+    scheme: str = "Bearer"
+    proxy_prefix: str = "/api/proxy"
+    timeout: float = 5.0
+    # Trạng thái runtime (không truyền qua constructor khi dùng dataclass).
+    logged_in: bool = False
+    login_attempts: int = 0
+
+    def _login_url(self) -> str:
+        path = "/" + str(self.login_path).lstrip("/")
+        if self.proxy_prefix:
+            return f"{self.base_url.rstrip('/')}/{self.proxy_prefix.strip('/')}{path}"
+        return f"{self.base_url.rstrip('/')}{path}"
+
+    def auth_headers(self) -> dict[str, str]:
+        """Header xác thực cho mọi request (rỗng khi chưa có token)."""
+        if self.token:
+            return {self.header_name: f"{self.scheme} {self.token}".strip()}
+        return {}
+
+    def _store_login_response(self, resp: Any) -> bool:
+        """Ghi nhận kết quả login: trích token JSON nếu có; cookie do client giữ.
+
+        Token LUÔN phản ánh lần login thành công mới nhất: có token thì cập
+        nhật, không có (app chỉ dùng cookie) thì xóa token cũ — nếu giữ
+        token hết hạn của lần trước, request sau sẽ gửi kèm Bearer hết hạn
+        dù cookie phiên đã đúng. Login thất bại thì không đụng tới token
+        (trả False sớm ở trên), để request đang chạy song song không bị
+        mất header giữa chừng.
+        """
+        if getattr(resp, "status_code", 0) < 200 or getattr(resp, "status_code", 0) >= 300:
+            return False
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        found = _extract_token_from_json(data)
+        self.token = found
+        self.logged_in = True
+        return True
+
+    def login(self, client: httpx.Client) -> bool:
+        """Login đồng bộ bằng httpx.Client dùng chung (giữ cookie)."""
+        if not self.username and not self.password:
+            # Chỉ có token tĩnh (không có tài khoản): không cần gọi login.
+            return self.token is not None
+        self.login_attempts += 1
+        try:
+            resp = client.request(
+                "POST",
+                self._login_url(),
+                json={self.username_field: self.username, self.password_field: self.password},
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            self.logged_in = False
+            return False
+        ok = self._store_login_response(resp)
+        if not ok:
+            logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+            self.logged_in = False
+        return ok
+
+    async def login_async(self, client: httpx.AsyncClient) -> bool:
+        """Login bất đồng bộ (dùng cho web console, client async dùng chung)."""
+        if not self.username and not self.password:
+            # Chỉ có token tĩnh (không có tài khoản): không cần gọi login.
+            return self.token is not None
+        self.login_attempts += 1
+        try:
+            resp = await client.request(
+                "POST",
+                self._login_url(),
+                json={self.username_field: self.username, self.password_field: self.password},
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            logger.warning("Auth login failed (%s): %s", self._login_url(), exc)
+            self.logged_in = False
+            return False
+        ok = self._store_login_response(resp)
+        if not ok:
+            logger.warning("Auth login rejected: HTTP %s", getattr(resp, "status_code", "?"))
+            self.logged_in = False
+        return ok
+
+    def refresh(self, client: httpx.Client) -> bool:
+        """Login lại sau khi token hết hạn (gọi khi gặp 401).
+
+        KHÔNG xóa token trước khi gọi login: request khác đang chạy song
+        song sẽ đọc auth_headers() giữa chừng và gửi đi không kèm token.
+        Token chỉ được cập nhật khi login mới thành công (xem
+        _store_login_response); login thất bại thì giữ nguyên token cũ.
+        """
+        return self.login(client)
+
+    async def refresh_async(self, client: httpx.AsyncClient) -> bool:
+        """Login lại (bản async) — xem refresh(): không xóa token trước await."""
+        return await self.login_async(client)
 
 
 @dataclass
@@ -33,6 +338,8 @@ class DispatchResult:
     confirmed_bypass: bool = False
     headers: dict[str, str] = field(default_factory=dict)
     error_message: str | None = None
+    # User-Agent thực tế đã gửi đi trong request này (để báo cáo stealth kiểm chứng được).
+    user_agent: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize dispatch result to dictionary format."""
@@ -48,11 +355,59 @@ class HttpDispatcher:
         proxy_prefix: str = "/api/proxy",
         timeout: float = 5.0,
         client: httpx.Client | None = None,
+        rotate_ua: bool = False,
+        user_agents: Sequence[str] | None = None,
+        jitter: tuple[float, float] | None = None,
+        xff_rotate: bool = False,
+        seed: int | None = None,
+        auth: AuthSession | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 0.5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.proxy_prefix = proxy_prefix
+        clean_prefix = str(proxy_prefix or "").strip("/")
+        self.proxy_prefix = f"/{clean_prefix}" if clean_prefix else ""
         self.timeout = timeout
+        # Đã loại bỏ tham số proxies cũ gây lỗi trên httpx >= 0.28.0
         self._client = client or httpx.Client(timeout=timeout)
+        # Stealth (mặc định TẮT để giữ hành vi cũ): xoay UA + jitter + XFF.
+        self.rotate_ua = rotate_ua
+        self.user_agents = list(user_agents) if user_agents else list(DEFAULT_USER_AGENTS)
+        self.jitter = jitter
+        self.xff_rotate = xff_rotate
+        self._rng = random.Random(seed)
+        self.last_user_agent: str | None = None
+        # Khóa cho chạy song song (--concurrency > 1): random.Random không
+        # thread-safe, cookie jar + token dùng chung cũng vậy — mọi thread
+        # đi qua cùng dispatcher phải khóa khi xoay UA/XFF/jitter và khi
+        # login lại sau 401 (xem dispatch()).
+        self._rng_lock = threading.Lock()
+        self._auth_lock = threading.Lock()
+        # Phiên đăng nhập (tùy chọn): login trước, gắn token vào mọi request,
+        # login lại 1 lần khi gặp 401. Cookie phiên do client giữ tự động.
+        self.auth = auth
+        # Retry: gửi lại khi lỗi mạng (status 0) hoặc 429/5xx, backoff hàm mũ
+        # (0.5s, 1s, 2s... tối đa 5s/lần). Mặc định 0 = không retry (hành vi cũ).
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+
+    def login(self) -> bool:
+        """Login bằng phiên AuthSession đã gắn (False khi không có phiên)."""
+        if self.auth is None:
+            return False
+        return self.auth.login(self._client)
+
+    @property
+    def client(self) -> httpx.Client:
+        """httpx.Client dùng chung (giữ cookie phiên) — để crawler dùng chung
+        phiên đăng nhập thay vì tạo client mới."""
+        return self._client
+
+    def _next_user_agent(self) -> str:
+        if not self.rotate_ua:
+            return LAB_USER_AGENT
+        with self._rng_lock:
+            return pick_user_agent(self._rng, self.user_agents)
 
     def dispatch(
         self,
@@ -63,87 +418,191 @@ class HttpDispatcher:
         data: Any = None,
         headers: dict[str, str] | None = None,
         bypass_detection_keywords: list[str] | None = None,
+        files: dict[str, Any] | None = None,
+        content: Any = None,
     ) -> DispatchResult:
-        """Send an HTTP request via the WAF proxy endpoint and parse security telemetry."""
+        """Send an HTTP request via the WAF proxy endpoint and parse security telemetry.
+
+        files: multipart file đính kèm, dạng httpx {field: (filename, content, content_type)}.
+        content: body thô (str/bytes, vd XML) — gửi qua httpx ``content=``
+        thay vì ``data=`` (httpx deprecated data dạng str).
+        """
         normalized_path = path.lstrip("/")
         if self.proxy_prefix:
             target_url = f"{self.base_url}{self.proxy_prefix}/{normalized_path}"
         else:
             target_url = f"{self.base_url}/{normalized_path}"
 
-        req_headers = {"User-Agent": "PBL6-AttackLab-RedTeamAgent/1.0"}
+        req_headers = {"User-Agent": self._next_user_agent()}
         if headers:
             req_headers.update(headers)
+        # Gắn token phiên (không đè header Authorization đã truyền tường minh).
+        req_header_keys_lower = {k.lower() for k in req_headers}
+        if self.auth is not None and self.auth.header_name.lower() not in req_header_keys_lower:
+            req_headers.update(self.auth.auth_headers())
+        if self.xff_rotate and "x-forwarded-for" not in req_header_keys_lower:
+            with self._rng_lock:
+                req_headers["X-Forwarded-For"] = random_xff_ip(self._rng)
+        with self._rng_lock:
+            self.last_user_agent = req_headers["User-Agent"]
 
-        start_time = time.perf_counter()
-        try:
-            resp = self._client.request(
-                method=method.upper(),
-                url=target_url,
-                params=params,
-                json=json_data,
-                data=data,
-                headers=req_headers,
-            )
+        old_token = self.auth.token if self.auth is not None else None
+        old_attempts = self.auth.login_attempts if self.auth is not None else 0
+        result = self._request_once(
+            method=method,
+            target_url=target_url,
+            params=params,
+            json_data=json_data,
+            data=data,
+            req_headers=req_headers,
+            bypass_detection_keywords=bypass_detection_keywords,
+            files=files,
+            content=content,
+        )
+        # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request đó.
+        # Double-checked locking: thread khác có thể đã login lại trong lúc
+        # thread này chờ khóa — khi đó dùng phiên mới gửi lại, khỏi login
+        # lần nữa (tránh spam login / khóa tài khoản). App chỉ dùng cookie
+        # (token luôn None) thì nhận biết qua login_attempts tăng + logged_in.
+        if (
+            result.status_code == 401
+            and self.auth is not None
+            and (self.auth.username or self.auth.password)
+        ):
+            _refreshed = False
+            with self._auth_lock:
+                if (self.auth.token is not None and self.auth.token != old_token) or (
+                    self.auth.login_attempts != old_attempts and self.auth.logged_in
+                ):
+                    req_headers.update(self.auth.auth_headers())
+                    _refreshed = True
+                elif self.auth.login(self._client):
+                    req_headers.update(self.auth.auth_headers())
+                    _refreshed = True
+                else:
+                    return result
+            # Gửi lại request đích NGOÀI khóa: _request_once() retry kèm
+            # sleep jitter/backoff — giữ khóa trong lúc đó sẽ chặn mọi
+            # thread khác (nhất là khi request đích chậm).
+            if _refreshed:
+                result = self._request_once(
+                    method=method,
+                    target_url=target_url,
+                    params=params,
+                    json_data=json_data,
+                    data=data,
+                    req_headers=req_headers,
+                    bypass_detection_keywords=bypass_detection_keywords,
+                    files=files,
+                    content=content,
+                )
+        return result
+
+    def _request_once(
+        self,
+        method: str,
+        target_url: str,
+        params: dict[str, Any] | None = None,
+        json_data: dict[str, Any] | None = None,
+        data: Any = None,
+        req_headers: dict[str, str] | None = None,
+        bypass_detection_keywords: list[str] | None = None,
+        files: dict[str, Any] | None = None,
+        content: Any = None,
+    ) -> DispatchResult:
+        """Một lần gửi request (kèm jitter) + parse telemetry, không retry."""
+        req_headers = dict(req_headers or {})
+
+        # Jitter: trễ ngẫu nhiên trước mỗi request để phá nhịp đều đặn (chỉ khi bật).
+        if self.jitter:
+            lo, hi = self.jitter
+            with self._rng_lock:
+                delay = self._rng.uniform(min(lo, hi), max(lo, hi))
+            if delay > 0:
+                time.sleep(delay)
+
+        # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ, tối đa 5s).
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            start_time = time.perf_counter()
+            try:
+                resp = self._client.request(
+                    method=method.upper(),
+                    url=target_url,
+                    params=params,
+                    json=json_data,
+                    data=data,
+                    content=content,
+                    headers=req_headers,
+                    files=files,
+                )
+            except Exception as exc:
+                last_exc = exc
+                latency_ms = (time.perf_counter() - start_time) * 1000.0
+                logger.warning("HTTP dispatch connection error to %s: %s", target_url, exc)
+                if attempt < self.max_retries:
+                    time.sleep(min(5.0, self.retry_backoff_s * (2 ** attempt)))
+                    continue
+                return DispatchResult(
+                    status_code=0,
+                    response_body="",
+                    latency_ms=latency_ms,
+                    is_blocked=False,
+                    error_message=str(exc),
+                    user_agent=req_headers["User-Agent"],
+                )
             latency_ms = (time.perf_counter() - start_time) * 1000.0
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                logger.debug(
+                    "HTTP %s on %s — retry %d/%d",
+                    resp.status_code, target_url, attempt + 1, self.max_retries,
+                )
+                time.sleep(min(5.0, self.retry_backoff_s * (2 ** attempt)))
+                continue
             return self._parse_response(
                 resp=resp,
                 latency_ms=latency_ms,
                 bypass_keywords=bypass_detection_keywords,
+                user_agent=req_headers["User-Agent"],
             )
-        except Exception as exc:
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-            logger.warning("HTTP dispatch connection error to %s: %s", target_url, exc)
-            return DispatchResult(
-                status_code=0,
-                response_body="",
-                latency_ms=latency_ms,
-                is_blocked=False,
-                error_message=str(exc),
-            )
+        # Không tới được đây (mọi nhánh đều return), giữ để type-checker yên tâm.
+        return DispatchResult(
+            status_code=0,
+            response_body="",
+            latency_ms=0.0,
+            is_blocked=False,
+            error_message=str(last_exc) if last_exc else "unknown dispatch error",
+            user_agent=req_headers["User-Agent"],
+        )
 
     def _parse_response(
         self,
         resp: httpx.Response,
         latency_ms: float,
         bypass_keywords: list[str] | None = None,
+        user_agent: str | None = None,
     ) -> DispatchResult:
         """Parse WAF Gateway telemetry headers and payload body."""
         resp_headers = dict(resp.headers)
         body_text = resp.text
         status = resp.status_code
 
-        # Extract WAF headers
-        waf_action = resp_headers.get("x-waf-action")
-        waf_decision = resp_headers.get("x-waf-decision")
-        waf_ml_type = resp_headers.get("x-waf-ml-type")
+        waf_action = None
+        waf_decision = None
+        waf_ml_type = None
         request_id = resp_headers.get("x-request-id")
-
         threat_score: float | None = None
-        raw_score = resp_headers.get("x-waf-risk-score") or resp_headers.get("x-threat-score")
-        if raw_score:
-            try:
-                threat_score = float(raw_score)
-            except ValueError:
-                threat_score = None
 
         blocked_reason: str | None = None
-        is_blocked = (status in (403, 429)) or (waf_action in ("BLOCKED", "RATE_LIMIT"))
+        is_blocked = status in (403, 429)
 
-        # Try parsing JSON body for reason/attack_type
         if is_blocked:
             try:
                 data = resp.json()
                 blocked_reason = data.get("reason") or data.get("detail")
-                if threat_score is None and "threat_score" in data:
-                    threat_score = float(data["threat_score"])
-                if not waf_ml_type and "attack_type" in data:
-                    waf_ml_type = str(data["attack_type"])
             except Exception:
-                blocked_reason = body_text[:200] if body_text else "Forbidden by WAF"
+                blocked_reason = body_text[:200] if body_text else "Blocked by WAF"
 
-        # Evaluate confirmed bypass heuristics:
-        # Status must be 200/201 and not blocked by WAF.
         confirmed_bypass = False
         if 200 <= status < 300 and not is_blocked:
             if bypass_keywords:
@@ -164,6 +623,7 @@ class HttpDispatcher:
             request_id=request_id,
             confirmed_bypass=confirmed_bypass,
             headers=resp_headers,
+            user_agent=user_agent,
         )
 
     def close(self) -> None:
@@ -172,12 +632,27 @@ class HttpDispatcher:
 
 
 class SqlmapApiWrapper:
-    """REST Client for sqlmapapi daemon (e.g. running at localhost:8775)."""
+    """REST Client for sqlmapapi daemon (e.g. running at localhost:8775).
 
-    def __init__(self, api_url: str = "http://localhost:8775", timeout: float = 5.0) -> None:
+    sqlmap bản mới bắt buộc Basic auth cho REST API server
+    (``sqlmapapi -s --username ... --password ...``) — truyền username
+    + password vào đây để wrapper gửi kèm mọi request; không truyền thì
+    gọi không xác thực như trước (tương thích daemon cũ / fake test).
+    """
+
+    def __init__(
+        self,
+        api_url: str = "http://localhost:8775",
+        timeout: float = 5.0,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> None:
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
-        self._client = httpx.Client(timeout=timeout)
+        self.username = username
+        self.password = password
+        auth = (username, password) if username and password else None
+        self._client = httpx.Client(timeout=timeout, auth=auth)
 
     def create_task(self) -> str | None:
         """Create a new SQLMap scanning task."""
@@ -230,6 +705,19 @@ class SqlmapApiWrapper:
             logger.debug("Failed to fetch SQLMap data on task %s: %s", task_id, exc)
         return {"data": [], "success": False}
 
+    def get_scan_log(self, task_id: str) -> list[dict[str, Any]]:
+        """Fetch sqlmap log lines for a task (``/scan/<taskid>/log``).
+
+        Trả về [] khi daemon không trả log (lỗi mạng / task đã xóa).
+        """
+        try:
+            resp = self._client.get(f"{self.api_url}/scan/{task_id}/log")
+            if resp.status_code == 200:
+                return list(resp.json().get("log") or [])
+        except Exception as exc:
+            logger.debug("Failed to fetch SQLMap log on task %s: %s", task_id, exc)
+        return []
+
     def delete_task(self, task_id: str) -> bool:
         """Release and delete a task."""
         try:
@@ -243,23 +731,124 @@ class SqlmapApiWrapper:
         self._client.close()
 
 
-class ToolRegistry:
-    """Central registry of offensive tools available to the Red Team Agent."""
+def build_request_parts(
+    case: dict[str, Any],
+    payload_value: str,
+    base_url: str | None = None,
+) -> tuple[
+    str,
+    str,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    str | None,
+    dict[str, str] | None,
+]:
+    """Single canonical HTTP request packer shared by runner CLI and web_ui console (A-28).
 
-    def __init__(self) -> None:
-        self._tools: dict[str, Any] = {}
+    Returns:
+        (method, target_url_or_path, params, json_data, form_data, files, content, headers)
+    """
+    endpoint = str(case.get("endpoint") or "/")
+    method = str(case.get("method") or "GET").upper()
+    param_name = str(case.get("param_name") or "")
+    request_type = str(case.get("request_type") or "query").lower()
+    extra_fields = dict(case.get("extra_fields") or {})
 
-    def register(self, name: str, tool_instance: Any) -> None:
-        """Register a tool instance under a given name."""
-        self._tools[name] = tool_instance
+    target_path = "/" + endpoint.lstrip("/")
+    params: dict[str, Any] | None = None
+    json_data: dict[str, Any] | None = None
+    form_data: dict[str, Any] | None = None
+    files: dict[str, Any] | None = None
+    content: str | None = None
+    headers: dict[str, str] | None = None
+    body_allowed = method in ("POST", "PUT", "PATCH", "DELETE")
 
-    def get(self, name: str) -> Any:
-        """Fetch a registered tool instance by name."""
-        if name not in self._tools:
-            raise KeyError(f"Tool '{name}' is not registered in ToolRegistry.")
-        return self._tools[name]
+    if request_type == "multipart":
+        content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
+        content_type = case.get("upload_content_type") or "application/octet-stream"
+        if param_name:
+            files = {param_name: (str(payload_value), content_multipart, content_type)}
+        form_data = dict(extra_fields) if extra_fields else None
+    elif request_type == "multipart-form":
+        form_data = dict(extra_fields) if extra_fields else None
+        if param_name:
+            files = {param_name: (None, str(payload_value))}
+    elif request_type == "xml":
+        content = str(payload_value)
+        headers = {"Content-Type": "application/xml"}
+    elif request_type == "graphql":
+        json_data = {"query": str(payload_value)}
+        if extra_fields:
+            json_data["variables"] = dict(extra_fields)
+    elif request_type == "path":
+        quoted_val = urllib.parse.quote(str(payload_value), safe="")
+        placeholder = f"{{{param_name}}}" if param_name else ""
+        if placeholder and placeholder in target_path:
+            target_path = target_path.replace(placeholder, quoted_val)
+        elif "{" in target_path and "}" in target_path:
+            target_path = re.sub(r"\{[^}]+\}", quoted_val, target_path)
+        if extra_fields:
+            json_data = dict(extra_fields)
+    elif request_type == "form" and body_allowed:
+        form_data = dict(extra_fields)
+        if param_name:
+            form_data[param_name] = payload_value
+        if not form_data:
+            form_data = None
+    elif request_type == "json" and body_allowed:
+        json_data = dict(extra_fields)
+        if param_name:
+            json_data[param_name] = payload_value
+        if not json_data:
+            json_data = None
+    else:
+        params = dict(extra_fields)
+        if param_name:
+            params[param_name] = payload_value
+        if not params:
+            params = None
 
-    def has(self, name: str) -> bool:
-        """Check if a tool is registered."""
-        return name in self._tools
+    if request_type != "path" and "{" in target_path and "}" in target_path:
+        target_path = re.sub(r"\{[^}]+\}", "1", target_path)
 
+    target = f"{base_url.rstrip('/')}{target_path}" if base_url is not None else target_path
+    return method, target, params, json_data, form_data, files, content, headers
+
+
+async def probe_websocket(url: str, payload: str, timeout: float = 5.0) -> dict[str, Any]:
+    """Probe WebSocket tối thiểu: bắt tay, gửi payload text, đọc 1 phản hồi.
+
+    Cần gói ``websockets`` (>= 17, đã có trong venv audit). Trả về dict:
+    {"connected": bool, "echoed": bool, "response": str | None,
+    "error": str | None}. "echoed" = True khi response chứa nguyên văn
+    payload (server echo lại). Không raise khi kết nối thất bại hay
+    timeout — lỗi ghi vào "error". Chưa nối vào campaign (chỉ có probe
+    + test): endpoint ws:// cần được recon phát hiện trước (việc sau).
+    """
+    try:
+        import websockets
+    except ImportError:
+        return {
+            "connected": False,
+            "echoed": False,
+            "response": None,
+            "error": "websockets chưa cài đặt (pip install websockets>=17)",
+        }
+    try:
+        async with websockets.connect(url, open_timeout=timeout) as ws:
+            await ws.send(payload)
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+            except TimeoutError:
+                return {"connected": True, "echoed": False, "response": None, "error": "timeout chờ phản hồi"}
+            response = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+            return {
+                "connected": True,
+                "echoed": payload in response,
+                "response": response,
+                "error": None,
+            }
+    except Exception as exc:  # noqa: BLE001 - probe thất bại là kết quả, không phải lỗi
+        return {"connected": False, "echoed": False, "response": None, "error": str(exc)[:300]}

@@ -226,7 +226,10 @@ def dashboard_books(request: HttpRequest) -> HttpResponse:
     if query:
         qs = qs.filter(Q(title__icontains=query) | Q(author__icontains=query))
     if category_id:
-        qs = qs.filter(category_id=category_id)
+        try:
+            qs = qs.filter(category_id=int(category_id))
+        except (TypeError, ValueError):
+            category_id = ""
     page = Paginator(qs.order_by("-created_at"), 20).get_page(request.GET.get("page", 1))
     return render(
         request,
@@ -363,7 +366,7 @@ def export_orders_csv(request):
     response["Content-Disposition"] = 'attachment; filename="orders.csv"'
     response.write("\ufeff")  # BOM for Excel
     writer = csv.writer(response)
-    writer.writerow(["Ma don", "Khach hang", "Trang thai", "Tong tien", "Giam gia", "Thanh toan", "Ngay dat", "Dia chi"])
+    writer.writerow(["Ma don", "Khach hang", "Trang thai", "Tong tien", "Giam gia", "Tong thanh toan", "Ngay dat", "Dia chi"])
     for order in Order.objects.select_related("user").order_by("-created_at"):
         writer.writerow([
             order.pk,

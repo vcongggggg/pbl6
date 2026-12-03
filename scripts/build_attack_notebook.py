@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+
 def create_notebook():
     cells = []
 
@@ -77,7 +78,7 @@ def create_notebook():
             "\n",
             "# Import modules từ Task 10.1, 10.2 và 10.3\n",
             "from environment import AttackGraph, AttackEnvironment, ACTIONS, ActionSpec, get_action  # noqa: E402\n",
-            "from agent.tools import HttpDispatcher, SqlmapApiWrapper, ToolRegistry  # noqa: E402\n",
+            "from agent.tools import HttpDispatcher, SqlmapApiWrapper  # noqa: E402\n",
             "from agent.evasion import TAMPER_CATALOG, EvasionEngine  # noqa: E402\n",
             "\n",
             "device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n",

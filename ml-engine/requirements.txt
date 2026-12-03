@@ -1,0 +1,9 @@
+# Core runtime dependencies (inline feature extraction & ML health sidecar)
+numpy>=1.26.0
+xgboost>=2.0.0
+
+# Training, benchmarking, and evaluation dependencies
+scikit-learn>=1.5.0
+pandas>=2.2.0
+lightgbm>=4.0.0
+joblib>=1.4.0

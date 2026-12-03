@@ -17,6 +17,7 @@ import re
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
 
@@ -53,15 +54,15 @@ logging.basicConfig(
 logger = logging.getLogger("ReconAgent")
 
 
-# Common candidate paths for OpenAPI / Swagger specs
+# Common candidate paths for OpenAPI / Swagger specs (public target paths only; blind to WAF routes)
 DEFAULT_SPEC_CANDIDATE_PATHS = [
-    "/api/proxy/api/v1/vulnerable/openapi.json",
-    "/api/proxy/openapi.json",
     "/api/v1/vulnerable/openapi.json",
+    "/swagger/v1/swagger.json",
     "/openapi.json",
     "/api/v1/openapi.json",
     "/swagger.json",
     "/v2/swagger.json",
+    "/v3/api-docs",
 ]
 
 
@@ -160,6 +161,16 @@ class APIReconAgent:
         self.verify_ssl = verify_ssl
         self.raw_spec: dict[str, Any] = {}
         self.resolved_components: dict[str, Any] = {}
+        self._last_transport_error: bool = False
+
+    @staticmethod
+    def _is_transport_error(exc: Exception) -> bool:
+        """Return True for network/DNS/timeout errors where retrying sibling paths is futile."""
+        if HTTPX_AVAILABLE and isinstance(exc, httpx.TransportError):
+            return True
+        if REQUESTS_AVAILABLE and isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+            return True
+        return isinstance(exc, (ConnectionError, TimeoutError, OSError))
 
     def fetch_spec_from_network(self) -> tuple[dict[str, Any], str]:
         """Attempt to fetch OpenAPI spec from target network endpoint."""
@@ -186,6 +197,9 @@ class APIReconAgent:
             except Exception as exc:
                 last_error = exc
                 logger.debug("Candidate %s failed: %s", candidate_url, exc)
+                if self._is_transport_error(exc):
+                    logger.debug("Aborting OpenAPI probe after transport error on %s", candidate_url)
+                    break
 
         raise ConnectionError(
             f"Failed to retrieve OpenAPI specification from {self.target_base_url}. "
@@ -225,6 +239,34 @@ class APIReconAgent:
                     return json.loads(response.read().decode("utf-8"))
                 raise ValueError(f"HTTP {response.status}")
 
+    def _http_get_text(self, url: str) -> str | None:
+        """Perform HTTP GET request returning text (follows redirects, capped at 300 KB)."""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; PBL6-ReconAgent/1.0)",
+            "Accept": "text/html,application/xhtml+xml,application/javascript,text/plain,*/*",
+        }
+        self._last_transport_error = False
+        try:
+            if HTTPX_AVAILABLE:
+                with httpx.Client(timeout=self.timeout, verify=self.verify_ssl, follow_redirects=True) as client:
+                    resp = client.get(url, headers=headers)
+                    if 200 <= resp.status_code < 300:
+                        return resp.text[:300_000]
+            elif REQUESTS_AVAILABLE:
+                resp = requests.get(url, headers=headers, timeout=self.timeout, verify=self.verify_ssl, allow_redirects=True)
+                if 200 <= resp.status_code < 300:
+                    return resp.text[:300_000]
+            else:
+                import urllib.request
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                    if 200 <= response.status < 300:
+                        return response.read(300_000).decode("utf-8", errors="replace")
+        except Exception as exc:
+            self._last_transport_error = self._is_transport_error(exc)
+            logger.debug("HTML/JS fetch failed for %s: %s", url, exc)
+        return None
+
     def resolve_ref(
         self,
         ref_path: str,
@@ -259,11 +301,28 @@ class APIReconAgent:
 
         fields: list[RequestBodyField] = []
         properties = schema.get("properties", {})
+        if not isinstance(properties, dict):
+            return fields
         required_list = schema.get("required", [])
+        if not isinstance(required_list, list):
+            required_list = []
 
         for prop_name, prop_def in properties.items():
+            if not isinstance(prop_def, dict):
+                fields.append(
+                    RequestBodyField(
+                        name=prop_name,
+                        field_type="string",
+                        required=prop_name in required_list,
+                        example=None,
+                        description=str(prop_def),
+                    )
+                )
+                continue
             if "$ref" in prop_def:
                 prop_def = self.resolve_ref(prop_def["$ref"])
+            if not isinstance(prop_def, dict):
+                continue
 
             prop_type = prop_def.get("type", "string")
             example = prop_def.get("example", prop_def.get("default", None))
@@ -550,6 +609,44 @@ class APIReconAgent:
                 )
             )
 
+        # 10. Server-Side Template Injection (SSTI)
+        ssti_params = ["template", "render", "name", "greeting", "page", "message"]
+        matched_ssti = [name for name in all_inputs if name in ssti_params]
+        if has_word("ssti") or has_word("template") or has_word("render") or matched_ssti:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="SSTI",
+                    confidence="HIGH" if (has_word("ssti") or "template" in matched_ssti) else "MEDIUM",
+                    reason="User input is rendered into a server-side template (name/template/page).",
+                    target_params=matched_ssti,
+                )
+            )
+
+        # 11. XML External Entity (XXE)
+        body_ctype = (request_body.content_type if request_body else "") or ""
+        xxe_params = ["xml", "data", "payload"]
+        matched_xxe = [name for name in all_inputs if name in xxe_params]
+        if "xml" in body_ctype or has_word("xxe") or has_word("xml") or matched_xxe:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="XXE",
+                    confidence="HIGH" if ("xml" in body_ctype or has_word("xxe")) else "MEDIUM",
+                    reason="Endpoint accepts XML input; susceptible to external entity expansion.",
+                    target_params=matched_xxe,
+                )
+            )
+
+        # 12. Credential Brute-Force (mật khẩu yếu / thử mật khẩu phổ biến)
+        if is_auth_route or has_cred_inputs:
+            indicators.append(
+                VulnerabilityIndicator(
+                    vuln_type="BRUTE_FORCE",
+                    confidence="HIGH",
+                    reason="Authentication gateway accepting credentials; susceptible to password brute-force.",
+                    target_params=["password"] if "password" in all_inputs else [],
+                )
+            )
+
         return indicators
 
     def _determine_primary_category(
@@ -562,12 +659,15 @@ class APIReconAgent:
         priority_order = [
             "AUTH_BYPASS",
             "COMMAND_INJECTION",
+            "SSTI",
+            "XXE",
             "SQL_INJECTION",
             "PATH_TRAVERSAL",
             "SSRF",
             "BOLA_IDOR",
             "XSS",
             "MASS_ASSIGNMENT",
+            "BRUTE_FORCE",
             "FILE_UPLOAD",
         ]
 
@@ -643,6 +743,71 @@ class APIReconAgent:
         logger.info("Reconnaissance complete: %d endpoints profiled across %d categories.", len(endpoints), len(category_counts))
         return report
 
+    def discover_from_html(self) -> ReconReport:
+        """Passive HTML/JS attack surface discovery delegating single-page crawl to Crawler (A-30)."""
+        from agent.crawler import Crawler
+
+        base = self.target_base_url.rstrip("/")
+        crawler = Crawler(
+            base_url=base,
+            timeout=self.timeout,
+            max_pages=1,
+            max_depth=0,
+            fetch_text=self._http_get_text,
+        )
+        report = crawler.crawl()
+        report.spec_source = f"html_js_crawl:{base}"
+        return report
+
+
+class _HTMLSurfaceParser(HTMLParser):
+    """Lightweight stdlib HTML parser extracting forms, parameterized links, and script URLs."""
+
+    _SKIP_TYPES = {"submit", "button", "reset", "image", "file"}
+    _SKIP_NAMES = {"csrfmiddlewaretoken", "_csrf", "csrf_token", "authenticity_token", "__requestverificationtoken"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, Any]] = []
+        self.links: list[str] = []
+        self.script_srcs: list[str] = []
+        self.inline_scripts: list[str] = []
+        self._current_form: dict[str, Any] | None = None
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        t = tag.lower()
+        if t == "form":
+            method = (attr_map.get("method") or "GET").strip().upper()
+            if method not in ("GET", "POST"):
+                method = "GET"
+            self._current_form = {"action": attr_map.get("action") or "", "method": method, "inputs": []}
+        elif t in ("input", "textarea", "select") and self._current_form is not None:
+            in_type = attr_map.get("type", "text").lower()
+            name = (attr_map.get("name") or "").strip()
+            if name and in_type not in self._SKIP_TYPES and name.lower() not in self._SKIP_NAMES:
+                self._current_form["inputs"].append(name)
+        elif t == "a" and attr_map.get("href"):
+            self.links.append(attr_map["href"])
+        elif t == "script":
+            if attr_map.get("src"):
+                self.script_srcs.append(attr_map["src"])
+            else:
+                self._in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "form" and self._current_form is not None:
+            self.forms.append(self._current_form)
+            self._current_form = None
+        elif t == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data and "/api/" in data:
+            self.inline_scripts.append(data)
+
 
 def print_cli_summary(report: ReconReport) -> None:
     """Format and print an executive CLI summary of the attack surface."""
@@ -697,7 +862,7 @@ def parse_arguments() -> argparse.Namespace:
         "--spec-path",
         "-s",
         default=None,
-        help="Direct path or candidate URL to OpenAPI JSON (Gateway: /api/proxy/api/v1/vulnerable/openapi.json)",
+        help="Direct path or candidate URL to OpenAPI JSON (e.g. /api/v1/vulnerable/openapi.json)",
     )
     parser.add_argument(
         "--file",

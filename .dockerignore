@@ -37,6 +37,7 @@ data/artifacts
 *.db
 *.sqlite
 *.sqlite3
+vulnerable-api/books/fixtures/
 
 # Docs & Tests
 docs

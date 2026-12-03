@@ -1644,15 +1644,66 @@
     const searchInput = document.getElementById('live-search');
     const searchResults = document.getElementById('search-results');
     let searchTimeout;
+    function renderWafBlockedSearchAlert(statusCode, data) {
+        searchResults.textContent = '';
+        const box = document.createElement('div');
+        box.style.cssText = 'padding:12px 14px;background:rgba(220,38,38,0.12);border:1px solid rgba(248,113,113,0.45);border-radius:10px;color:#fecaca;';
+
+        const title = document.createElement('div');
+        title.style.cssText = 'font-weight:700;font-size:0.88rem;color:#fca5a5;margin-bottom:4px;';
+        title.textContent = `🛡️ [SHIELD] WAF ĐÃ CHẶN (HTTP ${statusCode})`;
+        box.appendChild(title);
+
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.78rem;line-height:1.45;color:#fee2e2;';
+        const attackType = (data && data.attack_type) ? String(data.attack_type) : 'THREAT';
+        const riskScore = (data && data.risk_score !== undefined && data.risk_score !== null) ? String(data.risk_score) : '100';
+        const matchedRules = (data && Array.isArray(data.matched_rules) && data.matched_rules.length)
+            ? data.matched_rules.join(', ')
+            : 'AI / Policy';
+        const reqId = (data && data.request_id) ? String(data.request_id) : 'N/A';
+        meta.textContent = `Loại: ${attackType} | Risk: ${riskScore}/100 | Luật: ${matchedRules} | ID: ${reqId}`;
+        box.appendChild(meta);
+
+        const hint = document.createElement('div');
+        hint.style.cssText = 'font-size:0.74rem;margin-top:6px;color:#fca5a5;opacity:0.9;';
+        hint.textContent = 'Nhấn Enter để xem trang cảnh báo đầy đủ hoặc kiểm tra Blue Team SOC.';
+        box.appendChild(hint);
+
+        searchResults.appendChild(box);
+        searchResults.classList.add('show');
+    }
     if (searchInput) {
+        searchInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') {
+                const q = this.value.trim();
+                if (q) {
+                    e.preventDefault();
+                    window.location.href = `/books/?q=${encodeURIComponent(q)}`;
+                }
+            }
+        });
         searchInput.addEventListener('input', function () {
             clearTimeout(searchTimeout);
             const q = this.value.trim();
             if (q.length < 2) { searchResults.classList.remove('show'); return; }
             searchTimeout = setTimeout(() => {
                 fetch(`/api/search/?q=${encodeURIComponent(q)}`)
-                    .then(r => r.json())
-                    .then(data => {
+                    .then(async (r) => {
+                        let data = null;
+                        try { data = await r.json(); } catch (_) { data = null; }
+                        return { status: r.status, data };
+                    })
+                    .then(({ status, data }) => {
+                        if (status === 403 || status === 429 || (data && data.blocked)) {
+                            renderWafBlockedSearchAlert(status, data);
+                            return;
+                        }
+                        if (!data || !Array.isArray(data.results)) {
+                            searchResults.innerHTML = '<div class="p-3 text-center text-muted small">Không thể tải kết quả tìm kiếm</div>';
+                            searchResults.classList.add('show');
+                            return;
+                        }
                         if (!data.results.length) {
                             searchResults.innerHTML = '<div class="p-3 text-center text-muted small">Không tìm thấy kết quả</div>';
                         } else {
@@ -1667,6 +1718,10 @@
                                 </a>
                             `).join('');
                         }
+                        searchResults.classList.add('show');
+                    })
+                    .catch(() => {
+                        searchResults.innerHTML = '<div class="p-3 text-center text-danger small">Yêu cầu bị chặn hoặc mất kết nối</div>';
                         searchResults.classList.add('show');
                     });
             }, 300);
@@ -1868,7 +1923,11 @@
                 });
                 const data = await response.json();
                 typingIndicator.style.display = 'none';
-                if (data.error) {
+                if (response.status === 403 || response.status === 429 || data.blocked) {
+                    const wafMsg = `🛡️ [SHIELD] WAF đã chặn yêu cầu tấn công (${data.attack_type || 'THREAT'}, Risk: ${data.risk_score ?? 100}/100, ID: ${data.request_id || 'N/A'}).`;
+                    addMessage(wafMsg, 'bot');
+                    saveMessage('bot', wafMsg, 'text', null);
+                } else if (data.error) {
                     addMessage("Xin lỗi, Bookie gặp chút sự cố kỹ thuật. Bạn thử lại nhé!", 'bot');
                     saveMessage('bot', "Xin lỗi, Bookie gặp chút sự cố kỹ thuật. Bạn thử lại nhé!", 'text', null);
                 } else {

@@ -43,7 +43,7 @@ class ParameterScopedRegexRule(RegexRule):
     ) -> RuleMatch | None:
         if location not in (InspectionLocation.QUERY, InspectionLocation.BODY):
             return None
-        if location_key and (location_key.startswith("key:") or ".key(" in location_key):
+        if location_key and (location_key.startswith(("key:", "form_key:")) or ".key(" in location_key):
             return None
         return super().evaluate(input_text=input_text, location=location, location_key=location_key)
 

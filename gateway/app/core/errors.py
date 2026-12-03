@@ -8,31 +8,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 logger = logging.getLogger("waf.gateway.errors")
 
 
-class AppException(Exception):
-    """Base application exception."""
-
-    def __init__(self, message: str, status_code: int = status.HTTP_400_BAD_REQUEST):
-        self.message = message
-        self.status_code = status_code
-        super().__init__(message)
-
-
 def register_error_handlers(app: FastAPI) -> None:
     """Registers safe, standardized exception handlers to avoid leaking internal details."""
-
-    @app.exception_handler(AppException)
-    async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
-        logger.warning(f"Application error: {exc.message} (Path: {request.url.path})")
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "status": "error",
-                "error": {
-                    "code": "APP_ERROR",
-                    "message": exc.message,
-                },
-            },
-        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(

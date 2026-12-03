@@ -469,8 +469,8 @@ class RealMultiRoundWAFEvaluator:
             "blocked": is_defended,
             "dlp_redacted": dlp_redacted,
             "rule_score": float(det.rule_risk_score),
-            "ml_score": float(ml_res.risk_score),
-            "anomaly_score": float(anom_res.anomaly_score),
+            "ml_score": float(ml_res.risk_score) if ml_res.risk_score is not None else 0.0,
+            "anomaly_score": float(anom_res.anomaly_score) if anom_res.anomaly_score is not None else 0.0,
             "threat_score": round(effective_threat, 2),
             "latency_ms": elapsed_ms,
         }

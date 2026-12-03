@@ -1,16 +1,20 @@
-"""PBL6 Comprehensive Stress & Regression Test Runner (Task 9.5 & Phase 11 Preview).
+"""PBL6 Comprehensive Stress & Regression Test Runner.
 
 Evaluates Gateway throughput (RPS), latency percentiles (P50, P95, P99),
-and automated regression test suite verification (88/88 test cases).
+and automated regression test suite verification.
 """
 
 import asyncio
 import os
-import sys
-import time
+import secrets
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import Any, Dict
+
 import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -29,7 +33,7 @@ RESET = "\033[0m"
 
 
 def run_pytest_suite():
-    print(f"\n{BOLD}{CYAN}--- BƯỚC 1: KIỂM TRA HỒI QUY TOÀN DIỆN (88 PYTEST CASES) ---{RESET}")
+    print(f"\n{BOLD}{CYAN}--- BƯỚC 1: KIỂM TRA HỒI QUY TOÀN DIỆN (PYTEST) ---{RESET}")
     start_t = time.perf_counter()
     res = subprocess.run(
         [sys.executable, "-m", "pytest", "gateway/tests/", "-q", "--disable-warnings"],
@@ -40,7 +44,7 @@ def run_pytest_suite():
     elapsed = time.perf_counter() - start_t
     print(res.stdout.strip())
     if res.returncode == 0:
-        print(f"{GREEN}{BOLD}[OK] 88/88 PYTEST SUITE PASSED (100%) trong {elapsed:.2f}s!{RESET}\n")
+        print(f"{GREEN}{BOLD}[OK] GATEWAY PYTEST SUITE PASSED (100%) trong {elapsed:.2f}s!{RESET}\n")
         return True
     else:
         print(f"{RED}[WARN] Một số tests có cảnh báo hoặc lỗi. Mã thoát: {res.returncode}{RESET}\n")
@@ -80,24 +84,35 @@ async def run_load_test(total_requests: int = 120, concurrency: int = 20):
     print(f"{BOLD}{CYAN}--- BƯỚC 2: KIỂM TRA TẢI VÀ THÔNG LƯỢNG CAO (CONCURRENT STRESS TEST) ---{RESET}")
     print(f"Tổng số requests: {BOLD}{total_requests}{RESET} | Đồng thời (Concurrency): {BOLD}{concurrency}{RESET}\n")
 
-    from app.main import app
-    transport = httpx.ASGITransport(app=app)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pbl6_stress_"))
+    db_path = tmp_dir / "stress.db"
+    os.environ.setdefault("ADMIN_API_KEY", secrets.token_hex(16))
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_path.as_posix()}"
+    os.environ["WAF_MODE"] = "ACTIVE_BLOCKING"
+    os.environ["APP_ENV"] = "test"
 
-    limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
-    async with httpx.AsyncClient(transport=transport, base_url="http://local-gateway", limits=limits) as client:
-        start_time = time.perf_counter()
+    try:
+        from app.main import app
 
-        # Batch processing with semaphore
-        sem = asyncio.Semaphore(concurrency)
+        transport = httpx.ASGITransport(app=app)
+        limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=transport, base_url="http://local-gateway", limits=limits) as client:
+                start_time = time.perf_counter()
 
-        async def bounded_worker(idx: int):
-            async with sem:
-                return await load_test_worker(client, idx)
+                # Batch processing with semaphore
+                sem = asyncio.Semaphore(concurrency)
 
-        tasks = [bounded_worker(i) for i in range(total_requests)]
-        results = await asyncio.gather(*tasks)
+                async def bounded_worker(idx: int):
+                    async with sem:
+                        return await load_test_worker(client, idx)
 
-        total_time = time.perf_counter() - start_time
+                tasks = [bounded_worker(i) for i in range(total_requests)]
+                results = await asyncio.gather(*tasks)
+
+                total_time = time.perf_counter() - start_time
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     latencies = sorted([r["latency_ms"] for r in results])
     p50 = latencies[int(len(latencies) * 0.50)]

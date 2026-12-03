@@ -27,6 +27,38 @@ from app.security.normalizer import InputNormalizer
 logger = logging.getLogger("waf.gateway.security.protocol")
 
 
+# Wave 7A #1 (ReDoS): pre-compiled module-level XXE pattern. The negated class
+# [^<>]* (not [^>]*) cannot run past a "<", so backtracking stays bounded,
+# and callers short-circuit entirely when neither marker is present.
+_XXE_PATTERN = re.compile(r"(?i)<!(?:DOCTYPE|ENTITY)\b[^<>]*\b(?:SYSTEM|PUBLIC)\b|<!ENTITY\b")
+
+
+def _contains_xxe_declaration(text: str) -> bool:
+    """Linear-time XXE pre-check: skip the regex unless a DOCTYPE/ENTITY marker exists."""
+    lowered = text.lower()
+    if "<!doctype" not in lowered and "<!entity" not in lowered:
+        return False
+    return _XXE_PATTERN.search(text) is not None
+
+
+def _extract_cdata_sections(raw_xml: str) -> list[str]:
+    """Linear-time CDATA extraction via str.find (replaces the DOTALL (.*?) regex)."""
+    sections: list[str] = []
+    pos = 0
+    open_tag = "<![CDATA["
+    while True:
+        start = raw_xml.find(open_tag, pos)
+        if start == -1:
+            break
+        content_start = start + len(open_tag)
+        end = raw_xml.find("]]>", content_start)
+        if end == -1:
+            break
+        sections.append(raw_xml[content_start:end])
+        pos = end + 3
+    return sections
+
+
 class ApiProtocol(str, Enum):
     """Canonical Web API Protocol Taxonomy."""
     REST = "REST"
@@ -61,7 +93,16 @@ class ApiProtocolDetector:
         headers_lower = {k.lower(): v.lower() for k, v in (headers or {}).items()}
         content_type = headers_lower.get("content-type", "")
         clean_path = path.lower().strip()
-        body_prefix = body_bytes[:1024].decode("utf-8", errors="replace").strip().lower() if body_bytes else ""
+        # Wave 7C #2: strip a leading UTF-8 BOM *and* any leading
+        # whitespace/BOM mix before classifying — mirror proxy.py:216.
+        # A bare .lstrip("\ufeff") is not enough: whitespace before the
+        # BOM ("  \ufeff<?xml ...") would still miss SOAP_XML and skip
+        # the XXE check.
+        body_prefix = (
+            body_bytes[:1024].decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").lower()
+            if body_bytes
+            else ""
+        )
 
         # 1. Check query string first for protocol-specific embedded queries/envelopes
         if query_params:
@@ -74,10 +115,22 @@ class ApiProtocolDetector:
                 return ApiProtocol.JSON_RPC
 
         # 2. SOAP / XML Web Services Identification
+        # Wave 7A #4: a bare SOAPAction header must not reclassify a JSON/form
+        # body as SOAP_XML (bypass: JSON {"x": ">ok<", ...} + SOAPAction: 1).
+        # Only trust SOAPAction when the body is absent or actually starts with "<".
+        is_json_or_form = (
+            "application/json" in content_type
+            or "application/x-www-form-urlencoded" in content_type
+        )
+        soap_via_header = (
+            "soapaction" in headers_lower
+            and not is_json_or_form
+            and (not body_prefix or body_prefix.startswith("<"))
+        )
         if (
             "text/xml" in content_type
             or "application/soap+xml" in content_type
-            or "soapaction" in headers_lower
+            or soap_via_header
             or body_prefix.startswith("<?xml")
             or "<soap:envelope" in body_prefix
             or "<soapenv:envelope" in body_prefix
@@ -171,14 +224,7 @@ class UniversalPayloadExtractor:
         body_text = ""
         if body_bytes:
             try:
-                body_str = body_bytes.decode("utf-8", errors="replace")
-                # Attempt to extract recursive JSON text leaves
-                try:
-                    parsed = json.loads(body_str)
-                    leaves = cls._flatten_json_leaves(parsed)
-                    body_text = " ".join(leaves)
-                except Exception:
-                    body_text = body_str
+                body_text = body_bytes.decode("utf-8", errors="replace")
             except Exception:
                 pass
 
@@ -285,17 +331,16 @@ class UniversalPayloadExtractor:
         alert = None
         extracted_text_nodes = []
 
-        xxe_pattern = re.compile(r"(?i)<!(?:DOCTYPE|ENTITY)\b[^>]*\b(?:SYSTEM|PUBLIC)\b|<!ENTITY\b")
         if query_params:
             unquoted_qp = urllib.parse.unquote(query_params)
-            if xxe_pattern.search(unquoted_qp):
+            if _contains_xxe_declaration(unquoted_qp):
                 is_xxe = True
                 alert = "XML External Entity (XXE) Injection Attempt Detected"
 
         if body_bytes:
             raw_xml = body_bytes.decode("utf-8", errors="replace")
             # XXE Check before XML parsing to avoid local entity expansion (LOGIC-PBL6-002)
-            if xxe_pattern.search(raw_xml):
+            if _contains_xxe_declaration(raw_xml):
                 is_xxe = True
                 alert = "XML External Entity (XXE) Injection Attempt Detected"
 
@@ -308,9 +353,18 @@ class UniversalPayloadExtractor:
                     if clean_tm:
                         extracted_text_nodes.append(clean_tm)
 
-                # Extract CDATA
-                cdata_matches = re.findall(r"<!\[CDATA\[(.*?)\]\]>", raw_xml, re.DOTALL)
-                for cd in cdata_matches:
+                # Extract XML attribute values (excluding xmlns declarations)
+                attr_matches = re.findall(
+                    r"""(?i)(?<![:\w-])(?!xmlns(?::\w+)?\b)\w+(?::\w+)?\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                    raw_xml,
+                )
+                for dq, sq in attr_matches:
+                    clean_attr = (dq or sq).strip()
+                    if clean_attr:
+                        extracted_text_nodes.append(clean_attr)
+
+                # Extract CDATA (linear str.find scan, Wave 7A #1 ReDoS fix)
+                for cd in _extract_cdata_sections(raw_xml):
                     clean_cd = cd.strip()
                     if clean_cd:
                         extracted_text_nodes.append(clean_cd)

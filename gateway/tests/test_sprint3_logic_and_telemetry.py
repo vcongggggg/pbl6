@@ -36,7 +36,6 @@ from app.security.protocol_detector import (
 from app.security.risk_engine import RiskScoreBreakdown
 from app.security.schema_validator import SchemaValidator
 from app.services.security import SecurityEventService, derive_session_id
-from app.services.seeder import seed_demo_dataset
 
 ADMIN_HEADERS = {"X-API-Key": get_settings().admin_api_key}
 
@@ -60,32 +59,6 @@ def _set_db_waf_mode(mode: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 # LOGIC-PBL6-001: Action Enum Synchronization
 # ---------------------------------------------------------------------------
-
-
-def test_logic_001_seeder_diversity_and_session_fields():
-    """Seeder emits BLOCKED/MONITOR/RATE_LIMIT with matching statuses and session metadata."""
-    with SessionLocal() as db:
-        db.query(SecurityEvent).delete()
-        db.query(RequestLog).delete()
-        db.commit()
-
-        summary = seed_demo_dataset(db)
-        assert summary["total_events"] > 0
-
-        events = db.query(SecurityEvent).all()
-        actions = {ev.action for ev in events}
-        assert "BLOCKED" in actions
-        assert "MONITOR" in actions
-        assert "RATE_LIMIT" in actions
-
-        for ev in events:
-            assert ev.session_id is not None and len(ev.session_id) > 0
-            assert ev.kill_chain_stage is not None and len(ev.kill_chain_stage) > 0
-
-        statuses = {r.response_status for r in db.query(RequestLog).all()}
-        assert 403 in statuses
-        assert 200 in statuses
-        assert 429 in statuses
 
 
 def test_logic_001_sessions_recognizes_both_block_and_blocked(client: TestClient):
@@ -325,37 +298,6 @@ def test_logic_004_schema_validator_path_params_content_type_and_additional_prop
     )
     assert any(v.violation_type == "ADDITIONAL_PROPERTY_NOT_ALLOWED" and v.field == "unexpected_field" for v in v_extra)
 
-    # 5. refresh_spec_from_target coroutine exists
-    assert callable(getattr(validator, "refresh_spec_from_target", None))
-
-
-@respx.mock
-def test_logic_004_simulator_uses_bookie_xss_and_cmd_schemas(client: TestClient):
-    """/dashboard/simulate sends genuine Bookie API payloads for XSS (author/comment) and CMD (host)."""
-    get_rate_limiter().reset()
-    prev_mode = _set_db_waf_mode("MONITOR_ONLY")
-    try:
-        xss_route = respx.post("http://vulnerable-api:5000/api/v1/vulnerable/reviews/").mock(
-            return_value=Response(200, json={"ok": True})
-        )
-        cmd_route = respx.post("http://vulnerable-api:5000/api/v1/vulnerable/admin/ping/").mock(
-            return_value=Response(200, json={"ok": True})
-        )
-
-        r_xss = client.post("/dashboard/simulate", json={"attack_type": "XSS"}, headers=ADMIN_HEADERS)
-        assert r_xss.status_code == 200
-        assert xss_route.called
-        xss_payload = json.loads(xss_route.calls.last.request.content.decode("utf-8"))
-        assert "author" in xss_payload and "comment" in xss_payload
-
-        r_cmd = client.post("/dashboard/simulate", json={"attack_type": "CMD"}, headers=ADMIN_HEADERS)
-        assert r_cmd.status_code == 200
-        assert cmd_route.called
-        cmd_payload = json.loads(cmd_route.calls.last.request.content.decode("utf-8"))
-        assert "host" in cmd_payload
-    finally:
-        _set_db_waf_mode(prev_mode)
-
 
 # ---------------------------------------------------------------------------
 # LOGIC-PBL6-005: Session Correlation, N+1 SQL Elimination & Timeline
@@ -473,8 +415,8 @@ def test_logic_005_timeline_chronological_bucket_format(client: TestClient):
 
 
 @respx.mock
-def test_sci_002_real_current_rps_and_async_topology_telemetry(client: TestClient):
-    """/dashboard/stats computes real 60s current_rps; /dashboard/topology reports live upstream & IP."""
+def test_sci_002_real_current_rps_telemetry(client: TestClient):
+    """/dashboard/stats computes real 60s current_rps accurately."""
     respx.get("http://vulnerable-api:5000/health").mock(return_value=Response(200, json={"status": "ok"}))
     respx.get("http://vulnerable-api:5000/").mock(return_value=Response(200, json={"status": "ok"}))
 
@@ -533,17 +475,6 @@ def test_sci_002_real_current_rps_and_async_topology_telemetry(client: TestClien
     stats = stats_res.json()
     assert stats["total_requests"] == 126
     assert stats["current_rps"] == 0.1  # Exact 6 / 60.0 (not 126 / 90!)
-
-    topo_res = client.get("/dashboard/topology", headers=ADMIN_HEADERS)
-    assert topo_res.status_code == 200
-    topo = topo_res.json()
-    assert topo["red_team"]["ip"] == "192.168.50.77"
-    assert topo["red_team"]["attacks_generated"] == 1
-    assert topo["blue_team"]["inspected_count"] == 126
-    assert topo["blue_team"]["blocked_count"] == 1
-    assert topo["target_api"]["status"] == "ok"
-    assert topo["network"]["rtt_latency_ms"] >= 0.0
-    assert topo["network"]["packet_loss_pct"] == 0.0
 
 
 # ---------------------------------------------------------------------------

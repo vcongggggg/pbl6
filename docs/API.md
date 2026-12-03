@@ -1,17 +1,14 @@
 # API Documentation (Gateway & Target API Interface)
 
-Tài liệu đặc tả các API endpoints của hệ thống **FastAPI WAF Gateway** và ứng dụng mục tiêu tự xây dựng **Vulnerable Target Web API (`vulnerable-api`)**.
+Tài liệu đặc tả các API endpoints hiện hành của **FastAPI WAF Gateway** (`:8000`) và **Bookie Target Web API** (`vulnerable-api :5000`).
 
 ---
 
-## 1. Health Endpoints
+## 1. Health Endpoints (`gateway/app/api/health.py`)
 
 ### 1.1. Gateway Health Check
-* **Endpoint:** `GET /health`
-* **Mô tả:** Kiểm tra trạng thái hoạt động nội bộ của Gateway và trả về thông tin môi trường. Endpoint này hoạt động độc lập và không phụ thuộc vào trạng thái của Target API.
-* **Headers:**
-  * Request: `X-Request-ID` (Tùy chọn)
-  * Response: `X-Request-ID`
+* **Endpoint:** `GET /health` *(công khai phục vụ Docker healthcheck)*
+* **Headers:** Request/Response `X-Request-ID`.
 * **Response:** `200 OK`
   ```json
   {
@@ -24,174 +21,84 @@ Tài liệu đặc tả các API endpoints của hệ thống **FastAPI WAF Gate
 
 ### 1.2. Target Connectivity Health Check
 * **Endpoint:** `GET /health/target`
-* **Mô tả:** Kiểm tra kết nối mạng từ Gateway tới Web API đích tự xây dựng (`vulnerable-api`).
-* **Response (Target sẵn sàng):** `200 OK`
-  ```json
-  {
-    "status": "ok",
-    "target_url": "http://vulnerable-api:5000",
-    "reachable": true,
-    "upstream_status": 200,
-    "latency_ms": 3.45,
-    "error": null
-  }
-  ```
-* **Response (Target không khả dụng):** `200 OK`
-  ```json
-  {
-    "status": "unreachable",
-    "target_url": "http://vulnerable-api:5000",
-    "reachable": false,
-    "upstream_status": null,
-    "latency_ms": 2005.12,
-    "error": "All connection attempts failed"
-  }
-  ```
+* **Mô tả:** Kiểm tra kết nối tới Target API (cache 5 giây để chống khuếch đại request). Chỉ trả về `target_url` và chi tiết `error` gốc khi request mang `X-API-Key` hợp lệ hoặc `EXPOSE_DEBUG_HEADERS=true`; mặc định ẩn chi tiết nội bộ.
 
 ---
 
-## 2. Reverse Proxy & Security Inspection Endpoint
+## 2. Reverse Proxy & WAF Inspection Endpoint (`gateway/app/api/proxy.py`)
 
-### 2.1. Dynamic Reverse Proxy with Signature Inspection
-* **Endpoint:** `/api/proxy/{path:path}`
-* **Methods:** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`
-* **Mô tả:** Nhận request từ Client/Máy 2 (Red Team), gắn `X-Request-ID`, chuẩn hóa dữ liệu, quét qua bộ luật Rule Engine (Phase 2 Detection Only) và ML Engine (Phase 5), ghi nhận sự kiện vào `security_events` nếu phát hiện dấu hiệu tấn công, forward an toàn tới `TARGET_API_URL/{path}`, nhận kết quả từ Target, ghi log traffic vào bảng `requests` và trả lại kết quả cho Client.
-* **Nguyên tắc Non-blocking (Phase 2):** Các request chứa dấu hiệu tấn công vẫn được chuyển tiếp tới Target và phản hồi cho Client bình thường.
-* **Nguyên tắc Active Blocking (Phase 7):** Các request có điểm rủi ro $\ge 70$ sẽ bị Gateway ngắt kết nối và trả về `HTTP 403 Forbidden`.
-
-#### Ví dụ: Request Chứa Tấn Công SQL Injection (GET)
-* **Client Request (từ Máy 2 gửi qua LAN):**
-  ```http
-  GET /api/proxy/api/v1/vulnerable/books/search/?q=laptop%27%20OR%201%3D1-- HTTP/1.1
-  Host: 192.168.1.15:8000
-  X-Request-ID: req-sqli-001
-  ```
-* **Xử lý nội bộ tại Gateway (Máy 1):**
-  * Rule Engine khớp `SQLI-001` (Severity: `CRITICAL`, Score: `89.5`).
-  * Ghi bản ghi vào bảng `security_events` với `request_id = "req-sqli-001"`.
-  * Chuyển tiếp request sang `http://vulnerable-api:5000/api/v1/vulnerable/books/search/?q=laptop%27%20OR%201%3D1--`.
-* **Client Response:** Nhận kết quả phản hồi từ `vulnerable-api` (`200 OK`).
+* **Endpoint:** `/api/proxy/{path:path}` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`)
+* **Xử lý:**
+  1. Gắn/giữ `X-Request-ID`, kiểm tra giới hạn body `1 MB`.
+  2. Nếu `WAF_MODE=OFF`: bỏ qua kiểm tra bảo mật & `SecurityEvent`, vẫn forward sạch (`strip X-API-Key`) và ghi `RequestLog`.
+  3. Nếu `MONITOR_ONLY` hoặc `ACTIVE_BLOCKING`: chạy Multi-Protocol Sniffer, OpenAPI `SchemaValidator`, Normalizer + 28 Rules + 5 OWASP API Guards, 26-D ML (`xgb_v2.ubj` + `iforest_v2.npz`), Hybrid Risk & Decision Engine, Sliding Window Rate Limiter, và Outbound `ResponseDLPInspector` (stream response cap `10 MB`, miễn `HEAD`).
+  4. Header `X-WAF-*` và thông tin nội bộ trong `403`/`429` chỉ được gắn khi `EXPOSE_DEBUG_HEADERS=true`.
 
 ---
 
-## 3. Dashboard Endpoints (SOC Command Center Interface)
+## 3. Dashboard Admin REST APIs (`gateway/app/api/dashboard.py`)
 
-Các API endpoints phục vụ Dashboard UI thời gian thực (Phase 9 Task 9.1):
+> **Xác thực bắt buộc:** Toàn bộ endpoint dưới `/api/dashboard/*` (và alias `/dashboard/*`) yêu cầu header `X-API-Key` khớp `ADMIN_API_KEY` (kiểm tra constant-time `secrets.compare_digest`).
 
-### 3.1. Aggregated Dashboard Statistics
-* **Endpoint:** `GET /api/dashboard/stats`
-* **Mô tả:** Trả về các chỉ số thống kê tổng hợp thực tế được truy vấn trực tiếp từ 2 bảng `requests` và `security_events` trong SQLite, kèm trạng thái và độ trễ của Upstream Target (`vulnerable-api`).
-* **Response:** `200 OK`
-  ```json
-  {
-    "total_requests": 1248,
-    "attacks_detected": 142,
-    "safe_requests": 1106,
-    "safe_request_rate": 88.6,
-    "avg_threat_score": 82.5,
-    "family_counts": {
-      "SQL_INJECTION": 64,
-      "XSS": 42,
-      "PATH_TRAVERSAL": 21,
-      "COMMAND_INJECTION": 15
-    },
-    "target_status": "ok",
-    "target_latency_ms": 3.4,
-    "target_url": "http://vulnerable-api:5000",
-    "waf_mode": "MONITOR_ONLY",
-    "active_phase": "Phase 2 (Rule Engine Active)"
-  }
-  ```
+### 3.1. `GET /api/dashboard/stats`
+Trả về thống kê thực tế từ SQLite (`total_requests`, `attacks_detected`, `blocked_requests`, `safe_requests`, `safe_request_rate`, `avg_threat_score`, `rps_60s`, `waf_mode`, `target_status`, `target_latency_ms`). Truy vấn SQLite chạy trên worker thread để không nghẽn event loop.
 
-### 3.2. Paginated Security Events Log
-* **Endpoint:** `GET /api/dashboard/events`
-* **Query Parameters:**
-  * `page` (int, default: 1)
-  * `limit` (int, default: 10, max: 100)
-  * `severity` (str: `ALL`, `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`)
-  * `attack_type` (str: `ALL`, `SQL_INJECTION`, `XSS`, `PATH_TRAVERSAL`, `COMMAND_INJECTION`)
-  * `q` (str: tìm kiếm theo IP hoặc Request ID)
-* **Response:** `200 OK`
+### 3.2. `GET /api/dashboard/events`
+* **Query Params:** `page` (`>= 1`), `limit` (`1..100`), `severity` (`ALL`, `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`), `attack_type` (`ALL`, `SQL_INJECTION`, `XSS`, `PATH_TRAVERSAL`, `COMMAND_INJECTION`, `BOLA_IDOR`, `SSRF`, `MASS_ASSIGNMENT`, `EXCESSIVE_DATA_EXPOSURE`, `NOSQL_INJECTION`, `ANOMALY_ZERO_DAY`, `SCHEMA_VIOLATION`, `RATE_LIMIT`), `q`.
 
-### 3.3. Real-Time Traffic & Threat Timeline
-* **Endpoint:** `GET /api/dashboard/timeline?minutes=60`
-* **Mô tả:** Gom nhóm dữ liệu lưu lượng và đòn tấn công theo từng phút trong cửa sổ thời gian gần nhất để vẽ biểu đồ Area Chart sóng kép.
+### 3.3. `GET /api/dashboard/timeline?minutes=60`
+Chuỗi thời gian lưu lượng sạch và tấn công theo từng phút.
 
-### 3.4. Attack Family Distribution
-* **Endpoint:** `GET /api/dashboard/distribution`
-* **Mô tả:** Thống kê số lượng và tỷ lệ % của 4 họ tấn công chính phục vụ vẽ biểu đồ Donut Chart.
+### 3.4. `GET /api/dashboard/distribution`
+Tổng hợp động số lượng và tỷ lệ % của mọi `attack_type` ghi nhận trong `security_events`.
 
-### 3.5. Quick Attack Simulator
-* **Endpoint:** `POST /api/dashboard/simulate`
-* **Request Body:**
-  ```json
-  { "attack_type": "SQLI" }
-  ```
-  *(Các giá trị hỗ trợ: `SQLI`, `XSS`, `PATH`, `CMD`, `BENIGN`)*
-* **Mô tả:** Bắn request thử nghiệm thật thông qua pipeline Proxy của Gateway để kích hoạt Rule Engine và lưu log tự động.
+### 3.5. `GET /api/dashboard/sessions`
+* **Query Params:** `limit`, `stage`, `client_ip`.
+* **Mô tả:** Tương quan các sự kiện tấn công thành Kill Chain session theo `client_ip`; `events` và `total_events` áp dụng cùng bộ lọc `stage`/`client_ip`.
 
-### 3.6. Reset Lab Demo Data
-* **Endpoint:** `POST /api/dashboard/reset-demo`
-* **Mô tả:** Xóa sạch toàn bộ các bản ghi trong 2 bảng `requests` và `security_events` để chuẩn bị cho lượt biểu diễn mới trước Hội đồng.
+### 3.6. `POST /api/dashboard/simulate`
+* **Body:** `{ "attack_type": "SQLI" | "XSS" | "PATH" | "CMD" | "BENIGN" }`
+* Gửi request thử nghiệm thật qua `/api/proxy/...` để kiểm chứng trực tiếp pipeline phòng thủ.
+
+### 3.7. `POST /api/dashboard/toggle-waf-mode`
+Chuyển đổi chế độ vận hành giữa `ACTIVE_BLOCKING` và `MONITOR_ONLY`, lưu DB và vô hiệu hóa cache RAM tức thì.
+
+### 3.8. `POST /api/dashboard/reset-demo`
+Xóa dữ liệu phiên demo trong `requests` và `security_events` để chuẩn bị cho lượt kiểm thử mới.
 
 ---
 
-## 4. Vulnerable Target Web API (`vulnerable-api` — Bookie Bookstore)
+## 4. Vulnerable Target Web API (`vulnerable-api` — Bookie Bookstore, Port `5000`)
 
-Ứng dụng mục tiêu Bookie Bookstore tự xây dựng (chạy trên port 5000), có cài cắm 8 kịch bản lỗ hổng có chủ đích chuẩn OWASP Web & API Top 10 phục vụ thao trường an ninh đối kháng:
+Ứng dụng Django mục tiêu tự xây dựng, cài cắm 8 kịch bản lỗ hổng OWASP Web & API Top 10 phục vụ thao trường đối kháng:
 
 ### 4.1. Auth Service (`POST /api/v1/vulnerable/auth/login/`)
-* **Chức năng:** Xác thực người dùng & quản trị viên.
-* **Lỗ hổng:** **SQL Injection Auth Bypass** & **Brute Force**.
-* **Payload:** `username: admin' OR '1'='1 --`, `password: any`
-* **Khai thác:** Ghép chuỗi truy vấn trực tiếp không dùng bind parameters, cho phép đăng nhập trái phép vào tài khoản superuser.
+* **Lỗ hổng:** **SQL Injection Auth Bypass** & **Brute Force** (`username: admin' OR '1'='1 --`).
 
 ### 4.2. Books Search Service (`GET /api/v1/vulnerable/books/search/?q=...`)
-* **Chức năng:** Tìm kiếm sách theo tiêu đề hoặc tác giả.
-* **Lỗ hổng:** **SQL Injection UNION-based Search**.
-* **Payload:** `?q=' UNION SELECT id, username, email, is_superuser FROM auth_user --`
-* **Khai thác:** Trích xuất toàn bộ dữ liệu người dùng và mật khẩu từ cơ sở dữ liệu.
+* **Lỗ hổng:** **SQL Injection UNION-based Search** (`?q=' UNION SELECT id, username, email, is_superuser FROM auth_user --`).
 
 ### 4.3. Reviews Service (`GET & POST /api/v1/vulnerable/reviews/`)
-* **Chức năng:** Đọc và đăng nhận xét đánh giá sách.
-* **Lỗ hổng:** **Stored & Reflected Cross-Site Scripting (XSS)**.
-* **Payload:** `{"comment": "<script>alert('PBL6_XSS_STORED')</script>"}`
-* **Khai thác:** Lưu trữ và render nguyên văn chuỗi JavaScript/HTML độc hại mà không qua sanitization/escaping.
+* **Lỗ hổng:** **Stored & Reflected Cross-Site Scripting (XSS)** (`{"comment": "<script>alert('PBL6_XSS_STORED')</script>"}`).
 
 ### 4.4. Files Service (`GET /api/v1/vulnerable/files/download/?file=...`)
-* **Chức năng:** Tải tài liệu đọc thử hoặc file đính kèm.
-* **Lỗ hổng:** **Path Traversal / Local File Inclusion (LFI)**.
-* **Payload:** `?file=../../windows/win.ini` hoặc `?file=../../../../etc/passwd`
-* **Khai thác:** Đọc file hệ thống tùy ý ngoài thư mục lưu trữ `media/` do thiếu kiểm tra chuẩn hóa đường dẫn.
+* **Lỗ hổng:** **Path Traversal / LFI** (`?file=../../../../etc/passwd`).
 
 ### 4.5. Admin Ping Tool (`POST /api/v1/vulnerable/admin/ping/`)
-* **Chức năng:** Công cụ kiểm tra kết nối mạng (chẩn đoán máy chủ).
-* **Lỗ hổng:** **Command Injection (RCE)**.
-* **Payload:** `{"host": "127.0.0.1; whoami"}` hoặc `{"host": "127.0.0.1 & dir"}`
-* **Khai thác:** Thực thi lệnh hệ điều hành trực tiếp thông qua hàm `subprocess` không lọc đầu vào.
+* **Lỗ hổng:** **Command Injection (RCE)** (`{"host": "127.0.0.1; whoami"}`, dùng `Popen` timeout 5s chống kẹt vô hạn).
 
-### 4.6. Orders Service (`GET & PUT /api/v1/vulnerable/orders/<int:order_id>/`)
-* **Chức năng:** Xem và cập nhật trạng thái đơn hàng.
-* **Lỗ hổng:** **Broken Object Level Authorization (BOLA / IDOR - OWASP API1:2023)**.
-* **Khai thác:** Bỏ qua kiểm tra quyền sở hữu đối tượng người dùng; bất kỳ người dùng nào cũng có thể đọc hoặc sửa địa chỉ, ghi chú, trạng thái đơn hàng của người khác chỉ bằng cách đổi ID.
+### 4.6. Orders Service (`GET & PUT & PATCH /api/v1/vulnerable/orders/<int:order_id>/`)
+* **Lỗ hổng:** **Broken Object Level Authorization (BOLA / IDOR — OWASP API1:2023)** cho phép đọc/cập nhật đơn hàng của người dùng khác.
 
 ### 4.7. Book Cover Fetcher (`GET & POST /api/v1/vulnerable/books/fetch-cover/?url=...`)
-* **Chức năng:** Tải ảnh bìa sách từ URL bên ngoài.
-* **Lỗ hổng:** **Server-Side Request Forgery (SSRF - OWASP API7:2023)**.
-* **Payload:** `?url=http://127.0.0.1:8000/api/dashboard/stats`
-* **Khai thác:** Dùng server làm bàn đạp gửi request tới các tài nguyên nội bộ, quét mạng LAN hoặc đọc metadata máy chủ.
+* **Lỗ hổng:** **Server-Side Request Forgery (SSRF — OWASP API7:2023)**.
 
 ### 4.8. User Profile Service (`POST & PUT /api/v1/vulnerable/users/profile/update/`)
-* **Chức năng:** Cập nhật thông tin tài khoản người dùng.
-* **Lỗ hổng:** **Mass Assignment & Privilege Escalation (OWASP API6:2023)**.
-* **Payload:** `{"user_id": 2, "is_staff": true, "is_superuser": true}`
-* **Khai thác:** Nạp toàn bộ các thuộc tính từ JSON vào model mà không có whitelist, cho phép người dùng thường tự leo thang thành quản trị viên.
+* **Lỗ hổng:** **Mass Assignment & Privilege Escalation (OWASP API6:2023)** (`{"user_id": 2, "is_staff": true, "is_superuser": true}`).
 
 ### 4.9. Users List Service (`GET /api/v1/vulnerable/users/list/`)
-* **Chức năng:** Danh sách người dùng hệ thống.
-* **Lỗ hổng:** **Excessive Data Exposure (OWASP API3:2023)**.
-* **Khai thác:** Trả về toàn bộ trường dữ liệu nhạy cảm bao gồm `password_hash`, `internal_secret_token` trong JSON response.
+* **Lỗ hổng:** **Excessive Data Exposure (OWASP API3:2023)** (lộ trường nhạy cảm trong JSON response).
 
 ### 4.10. OpenAPI 3.0 Reconnaissance Endpoint
 * **Endpoint:** `GET /api/v1/vulnerable/openapi.json`
-* **Mô tả:** Cung cấp đặc tả chuẩn OpenAPI 3.0 đầy đủ của tất cả 8 endpoints có lỗ hổng để **AI Attack Planner** (Máy 2) tự động trinh sát, bóc tách cấu trúc tham số và lập kế hoạch tấn công (Phase 10).
+* Cung cấp đặc tả OpenAPI 3.0 chuẩn để `APIReconAgent` tự động trinh sát bề mặt tấn công.

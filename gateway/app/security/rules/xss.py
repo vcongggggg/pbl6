@@ -12,7 +12,7 @@ def get_xss_rules() -> list[RegexRule]:
             confidence=0.95,
             description="HTML Script Tag Injection",
             rationale="Detects explicit <script> or </script> tags injected into request payloads.",
-            pattern=r"""(?i)<\s*\/?\s*script\b[^>]*>""",
+            pattern=r"""(?i)<\s*\/?\s*script\b[^<>]*>""",
         ),
         RegexRule(
             rule_id="XSS-002",
@@ -46,8 +46,8 @@ def get_xss_rules() -> list[RegexRule]:
             description="Dangerous DOM API Access and Iframe Injection",
             rationale=(
                 "Detects direct access to document.cookie, document.write(), window.location "
-                "assignments or <iframe src= injection."
+                "assignments or <iframe src= injection. Hardened against ReDoS with [^<>]* (A-01)."
             ),
-            pattern=r"""(?i)(?:document\.cookie|document\.write\s*\(|window\.location\s*=|eval\s*\(|<\s*iframe\b[^>]*src\s*=)""",
+            pattern=r"""(?i)(?:document\.cookie|document\.write\s*\(|window\.location\s*=|eval\s*\(|<\s*iframe\b[^<>]*src\s*=)""",
         ),
     ]

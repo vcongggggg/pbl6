@@ -16,7 +16,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
-import pytest
 
 # Ensure attack-lab is on sys.path
 attack_lab_path = str(Path(__file__).parents[2] / "attack-lab")
@@ -57,7 +56,6 @@ from agent.tools import (  # noqa: E402
     DispatchResult,
     HttpDispatcher,
     SqlmapApiWrapper,
-    ToolRegistry,
 )
 
 # =============================================================================
@@ -268,9 +266,10 @@ class TestHttpDispatcher:
 
         assert result.status_code == 403
         assert result.is_blocked is True
-        assert result.waf_action == "BLOCKED"
-        assert result.waf_threat_score == 88.5
-        assert result.waf_ml_type == "SQLI"
+        assert result.waf_action is None
+        assert result.waf_decision is None
+        assert result.waf_threat_score is None
+        assert result.waf_ml_type is None
         assert result.request_id == "req-test-123"
         assert result.blocked_reason == "SQL Injection Pattern Detected"
         assert result.confirmed_bypass is False
@@ -353,29 +352,7 @@ class TestSqlmapApiWrapper:
 
 
 # =============================================================================
-# 4. Tests for ToolRegistry
-# =============================================================================
-
-
-class TestToolRegistry:
-    """Verify registration and discovery of tools."""
-
-    def test_register_and_get(self) -> None:
-        registry = ToolRegistry()
-        dispatcher = HttpDispatcher()
-        registry.register("http_dispatcher", dispatcher)
-
-        assert registry.has("http_dispatcher") is True
-        assert registry.get("http_dispatcher") is dispatcher
-
-    def test_unregistered_key_error(self) -> None:
-        registry = ToolRegistry()
-        with pytest.raises(KeyError):
-            registry.get("non_existent_tool")
-
-
-# =============================================================================
-# 5. Tests for EvasionEngine & Multi-round Adaptive Workflows
+# 4. Tests for EvasionEngine & Multi-round Adaptive Workflows
 # =============================================================================
 
 

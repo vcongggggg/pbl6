@@ -22,6 +22,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,7 @@ from app.security.anomaly import get_anomaly_detector  # noqa: E402
 from app.security.bola_detector import BOLADetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_26_from_http, normalize_http_for_ml  # noqa: E402
 from app.security.models import AttackType, InspectionLocation, RuleMatch, Severity  # noqa: E402
 from app.security.response_dlp import ResponseDLPGuard  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
@@ -68,11 +69,6 @@ from run_adversarial_benchmark_live_http import (  # noqa: E402
     _kill_proc_tree,
     _write_route_accurate_upstream,
 )
-
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("evaluate_phase_e_suites")
@@ -248,28 +244,21 @@ class PhaseEInProcessEvaluator:
             det.total_matches = len(det.matches)
             det.rule_risk_score = RuleScorer.calculate_score(det.matches)
 
-        if callable(getattr(self.ml_detector, "predict_http", None)):
-            ml_out = self.ml_detector.predict_http(path=path, query_params=query_str, body=body_text)
-            if isinstance(ml_out, tuple) and len(ml_out) == 2:
-                ml_res, vec26 = ml_out
-            else:
-                ml_res = ml_out
-                vec26 = ml_res.feature_vector or extract_26_from_http(
-                    path=path, query_params=query_str, body=body_text
-                ).tolist()
-            if normalize_http_for_ml is not None:
-                np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query_str, body=body_text)
-                p_txt = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-            else:
-                p_txt = canonicalize_http_request(path=path, query_params=query_str, body=body_text)
+        # Hybrid inference via predict_http on raw HTTP (Wave 7 S-05: no
+        # normalized-string fallback into extract_26_from_http).
+        ml_out = self.ml_detector.predict_http(path=path, query_params=query_str, body=body_text)
+        if isinstance(ml_out, tuple) and len(ml_out) == 2:
+            ml_res, vec26 = ml_out
         else:
-            if normalize_http_for_ml is not None:
-                np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query_str, body=body_text)
-            else:
-                np_, nq_, nb_ = path, query_str, body_text
-            vec26 = extract_26_from_http(path=np_, query_params=nq_, body=nb_).tolist()
+            ml_res = ml_out
+            vec26 = ml_res.feature_vector or extract_26_from_http(
+                path=path, query_params=query_str, body=body_text
+            ).tolist()
+        if normalize_http_for_ml is not None:
+            np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query_str, body=body_text)
             p_txt = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-            ml_res = self.ml_detector.predict(p_txt, feature_vector=vec26)
+        else:
+            p_txt = canonicalize_http_request(path=path, query_params=query_str, body=body_text)
 
         anom_res = self.anomaly_detector.predict(p_txt, feature_vector=vec26)
 
@@ -781,6 +770,10 @@ def evaluate_suite(
 
             py_path = os.pathsep.join([str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine")])
 
+            # Wave 7A #6: one ephemeral admin key shared by both gateway spawns,
+            # plus debug headers so x-waf-* telemetry is readable from a clean shell.
+            admin_key = os.environ.get("ADMIN_API_KEY") or secrets.token_hex(16)
+
             def _spawn_gw(port: int, db_name: str, mode: str, ml_en: str, anom_en: str, log_f: Any) -> subprocess.Popen[Any]:
                 env = os.environ.copy()
                 env.update(
@@ -794,6 +787,8 @@ def evaluate_suite(
                         "ANOMALY_ENABLED": anom_en,
                         "RATE_LIMIT_ENABLED": "false",
                         "DATABASE_URL": f"sqlite:///{(tmp_dir / db_name).as_posix()}",
+                        "ADMIN_API_KEY": admin_key,
+                        "EXPOSE_DEBUG_HEADERS": "true",
                         "LOG_LEVEL": "WARNING",
                     }
                 )

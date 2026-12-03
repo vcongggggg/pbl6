@@ -42,11 +42,6 @@ from audit_csic2010_taxonomy import (  # noqa: E402
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
 from features.extractor import extract_26_from_http  # noqa: E402
 
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
-
 
 def compute_metrics(results: list[dict[str, Any]], pred_key: str, total_samples: int) -> dict[str, Any]:
     tp = sum(1 for r in results if r["true_label"] == 1 and r[pred_key] == 1)
@@ -124,19 +119,13 @@ def run_csic2010_evaluation() -> None:
                 vec_26 = pred_ml.feature_vector or extract_26_from_http(
                     path=path, query_params=query, body=body
                 ).tolist()
-            if normalize_http_for_ml is not None:
-                np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query, body=body)
-                canonical_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-            else:
-                canonical_payload = canonicalize_http_request(path=path, query_params=query, body=body)
         else:
-            if normalize_http_for_ml is not None:
-                np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query, body=body)
-            else:
-                np_, nq_, nb_ = path, query, body
-            vec_26 = extract_26_from_http(path=np_, query_params=nq_, body=nb_).tolist()
-            canonical_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-            pred_ml = ml_detector.predict(canonical_payload, feature_vector=vec_26)
+            vec_26 = extract_26_from_http(path=path, query_params=query, body=body).tolist()
+            pred_ml = ml_detector.predict(
+                canonicalize_http_request(path=path, query_params=query, body=body),
+                feature_vector=vec_26,
+            )
+        canonical_payload = canonicalize_http_request(path=path, query_params=query, body=body)
 
         pred_anom = anomaly_detector.predict(canonical_payload, feature_vector=vec_26)
         rules_eval = rule_engine.inspect_request(
@@ -266,7 +255,9 @@ def run_csic2010_evaluation() -> None:
     id_prec = float(in_domain_metrics.get("test_precision_macro", 0.998)) * 100.0
     id_rec = float(in_domain_metrics.get("test_recall_macro", 0.992)) * 100.0
     id_f1 = float(in_domain_metrics.get("test_f1_macro", 0.995)) * 100.0
-    id_fpr = 0.05
+    cm = in_domain_metrics.get("confusion_matrix") or []
+    cm0 = cm[0] if isinstance(cm, list) and cm else []
+    id_fpr = (float(sum(cm0[1:])) / float(sum(cm0)) * 100.0) if sum(cm0) > 0 else 0.0
 
     comparison_table = [
         {"metric": "Accuracy", "in_domain": f"{id_acc:.2f}%", "csic_ml": f"{metrics_ml['accuracy']:.2f}%", "csic_hybrid": f"{metrics_hybrid['accuracy']:.2f}%"},

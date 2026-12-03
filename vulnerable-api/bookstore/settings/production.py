@@ -2,7 +2,7 @@ import dj_database_url
 from .base import *
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv('DEBUG', 'False') == 'True'
+DEBUG = os.getenv('DEBUG', 'False').strip().lower() == 'true'
 
 # SECRET_KEY validation
 SECRET_KEY = os.getenv('SECRET_KEY')
@@ -13,6 +13,8 @@ if not SECRET_KEY:
         raise RuntimeError('SECRET_KEY must be set when DEBUG=False')
 
 ALLOWED_HOSTS = [host.strip() for host in os.getenv('ALLOWED_HOSTS', '').split(',') if host.strip()]
+if not DEBUG and not ALLOWED_HOSTS:
+    raise RuntimeError('ALLOWED_HOSTS must be set when DEBUG=False')
 
 # Database configuration (PostgreSQL)
 DATABASE_URL = os.getenv('DATABASE_URL')

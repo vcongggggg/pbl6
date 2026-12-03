@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs
@@ -306,7 +305,6 @@ class SchemaValidator:
             tuple(strict_route_prefixes) if strict_route_prefixes is not None else None
         )
         self.strict_route_prefixes: tuple[str, ...] = self._resolve_strict_prefixes(spec)
-        self._last_fetch: float = time.time() if spec else 0.0
         self._compiled_paths: list[tuple[re.Pattern[str], str, dict[str, Any]]] = []
         self._compile_path_patterns()
 
@@ -316,13 +314,6 @@ class SchemaValidator:
         if spec is None or spec is BUILTIN_TARGET_SPEC:
             return ("/api/v1/vulnerable",)
         return _derive_strict_prefixes(spec)
-
-    def set_spec(self, spec: dict[str, Any]) -> None:
-        """Explicitly sets OpenAPI schema specification and re-compiles paths."""
-        self._spec = spec
-        self.strict_route_prefixes = self._resolve_strict_prefixes(spec)
-        self._last_fetch = time.time()
-        self._compile_path_patterns()
 
     def _compile_path_patterns(self) -> None:
         """Converts OpenAPI paths like '/orders/{order_id}/' to compiled regular expressions."""
@@ -338,7 +329,7 @@ class SchemaValidator:
 
     def _match_path(self, path: str) -> tuple[str, dict[str, Any], dict[str, str]] | None:
         """Finds matching OpenAPI path template and captured path parameters."""
-        clean_path = "/" + path.strip("/")
+        clean_path = re.sub(r"/+", "/", "/" + path.strip("/"))
         # 1. Exact match attempt
         paths = self._spec.get("paths", {})
         if clean_path in paths:
@@ -370,7 +361,7 @@ class SchemaValidator:
 
         violations: list[SchemaViolation] = []
         clean_method = method.lower()
-        normalized_path = "/" + path.strip("/")
+        normalized_path = re.sub(r"/+", "/", "/" + path.strip("/"))
 
         matched = self._match_path(normalized_path)
         if not matched:
@@ -883,36 +874,3 @@ class SchemaValidator:
                 )
 
         return violations
-
-    async def refresh_spec_from_target(self, client: Any | None = None) -> bool:
-        """Fetches live OpenAPI specification from target API upstream with TTL cache and fallback."""
-        now = time.time()
-        if self._last_fetch and (now - self._last_fetch) < self.cache_ttl_seconds:
-            return True
-
-        close_client = False
-        if client is None:
-            import httpx
-
-            client = httpx.AsyncClient(timeout=3.0)
-            close_client = True
-
-        try:
-            for endpoint in ["/api/schema/", "/openapi.json", "/api/v1/schema/"]:
-                url = f"{self.target_api_url}{endpoint}"
-                try:
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        if isinstance(data, dict) and "paths" in data:
-                            self.set_spec(data)
-                            logger.info(f"Refreshed OpenAPI spec from {url}")
-                            return True
-                except Exception:
-                    continue
-        except Exception as err:
-            logger.warning(f"Failed to refresh OpenAPI spec from target upstream: {err}")
-        finally:
-            if close_client:
-                await client.aclose()
-        return False

@@ -43,18 +43,13 @@ from typing import Any
 import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-for _p in (str(ROOT_DIR / "ml-engine"), str(ROOT_DIR / "attack-lab")):
+for _p in (str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine"), str(ROOT_DIR / "attack-lab")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 from agent.evasion import TAMPER_CATALOG, EvasionEngine  # noqa: E402
 from agent.synthesizer import OpenAPIPayloadSynthesizer  # noqa: E402
 from features.canonicalizer import canonicalize_http_request, canonicalize_payload  # noqa: E402
-
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("build_phase_e_augmentation")

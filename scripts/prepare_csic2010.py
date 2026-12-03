@@ -1,14 +1,13 @@
 import json
-import os
 import random
 import re
-import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
 import pandas as pd
 
-ROOT_DIR = Path(r"C:\Study\HocKy6\PBL6")
+ROOT_DIR = Path(__file__).resolve().parent.parent
 BENCHMARK_DIR = ROOT_DIR / "data" / "benchmarks" / "csic2010"
 RAW_DIR = BENCHMARK_DIR / "raw"
 OUTPUT_CSV = BENCHMARK_DIR / "csic_2010_benchmark.csv"

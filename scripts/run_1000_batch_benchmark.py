@@ -8,7 +8,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
-ROOT_DIR = Path(r"C:\Study\HocKy6\PBL6")
+ROOT_DIR = Path(__file__).resolve().parent.parent
 DATASET_FILE = ROOT_DIR / "data" / "benchmark_1000_diverse.csv"
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "benchmark_1000_results.json"
 OUTPUT_MD = ROOT_DIR / "docs" / "reports" / "benchmark_1000_report.md"
@@ -207,7 +207,7 @@ async def run_benchmark():
     print(f"  • False Negatives (FN - Attacks Missed):  {fn} / {total_attacks}", flush=True)
     print(f"  • True Negatives (TN - Benign Allowed):   {tn} / {total_benign}", flush=True)
     print(f"  • False Positives (FP - Benign Blocked):  {fp} / {total_benign}", flush=True)
-    print(f"  ------------------------------------------------", flush=True)
+    print("  ------------------------------------------------", flush=True)
     print(f"  • Detection Rate (Recall):                {recall:.2f}%", flush=True)
     print(f"  • Precision:                              {precision:.2f}%", flush=True)
     print(f"  • F1-Score:                               {f1_score:.2f}%", flush=True)
@@ -257,10 +257,10 @@ async def run_benchmark():
 
     md_content = f"""# Báo Cáo Kiểm Thử Thực Nghiệm 1.000 Mẫu Tấn Công & Lưu Lượng Sạch (PBL6)
 
-**Tiêu chuẩn kiểm định:** NIST SP 800-115 & ISO/IEC 27004:2016  
-**Hệ thống đích:** WAF API Gateway (`{GATEWAY_URL}`)  
-**Quy mô kiểm thử:** {total_samples} requests đa dạng (8 luồng đồng thời)  
-**Thời gian thực thi:** {total_duration:.2f} giây | **Thông lượng:** {rps:.1f} RPS  
+**Tiêu chuẩn kiểm định:** NIST SP 800-115 & ISO/IEC 27004:2016
+**Hệ thống đích:** WAF API Gateway (`{GATEWAY_URL}`)
+**Quy mô kiểm thử:** {total_samples} requests đa dạng (8 luồng đồng thời)
+**Thời gian thực thi:** {total_duration:.2f} giây | **Thông lượng:** {rps:.1f} RPS
 
 ---
 

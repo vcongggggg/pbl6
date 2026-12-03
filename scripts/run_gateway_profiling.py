@@ -27,6 +27,7 @@ import collections
 import datetime
 import json
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -234,6 +235,10 @@ async def run_in_process_asgi_benchmark(
         except OSError:
             pass
     os.environ.setdefault("APP_ENV", "development")
+    # Wave 7A #6: ephemeral admin key + debug headers so a clean shell can
+    # read x-waf-* telemetry from the in-process gateway.
+    os.environ.setdefault("ADMIN_API_KEY", secrets.token_hex(16))
+    os.environ.setdefault("EXPOSE_DEBUG_HEADERS", "true")
     os.environ["DATABASE_URL"] = f"sqlite:///{profile_db.as_posix()}"
     os.environ["TARGET_API_URL"] = "http://vulnerable-api:5000"
     os.environ["WAF_MODE"] = "ACTIVE_BLOCKING"

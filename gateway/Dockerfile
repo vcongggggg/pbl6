@@ -2,16 +2,18 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install security updates and runtime requirements
+# Install security updates and runtime requirements (libgomp1 for xgboost OpenMP)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install python dependencies
+# Copy package metadata + application source before editable/runtime install
 COPY pyproject.toml .
+COPY app ./app
 RUN pip install --no-cache-dir .
 
-# Copy application source code
+# Copy remaining files
 COPY . .
 
 # Create non-root user and ensure data directory ownership (INFRA-PBL6-001)

@@ -34,15 +34,10 @@ sys.path.insert(0, str(ROOT_DIR / "ml-engine"))
 from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector  # noqa: E402
+from app.security.ml_detector import MLDetector, normalize_http_for_ml  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
 from features.extractor import extract_26_from_http  # noqa: E402
-
-try:
-    from features.canonicalizer import normalize_http_for_ml  # type: ignore[attr-defined]
-except ImportError:
-    normalize_http_for_ml = None
 
 BENCHMARK_CSV = ROOT_DIR / "data" / "benchmarks" / "csic2010" / "csic_2010_benchmark.csv"
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "csic2010_taxonomy_breakdown.json"
@@ -158,30 +153,20 @@ def _run_ml_prediction(
     query: str,
     body: str,
 ) -> tuple[Any, list[float], str]:
-    """Runs ML inference via predict_http (if present) or canonical extract_26_from_http."""
-    if callable(getattr(ml_detector, "predict_http", None)):
-        ml_out = ml_detector.predict_http(path=path, query_params=query, body=body)
-        if isinstance(ml_out, tuple) and len(ml_out) == 2:
-            ml_pred, vec26 = ml_out
-        else:
-            ml_pred = ml_out
-            vec26 = ml_pred.feature_vector or extract_26_from_http(
-                path=path, query_params=query, body=body
-            ).tolist()
-        if normalize_http_for_ml is not None:
-            np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query, body=body)
-            canon_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-        else:
-            canon_payload = canonicalize_http_request(path=path, query_params=query, body=body)
-        return ml_pred, vec26, canon_payload
-
+    """Runs ML inference via predict_http on raw HTTP (no normalized-string fallback)."""
+    ml_out = ml_detector.predict_http(path=path, query_params=query, body=body)
+    if isinstance(ml_out, tuple) and len(ml_out) == 2:
+        ml_pred, vec26 = ml_out
+    else:
+        ml_pred = ml_out
+        vec26 = ml_pred.feature_vector or extract_26_from_http(
+            path=path, query_params=query, body=body
+        ).tolist()
     if normalize_http_for_ml is not None:
         np_, nq_, nb_ = normalize_http_for_ml(path=path, query_params=query, body=body)
+        canon_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
     else:
-        np_, nq_, nb_ = path, query, body
-    vec26 = extract_26_from_http(path=np_, query_params=nq_, body=nb_).tolist()
-    canon_payload = canonicalize_http_request(path=np_, query_params=nq_, body=nb_)
-    ml_pred = ml_detector.predict(canon_payload, feature_vector=vec26)
+        canon_payload = canonicalize_http_request(path=path, query_params=query, body=body)
     return ml_pred, vec26, canon_payload
 
 

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .integrity import verify_model_artifact_integrity
 from .normalizer import InputNormalizer
 
 # Gateway workers execute single-request inline inference (nthread=1). Without
@@ -18,18 +19,13 @@ from .normalizer import InputNormalizer
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 try:
-    import joblib
-except ImportError:
-    joblib = None
-
-try:
     import numpy as np
-except ImportError:
+except (ImportError, OSError):
     np = None
 
 try:
     import xgboost as xgb
-except ImportError:
+except Exception:
     xgb = None
 
 logger = logging.getLogger("waf.gateway.security.ml_detector")
@@ -106,15 +102,15 @@ def normalize_http_for_ml(
 
 
 def _extract_http_params(
-    norm_query: str | None,
-    norm_body: str | None,
+    query_params: str | None,
+    body: str | None,
     raw_body: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Extracts (key, value) pairs from normalized query string and body (JSON or form)."""
+    """Extracts raw (key, value) pairs from query string and body (JSON or form)."""
     params: list[tuple[str, str]] = []
 
-    if norm_query:
-        for seg in norm_query.split("&"):
+    if query_params:
+        for seg in query_params.split("&"):
             if not seg:
                 continue
             if "=" in seg:
@@ -123,18 +119,17 @@ def _extract_http_params(
             else:
                 params.append(("", seg))
 
-    if norm_body:
-        stripped = norm_body.lstrip()
+    body_text = body if body is not None else raw_body
+    if body_text:
+        stripped = body_text.lstrip()
         if stripped.startswith(("{", "[")):
             parsed_obj: Any = None
-            need_norm = False
             try:
-                parsed_obj = json.loads(norm_body, object_pairs_hook=list)
+                parsed_obj = json.loads(body_text, object_pairs_hook=list)
             except Exception:
-                if raw_body:
+                if raw_body and raw_body != body_text:
                     try:
                         parsed_obj = json.loads(raw_body, object_pairs_hook=list)
-                        need_norm = True
                     except Exception:
                         parsed_obj = None
             if parsed_obj is not None:
@@ -145,11 +140,10 @@ def _extract_http_params(
                     visited += 1
                     if isinstance(val, str):
                         if val:
-                            v_norm = _INPUT_NORMALIZER.normalize(val) if need_norm else val
-                            params.append((key, v_norm))
-                            if v_norm.lstrip().startswith(("{", "[")):
+                            params.append((key, val))
+                            if val.lstrip().startswith(("{", "[")):
                                 try:
-                                    nested_val = json.loads(v_norm, object_pairs_hook=list)
+                                    nested_val = json.loads(val, object_pairs_hook=list)
                                 except Exception:
                                     nested_val = None
                                 if nested_val is not None:
@@ -165,8 +159,8 @@ def _extract_http_params(
                     elif isinstance(val, list):
                         for item in reversed(val):
                             stack.append((key, item))
-        elif not stripped.startswith("<") and "=" in norm_body:
-            for seg in norm_body.split("&"):
+        elif not stripped.startswith("<") and "=" in body_text:
+            for seg in body_text.split("&"):
                 if not seg:
                     continue
                 if "=" in seg:
@@ -235,18 +229,6 @@ class MLDetector:
         "ml-engine/artifacts/xgb_v2.ubj",
         "../ml-engine/artifacts/xgb_v2.ubj",
         "gateway/models/xgb_v2.ubj",
-        # Champion Supervised Models (Model-Agnostic: XGBoost / RF / LightGBM)
-        "ml-engine/artifacts/rf_model.joblib",
-        "ml-engine/artifacts/best_model.joblib",
-        "ml-engine/artifacts/xgb_model.joblib",
-        "ml-engine/models/rf_model.joblib",
-        "ml-engine/models/best_model.joblib",
-        "ml-engine/models/xgb_model.joblib",
-        "gateway/models/rf_model.joblib",
-        "gateway/models/best_model.joblib",
-        "../ml-engine/artifacts/rf_model.joblib",
-        "../ml-engine/artifacts/best_model.joblib",
-        "../ml-engine/artifacts/xgb_model.joblib",
     ]
 
     def __init__(
@@ -318,14 +300,11 @@ class MLDetector:
         return extract_26_vector(payload, normalize=False).tolist()
 
     def _attempt_auto_load(self) -> None:
-        """Searches default locations for a serialized model."""
+        """Searches default locations for a serialized UBJSON model."""
         repo_root = Path(__file__).resolve().parents[3]
         extended_candidates = [
             repo_root / "ml-engine" / "artifacts" / "xgb_v2.ubj",
             repo_root / "gateway" / "models" / "xgb_v2.ubj",
-            repo_root / "ml-engine" / "artifacts" / "rf_model.joblib",
-            repo_root / "ml-engine" / "artifacts" / "best_model.joblib",
-            repo_root / "ml-engine" / "artifacts" / "xgb_model.joblib",
         ] + [Path(c) for c in self.DEFAULT_MODEL_PATHS]
 
         for p in extended_candidates:
@@ -335,107 +314,52 @@ class MLDetector:
         logger.info("No pre-trained ML model found on startup. Operating in Graceful Fallback mode.")
 
     def load_model(self, path: str | Path, allow_unverified: bool = False) -> bool:
-        """Loads model (XGBoost UBJSON or joblib) with fail-closed SHA-256 verification."""
+        """Loads XGBoost UBJSON/JSON model with fail-closed SHA-256 verification (Zero-Pickle CWE-502)."""
         resolved = Path(path).resolve()
         if not resolved.exists():
             logger.warning(f"Model file not found at: {resolved}")
             self._is_loaded = False
             return False
 
-        # SEC-PBL6-005: Cryptographic SHA-256 integrity verification
-        stem = resolved.stem
-        meta_candidates = [
-            resolved.with_name(f"{stem}_metadata.json"),
-            resolved.parent / f"{stem}_metadata.json",
-            resolved.parent / "artifacts" / f"{stem}_metadata.json",
-        ]
-        if stem in ("rf_model", "best_model"):
-            meta_candidates.extend([
-                resolved.with_name("rf_metadata.json"),
-                resolved.parent / "artifacts" / "rf_metadata.json",
-            ])
-        elif stem == "xgb_v2":
-            meta_candidates.extend([
-                resolved.with_name("xgb_v2_metadata.json"),
-                resolved.parent / "artifacts" / "xgb_v2_metadata.json",
-            ])
-
-        verified = False
-        meta_info: dict[str, Any] = {}
-        for meta_candidate in meta_candidates:
-            if meta_candidate.exists() and meta_candidate.is_file():
-                try:
-                    import hashlib
-                    import json
-                    meta_info = json.loads(meta_candidate.read_text(encoding="utf-8"))
-                    expected_hash = meta_info.get("sha256_hash")
-                    if expected_hash:
-                        actual_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
-                        if actual_hash != expected_hash:
-                            logger.critical(
-                                f"Cryptographic hash mismatch for {resolved}! Expected {expected_hash}, got {actual_hash}. "
-                                "Aborting model load to prevent CWE-502 untrusted deserialization."
-                            )
-                            self._is_loaded = False
-                            return False
-                        logger.info(f"Model cryptographic integrity verified (SHA-256: {actual_hash[:12]}...).")
-                        verified = True
-                        break
-                except Exception as ex:
-                    logger.warning(f"Error checking cryptographic hash against {meta_candidate}: {ex}")
-
-        if not verified and not allow_unverified:
+        if resolved.suffix.lower() not in (".ubj", ".json"):
             logger.critical(
-                f"SEC-PBL6-005 Fail-Closed: Missing or invalid metadata/hash for {resolved}. "
-                "Refusing to load unverified model artifact."
+                f"SEC-PBL6-005 Fail-Closed: Unsupported/unsafe model format '{resolved.suffix}' for {resolved}. "
+                "Only Zero-Pickle .ubj/.json artifacts are permitted."
             )
             self._is_loaded = False
             return False
 
-        is_ubj = resolved.suffix.lower() in (".ubj", ".json")
+        # SEC-PBL6-005: Cryptographic SHA-256 integrity verification
+        verified, meta_info = verify_model_artifact_integrity(
+            resolved,
+            stem_aliases=("xgb_v2",),
+            allow_unverified=allow_unverified,
+            logger=logger,
+        )
+        if not verified:
+            self._is_loaded = False
+            return False
+
         try:
-            if is_ubj:
-                if xgb is None:
-                    logger.error("xgboost library is required to load UBJSON model.")
-                    self._is_loaded = False
-                    return False
-                booster = xgb.Booster({"nthread": 1})
-                booster.set_param({"nthread": 1})
-                booster.load_model(str(resolved))
-                booster.set_param({"nthread": 1})
-                self._model = booster
-                self._thread_local = threading.local()
-                self._is_ubj = True
-                self._feature_dim = meta_info.get("feature_count", 26)
-                self._classes = meta_info.get(
-                    "classes",
-                    ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS"],
-                )
-                self._compiled_lut = self._compile_ubj_branchless_lut(booster)
-            else:
-                if joblib is None:
-                    logger.warning("joblib is not installed in the current environment. Unable to load model.")
-                    self._is_loaded = False
-                    return False
-                model = joblib.load(resolved)
-                if not hasattr(model, "predict_proba"):
-                    logger.error(f"Loaded object from {resolved} does not implement predict_proba.")
-                    self._is_loaded = False
-                    return False
+            if xgb is None:
+                logger.error("xgboost library is required to load UBJSON model.")
+                self._is_loaded = False
+                return False
+            booster = xgb.Booster({"nthread": 1})
+            booster.set_param({"nthread": 1})
+            booster.load_model(str(resolved))
+            booster.set_param({"nthread": 1})
+            self._model = booster
+            self._thread_local = threading.local()
+            self._is_ubj = True
+            self._feature_dim = meta_info.get("feature_count", 26)
+            self._classes = meta_info.get(
+                "classes",
+                ["BENIGN", "COMMAND_INJECTION", "PATH_TRAVERSAL", "SQL_INJECTION", "XSS"],
+            )
+            self._compiled_lut = self._compile_ubj_branchless_lut(booster)
 
-                # Enforce single-thread execution for real-time per-request WAF latency
-                if hasattr(model, "n_jobs") and getattr(model, "n_jobs", None) != 1:
-                    try:
-                        model.n_jobs = 1
-                    except Exception:
-                        pass
-
-                self._model = model
-                self._is_ubj = False
-                self._feature_dim = 17
-                self._classes = [str(c) for c in getattr(model, "classes_", ["BENIGN", "ATTACK"])]
-
-            self._model_name = meta_info.get("model_name", "RandomForestClassifier" if not is_ubj else "XGBClassifier")
+            self._model_name = meta_info.get("model_name", "XGBClassifier")
             self._model_version = meta_info.get("model_version", "1.0.0")
             self._feature_names = meta_info.get("feature_names", FEATURE_NAMES[:self._feature_dim])
             self._attack_threshold = float(meta_info.get("attack_threshold", 0.5))
@@ -629,7 +553,7 @@ class MLDetector:
                     buf[0, :] = feat
                     proba_array = self._model.inplace_predict(buf)[0]
                 else:
-                    inp = np.asarray([feat], dtype=np.float32)
+                    inp = [feat]
                     proba_array = self._model.inplace_predict(inp)[0]
             else:
                 if np is not None:
@@ -710,42 +634,46 @@ class MLDetector:
         body: str | None = None,
         feature_vector: list[float] | None = None,
     ) -> tuple[MLPredictionResult, list[float]]:
-        """Normalizes HTTP request components and runs global + per-parameter max-pooling inference."""
+        """Runs raw 26-D global inference (matching training) + per-parameter max-pooling."""
         start_time = time.perf_counter()
-        norm_path, norm_query, norm_body = normalize_http_for_ml(
-            path=path,
-            query_params=query_params,
-            body=body,
-        )
         global_vec = (
             list(feature_vector)
             if feature_vector is not None
             else extract_26_from_http(
-                path=norm_path,
-                query_params=norm_query,
-                body=norm_body,
+                path=path,
+                query_params=query_params,
+                body=body,
             ).tolist()
         )
-        payload_text = " ".join(p for p in (norm_path, norm_query, norm_body) if p).strip()
+        body_text = (
+            json.dumps(body)
+            if isinstance(body, (dict, list))
+            else (body if isinstance(body, str) else (str(body) if body is not None else None))
+        )
+        payload_text = " ".join(p for p in (path, query_params, body_text) if p).strip()
         global_res = self.predict(payload_text, feature_vector=global_vec)
 
         if not global_res.model_loaded or global_res.risk_score is None:
             global_res.latency_ms = round((time.perf_counter() - start_time) * 1000, 3)
             return global_res, global_vec
 
-        params = _extract_http_params(norm_query, norm_body, raw_body=body)
-        context_len = (len(norm_query) if norm_query else 0) + (len(norm_body) if norm_body else 0)
+        params = _extract_http_params(query_params, body_text, raw_body=body_text)
+        context_len = (len(query_params) if query_params else 0) + (len(body_text) if body_text else 0)
 
         best_res = global_res
         if len(params) >= 2 or context_len > 40:
             scored_candidates: list[tuple[int, float, str, str]] = []
             for k, v in params:
-                if not v or _BENIGN_PARAM_VALUE_RE.match(v):
+                if not v:
                     continue
-                matches = _SUSPICIOUS_SYNTAX_RE.findall(v)
+                # Decode only for candidate triage; extract_26_from_http expects raw text.
+                v_scan = _INPUT_NORMALIZER.normalize(v.replace("+", " "))
+                if not v_scan or _BENIGN_PARAM_VALUE_RE.match(v_scan):
+                    continue
+                matches = _SUSPICIOUS_SYNTAX_RE.findall(v_scan)
                 if matches:
                     count = len(matches)
-                    density = count / max(1, len(v))
+                    density = count / max(1, len(v_scan))
                     scored_candidates.append((count, density, k, v))
 
             if scored_candidates:
@@ -753,7 +681,7 @@ class MLDetector:
                 for _cnt, _dens, k, v in scored_candidates[:2]:
                     param_query = f"{k}={v}" if k else v
                     param_vec = extract_26_from_http(
-                        path=norm_path,
+                        path=path,
                         query_params=param_query,
                         body=None,
                     ).tolist()

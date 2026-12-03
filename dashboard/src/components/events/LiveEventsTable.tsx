@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Search,
   Filter,
@@ -14,9 +14,19 @@ import {
   RotateCcw,
   Network,
   Laptop,
-  Brain,
 } from "lucide-react";
+import { copyTextSafely } from "@/lib/clipboard";
 import { SecurityEventItem } from "@/types/dashboard";
+
+export function isLanIp(ip: string): boolean {
+  if (!ip) return false;
+  if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+  if (ip.startsWith("172.")) {
+    const second = parseInt(ip.split(".")[1] || "", 10);
+    return !Number.isNaN(second) && second >= 16 && second <= 31;
+  }
+  return false;
+}
 
 interface LiveEventsTableProps {
   events: SecurityEventItem[];
@@ -31,7 +41,6 @@ interface LiveEventsTableProps {
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   onSelectEvent: (event: SecurityEventItem) => void;
-  onExplainEvent?: (event: SecurityEventItem) => void;
   selectedEventId: string | null;
   className?: string;
 }
@@ -49,21 +58,30 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
   searchQuery,
   setSearchQuery,
   onSelectEvent,
-  onExplainEvent,
   selectedEventId,
   className = "",
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const totalPages = Math.max(1, Math.ceil(totalEvents / limit));
   const hasActiveFilters =
     severityFilter !== "ALL" || attackTypeFilter !== "ALL" || searchQuery.trim().length > 0;
 
-  const copyToClipboard = (text: string, key: string, e: React.MouseEvent) => {
+  const copyToClipboard = async (text: string, key: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(text);
+    // S-04: chỉ bật icon <Check> khi copy thật sự thành công.
+    const ok = await copyTextSafely(text);
+    if (!ok) return;
     setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1800);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
   };
 
   const getSeverityBadge = (sev: string) => {
@@ -92,22 +110,19 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
       case "COMMAND_INJECTION":
       case "CMD":
         return "text-amber-400 bg-amber-950/60 border-amber-800/60";
+      case "BOLA_IDOR":
+        return "text-fuchsia-400 bg-fuchsia-950/60 border-fuchsia-800/60";
+      case "NOSQL_INJECTION":
+        return "text-sky-400 bg-sky-950/60 border-sky-800/60";
+      case "EXCESSIVE_DATA_EXPOSURE":
+        return "text-orange-400 bg-orange-950/60 border-orange-800/60";
+      case "ANOMALY_ZERO_DAY":
+        return "text-red-400 bg-red-950/60 border-red-800/60";
+      case "SCHEMA_VIOLATION":
+        return "text-teal-400 bg-teal-950/60 border-teal-800/60";
       default:
         return "text-purple-400 bg-purple-950/60 border-purple-800/60";
     }
-  };
-
-  const isLanAttacker = (ip: string) => {
-    if (!ip) return false;
-    if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
-    if (ip.startsWith("172.")) {
-      const octets = ip.split(".");
-      if (octets.length >= 2) {
-        const second = parseInt(octets[1], 10);
-        return !Number.isNaN(second) && second >= 16 && second <= 31;
-      }
-    }
-    return false;
   };
 
   const exportToJson = () => {
@@ -194,6 +209,16 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
               <option value="XSS" className="bg-slate-900">XSS</option>
               <option value="PATH_TRAVERSAL" className="bg-slate-900">Path Traversal</option>
               <option value="COMMAND_INJECTION" className="bg-slate-900">Cmd Injection</option>
+              <option value="SSRF" className="bg-slate-900">SSRF</option>
+              <option value="BOLA_IDOR" className="bg-slate-900">BOLA / IDOR</option>
+              <option value="MASS_ASSIGNMENT" className="bg-slate-900">Mass Assignment</option>
+              <option value="EXCESSIVE_DATA_EXPOSURE" className="bg-slate-900">Data Exposure</option>
+              <option value="NOSQL_INJECTION" className="bg-slate-900">NoSQL Injection</option>
+              <option value="ANOMALY_ZERO_DAY" className="bg-slate-900">Anomaly / Zero-Day</option>
+              <option value="SCHEMA_VIOLATION" className="bg-slate-900">Schema Violation</option>
+              <option value="RATE_LIMIT_EXCEEDED" className="bg-slate-900">Rate Limit (429)</option>
+              <option value="ML_PREDICTED_ATTACK" className="bg-slate-900">ML Predicted</option>
+              <option value="SUSPICIOUS_ANOMALY" className="bg-slate-900">Anomaly</option>
             </select>
           </div>
 
@@ -244,7 +269,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                 const timeStr = ev.timestamp
                   ? new Date(ev.timestamp).toLocaleTimeString()
                   : "--:--:--";
-                const isLan = isLanAttacker(ev.client_ip);
+                const isLan = isLanIp(ev.client_ip);
 
                 return (
                   <tr
@@ -369,19 +394,6 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                             THROTTLED 429
                           </span>
                         )}
-                        {onExplainEvent && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onExplainEvent(ev);
-                            }}
-                            aria-label={`Explain detection decision for ${ev.event_id}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] border bg-purple-950/60 hover:bg-purple-900/80 text-purple-200 border-purple-800/80 hover:border-purple-600 transition cursor-pointer shadow-sm hover:shadow-[0_0_10px_rgba(168,85,247,0.3)]"
-                          >
-                            <Brain className="w-3 h-3 text-purple-400" />
-                            <span>Explain</span>
-                          </button>
-                        )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -409,7 +421,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     <ShieldAlert className="w-8 h-8 text-slate-700 mb-2" />
                     <p className="text-xs">No security events match the current filter.</p>
                     <p className="text-[11px] text-slate-600 mt-1">
-                      Click buttons on <span className="text-purple-400 font-semibold">Quick Simulator</span> to fire real attack requests!
+                      Lưu lượng tấn công đi qua WAF Gateway (:8000) sẽ tự động hiển thị tại đây.
                     </p>
                   </div>
                 </td>

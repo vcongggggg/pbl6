@@ -123,7 +123,7 @@ def test_generate_markdown_report_structure(tmp_path: Path):
         },
     }
 
-    report_path = generate_markdown_report(fake_summary)
+    report_path = generate_markdown_report(fake_summary, output_path=tmp_path / "anomaly_eval.md")
     assert report_path.exists()
     content = report_path.read_text(encoding="utf-8")
     assert "# Báo Cáo Đánh Giá Phát Hiện Tấn Công Dị Biệt & Zero-Day (Task 6.3)" in content
@@ -136,10 +136,14 @@ def test_generate_markdown_report_structure(tmp_path: Path):
 # -----------------------------------------------------------------------------
 
 def test_anomaly_detector_sha256_verification_and_tamper_rejection():
-    """Ensure AnomalyDetector verifies SHA-256 and rejects tampered joblib files."""
-    real_model_path = ML_ENGINE_DIR / "artifacts" / "iforest_model.joblib"
+    """Ensure AnomalyDetector verifies SHA-256 for .npz and rejects tampered or .joblib files."""
+    legacy_joblib = ML_ENGINE_DIR / "artifacts" / "iforest_model.joblib"
+    if legacy_joblib.exists():
+        assert AnomalyDetector().load_model(legacy_joblib) is False
+
+    real_model_path = ML_ENGINE_DIR / "artifacts" / "iforest_v2.npz"
     if not real_model_path.exists():
-        pytest.skip("Artifacts not available")
+        pytest.skip("v2 anomaly artifact not available")
 
     detector = AnomalyDetector()
     # Legitimate load should succeed
@@ -150,8 +154,8 @@ def test_anomaly_detector_sha256_verification_and_tamper_rejection():
     # Test tampering rejection in a temporary directory
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
-        fake_model = tmp_path / "iforest_model.joblib"
-        fake_meta = tmp_path / "iforest_metadata.json"
+        fake_model = tmp_path / "iforest_v2.npz"
+        fake_meta = tmp_path / "iforest_v2_metadata.json"
 
         fake_model.write_bytes(b"tampered_malicious_payload_content")
         # Metadata expects different hash
@@ -165,10 +169,14 @@ def test_anomaly_detector_sha256_verification_and_tamper_rejection():
 
 
 def test_ml_detector_sha256_verification_and_tamper_rejection():
-    """Ensure MLDetector (Random Forest) verifies SHA-256 and rejects tampered files."""
-    real_model_path = ML_ENGINE_DIR / "artifacts" / "rf_model.joblib"
+    """Ensure MLDetector verifies SHA-256 for .ubj and rejects tampered or .joblib files."""
+    legacy_joblib = ML_ENGINE_DIR / "artifacts" / "rf_model.joblib"
+    if legacy_joblib.exists():
+        assert MLDetector().load_model(legacy_joblib) is False
+
+    real_model_path = ML_ENGINE_DIR / "artifacts" / "xgb_v2.ubj"
     if not real_model_path.exists():
-        pytest.skip("Artifacts not available")
+        pytest.skip("v2 classifier artifact not available")
 
     detector = MLDetector()
     # Legitimate load should succeed
@@ -179,10 +187,10 @@ def test_ml_detector_sha256_verification_and_tamper_rejection():
     # Test tampering rejection
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
-        fake_model = tmp_path / "rf_model.joblib"
-        fake_meta = tmp_path / "rf_metadata.json"
+        fake_model = tmp_path / "xgb_v2.ubj"
+        fake_meta = tmp_path / "xgb_v2_metadata.json"
 
-        fake_model.write_bytes(b"tampered_rf_payload_content")
+        fake_model.write_bytes(b"tampered_xgb_payload_content")
         fake_meta.write_text(json.dumps({"sha256_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}))
 
         tampered_detector = MLDetector()

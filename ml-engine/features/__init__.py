@@ -12,14 +12,25 @@ Academic Foundation:
 - [Ref 09] MDPI Electronics 2025: Lightweight feature extraction for real-time WAF inline scoring.
 """
 
+from .canonicalizer import (
+    canonicalize_http_request,
+    canonicalize_payload,
+    get_encoding_layer_depth,
+)
 from .extractor import (
     CANONICAL_FEATURE_NAMES,
+    CANONICAL_FEATURE_NAMES_V2,
     EXTENDED_FEATURE_NAMES,
     CanonicalFeatureVector,
+    CanonicalFeatureVectorV2,
     FeatureExtractorPipeline,
     FeatureNormalizer,
     extract_17_features,
     extract_17_vector,
+    extract_26_features,
+    extract_26_from_http,
+    extract_26_vector,
+    extract_batch_26_vectors,
     extract_batch_vectors,
     resolve_payload_text,
 )
@@ -54,7 +65,9 @@ from .payload import (
 __all__ = [
     "AttackKeywordFeatures",
     "CANONICAL_FEATURE_NAMES",
+    "CANONICAL_FEATURE_NAMES_V2",
     "CanonicalFeatureVector",
+    "CanonicalFeatureVectorV2",
     "EXTENDED_FEATURE_NAMES",
     "FeatureExtractorPipeline",
     "FeatureNormalizer",
@@ -63,6 +76,8 @@ __all__ = [
     "PayloadMorphologyFeatures",
     "calculate_entropy",
     "calculate_special_char_ratio",
+    "canonicalize_http_request",
+    "canonicalize_payload",
     "count_cmd_injection_patterns",
     "count_cmd_keywords",
     "count_path_traversal_patterns",
@@ -72,6 +87,10 @@ __all__ = [
     "count_xss_patterns",
     "extract_17_features",
     "extract_17_vector",
+    "extract_26_features",
+    "extract_26_from_http",
+    "extract_26_vector",
+    "extract_batch_26_vectors",
     "extract_batch_vectors",
     "extract_char_counts",
     "extract_http_context_features",
@@ -81,6 +100,7 @@ __all__ = [
     "extract_keyword_features_batch",
     "extract_payload_features",
     "extract_payload_features_batch",
+    "get_encoding_layer_depth",
     "resolve_payload_text",
 ]
 
