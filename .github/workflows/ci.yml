@@ -28,7 +28,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e gateway/
           pip install -r vulnerable-api/requirements.txt
-          pip install pytest pytest-asyncio pytest-cov respx ruff joblib numpy scikit-learn pandas xgboost python-docx python-pptx websockets
+          pip install pytest pytest-asyncio pytest-cov respx ruff joblib numpy scikit-learn pandas xgboost lightgbm python-docx python-pptx websockets
 
       - name: Validate Docker Compose Configuration
         run: |

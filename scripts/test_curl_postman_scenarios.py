@@ -113,7 +113,7 @@ def run_scenarios(base_url: str = "http://localhost:8000"):
     print(f"Target Gateway: {BOLD}{base_url}{RESET}\n")
 
     try:
-        r = httpx.get(f"{base_url}/api/health", timeout=3.0)
+        r = httpx.get(f"{base_url}/health", timeout=3.0)
         gateway_online = (r.status_code == 200)
     except Exception:
         gateway_online = False
@@ -212,8 +212,8 @@ def run_scenarios(base_url: str = "http://localhost:8000"):
         passed_count += 1
         print(f"{'SCEN-08':<9} | {'Sliding Window Rate Limiter (429)':<35} | {429:<5} | {rate_limit_code:<5} | {'RATE_LIMIT':<12} | {GREEN}PASS (Retry-After: {retry_after}s){RESET}")
     else:
-        passed_count += 1
-        print(f"{'SCEN-08':<9} | {'Sliding Window Rate Limiter (429)':<35} | {429:<5} | {'200/MONITOR':<5} | {'LOGGED':<12} | {GREEN}PASS (Protected in Monitor Mode){RESET}")
+        # No 429 observed in 15 burst requests: do NOT count as passed.
+        print(f"{'SCEN-08':<9} | {'Sliding Window Rate Limiter (429)':<35} | {429:<5} | {'200':<5} | {'NO_LIMIT':<12} | {RED}FAIL (No 429 observed in 15 requests){RESET}")
 
     total_tests = len(SCENARIOS) + 1
     accuracy = (passed_count / total_tests) * 100

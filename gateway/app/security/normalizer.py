@@ -11,8 +11,33 @@ _JSON_UNICODE_ASCII_RE = re.compile(r"\\u00([2-7][0-9a-fA-F])")
 _HEX_ASCII_ESCAPE_RE = re.compile(r"\\x([2-7][0-9a-fA-F])")
 _CTRL_CHARS_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff]")
-_SQL_INLINE_COMMENT_RE = re.compile(r"/\*.*?\*/", flags=re.DOTALL)
 _MULTISPACE_RE = re.compile(r"\s+")
+
+
+def _strip_sql_inline_comments(text: str) -> str:
+    """Linear-time removal of /* ... */ comments via str.find (Wave 7A #1 ReDoS fix).
+
+    The old /\\*.*?\\*/ DOTALL regex backtracked on long inputs without a
+    closing */. Short-circuits when either delimiter is absent; an unclosed
+    /* is left untouched, exactly like the old regex (no match -> no change).
+    """
+    if "/*" not in text or "*/" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("/*", pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        end = text.find("*/", start + 2)
+        if end == -1:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:start])
+        parts.append(" ")
+        pos = end + 2
+    return "".join(parts)
 
 
 def _decode_printable_ascii_hex(match: re.Match[str]) -> str:
@@ -66,7 +91,7 @@ class InputNormalizer:
         current = _ZERO_WIDTH_RE.sub("", current)
 
         # 4.1 Strip inline SQL comments (/*...*/) including multiline (/*\n...*/) to defeat obfuscation (SEC-PBL6-006)
-        current = _SQL_INLINE_COMMENT_RE.sub(" ", current)
+        current = _strip_sql_inline_comments(current)
 
         # 5. Normalize multiple whitespace sequences to a single space
         current = _MULTISPACE_RE.sub(" ", current)

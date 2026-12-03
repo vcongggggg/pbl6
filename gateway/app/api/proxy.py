@@ -209,7 +209,12 @@ def _run_security_inspection(
         raw_decoded = body_bytes.decode("utf-8", errors="replace") if body_bytes else None
         if api_protocol == ApiProtocol.SOAP_XML and not extracted_api.is_protocol_anomaly:
             extracted_text = str(extracted_api.metadata.get("extracted_text") or "").strip()
-            ml_body: str | None = extracted_text if extracted_text else raw_decoded
+            # Wave 7A #4: only trust the SOAP-decapsulated text when the raw
+            # body really is XML (starts with "<"). A JSON body misclassified
+            # as SOAP_XML (e.g. via a stray SOAPAction header) must keep its
+            # full raw JSON as ml_body, not the ">"-stripped fragment.
+            body_is_xml = bool(raw_decoded) and raw_decoded.lstrip("\ufeff \t\r\n").startswith("<")
+            ml_body: str | None = extracted_text if (extracted_text and body_is_xml) else raw_decoded
         else:
             ml_body = raw_decoded
     except Exception:
@@ -297,6 +302,10 @@ _PENDING_WRITES: dict[
 _BIND_CACHE: dict[int, Any] = {}
 _SESSION_FACTORY_CACHE: dict[int, sessionmaker] = {}
 _WRITE_QUEUE: queue.Queue[int] = queue.Queue(maxsize=2048)
+# Wave 7 S-01: bind_keys with a drain signal already queued (coalescing) and
+# bind_keys whose drain is currently running (flush waits for both).
+_SCHEDULED_BINDS: set[int] = set()
+_IN_FLIGHT_BINDS: set[int] = set()
 _WRITER_LOCK = threading.Lock()
 _WRITER_THREAD: threading.Thread | None = None
 _PRUNE_INTERVAL = 250
@@ -342,46 +351,61 @@ def _drain_bind_batches(bind_key: int) -> None:
         if session_factory is None:
             session_factory = sessionmaker(autocommit=False, autoflush=False, bind=bind)
             _SESSION_FACTORY_CACHE[bind_key] = session_factory
-        with session_factory() as bg_db:
-            try:
-                for _b, d_payload, rl_kw, tr_kw, _ev in batch:
-                    if rl_kw is not None:
-                        SecurityEventService.record_rate_limit(db=bg_db, commit=False, **rl_kw)
-                    _write_det(bg_db, d_payload)
-                    if tr_kw is not None:
-                        TrafficService.record_traffic(db=bg_db, commit=False, **tr_kw)
-                _PRUNE_COUNTER += len(batch)
-                if _PRUNE_COUNTER >= _PRUNE_INTERVAL:
-                    _PRUNE_COUNTER = 0
-                    _prune_old_sqlite_rows(bg_db, get_settings().max_sqlite_log_rows)
-                bg_db.commit()
-            except Exception as err:
-                bg_db.rollback()
-                logger.warning(f"Batch commit failed (batch={len(batch)}), retrying per item: {err}")
-                for _b, d_payload, rl_kw, tr_kw, _ev in batch:
-                    try:
+        # Wave 7 S-01: ev.set() lives in a finally OUTSIDE `with
+        # session_factory()` so a session-open failure can never leave the
+        # caller hanging on done_event; prune runs after the main commit in
+        # its own try/except so a prune failure cannot roll back the logs.
+        try:
+            with session_factory() as bg_db:
+                try:
+                    for _b, d_payload, rl_kw, tr_kw, _ev in batch:
                         if rl_kw is not None:
                             SecurityEventService.record_rate_limit(db=bg_db, commit=False, **rl_kw)
                         _write_det(bg_db, d_payload)
                         if tr_kw is not None:
                             TrafficService.record_traffic(db=bg_db, commit=False, **tr_kw)
+                    bg_db.commit()
+                except Exception as err:
+                    bg_db.rollback()
+                    logger.warning(f"Batch commit failed (batch={len(batch)}), retrying per item: {err}")
+                    for _b, d_payload, rl_kw, tr_kw, _ev in batch:
+                        try:
+                            if rl_kw is not None:
+                                SecurityEventService.record_rate_limit(db=bg_db, commit=False, **rl_kw)
+                            _write_det(bg_db, d_payload)
+                            if tr_kw is not None:
+                                TrafficService.record_traffic(db=bg_db, commit=False, **tr_kw)
+                            bg_db.commit()
+                        except Exception as item_err:
+                            bg_db.rollback()
+                            logger.error(f"Per-item background log persistence error: {item_err}")
+                _PRUNE_COUNTER += len(batch)
+                if _PRUNE_COUNTER >= _PRUNE_INTERVAL:
+                    _PRUNE_COUNTER = 0
+                    try:
+                        _prune_old_sqlite_rows(bg_db, get_settings().max_sqlite_log_rows)
                         bg_db.commit()
-                    except Exception as item_err:
+                    except Exception as prune_err:
                         bg_db.rollback()
-                        logger.error(f"Per-item background log persistence error: {item_err}")
-            finally:
-                for _b, _d, _r, _t, ev in batch:
-                    ev.set()
+                        logger.warning(f"SQLite prune failed, logs kept: {prune_err}")
+        finally:
+            for _b, _d, _r, _t, ev in batch:
+                ev.set()
 
 
 def _sqlite_writer_loop() -> None:
     while True:
         bind_key = _WRITE_QUEUE.get()
         try:
+            with _QUEUE_LOCK:
+                _SCHEDULED_BINDS.discard(bind_key)
+                _IN_FLIGHT_BINDS.add(bind_key)
             _drain_bind_batches(bind_key)
         except Exception as exc:
             logger.error(f"SQLite writer thread error: {exc}")
         finally:
+            with _QUEUE_LOCK:
+                _IN_FLIGHT_BINDS.discard(bind_key)
             _WRITE_QUEUE.task_done()
 
 
@@ -420,15 +444,44 @@ def _persist_background_logs(
         if len(pending) >= 2048:
             dropped = pending.pop(0)
             dropped[-1].set()
+            logger.warning("SQLite background-log pending cap reached; dropped oldest batch for this bind.")
         pending.append((bind, det_payload, rate_limit_kwargs, traffic_kwargs, done_event))
 
     _ensure_writer_started()
-    try:
-        _WRITE_QUEUE.put_nowait(bind_key)
-    except queue.Full:
-        # Drain happens as existing queued signals complete
-        pass
-    done_event.wait(timeout=5.0)
+    # Wave 7 S-01: coalesce queue signals per bind_key so N persists of the
+    # same engine enqueue at most one drain signal; warn when the queue cap
+    # is hit instead of silently swallowing the signal.
+    with _QUEUE_LOCK:
+        if bind_key not in _SCHEDULED_BINDS:
+            try:
+                _WRITE_QUEUE.put_nowait(bind_key)
+            except queue.Full:
+                logger.warning("SQLite background-log queue full; log batch will drain with the queued signal.")
+            else:
+                _SCHEDULED_BINDS.add(bind_key)
+    # Non-blocking in production: only wait for the writer in tests, or via
+    # flush_background_logs() (called from lifespan at shutdown).
+    if get_settings().app_env == "test":
+        done_event.wait(timeout=5.0)
+
+
+def flush_background_logs(timeout: float = 5.0) -> bool:
+    """Block (up to ``timeout`` seconds) until queued background log batches are persisted.
+
+    Used by the lifespan shutdown hook and by tests that need a synchronous
+    flush; production request handling never waits (see S-01).
+    """
+    deadline = time.monotonic() + max(timeout, 0.0)
+    while True:
+        with _QUEUE_LOCK:
+            pending_empty = not any(_PENDING_WRITES.values())
+            quiet = pending_empty and not _SCHEDULED_BINDS and not _IN_FLIGHT_BINDS
+        if _WRITE_QUEUE.empty() and quiet:
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning("flush_background_logs timed out with queued log batches still pending.")
+            return False
+        time.sleep(0.01)
 
 
 def get_schema_validator() -> SchemaValidator:
@@ -642,7 +695,11 @@ async def proxy_endpoint(
         if bearer_token:
             session_id = hashlib.sha256(bearer_token.encode("utf-8")).hexdigest()[:16]
     if not session_id:
-        session_id = request.cookies.get("session_id") or request.cookies.get("token")
+        # Wave 7 S-02: hash cookie session ids like Bearer tokens so raw
+        # 8 KB rotating cookies are never kept as tracking keys.
+        raw_cookie = request.cookies.get("session_id") or request.cookies.get("token")
+        if raw_cookie:
+            session_id = hashlib.sha256(raw_cookie.encode("utf-8")).hexdigest()[:16]
 
     rate_limit_result = None
     pending_rate_limit_kwargs: dict[str, Any] | None = None

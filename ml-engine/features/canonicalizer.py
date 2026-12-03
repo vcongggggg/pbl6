@@ -141,8 +141,9 @@ def canonicalize_http_request(
         else:
             tokens.append(str(body))
 
-    # Safe inspectable headers if provided
-    if headers:
+    # Safe inspectable headers if provided (Wave 7A #2: guard against str/NaN
+    # headers as produced by pd.read_csv(); only a Mapping is inspected).
+    if headers and isinstance(headers, Mapping):
         for hk in ("cookie", "user-agent", "referer"):
             val = headers.get(hk) or headers.get(hk.title())
             if val:

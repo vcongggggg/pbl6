@@ -200,10 +200,13 @@ def get_command_injection_rules() -> list[BaseRule]:
             description="Wildcard-Globbing Shell Execution and Server-Side Include (SSI) Directive Injection",
             rationale=(
                 "Detects wildcard-globbed filesystem binary invocations (/???/c?t, /bin/c?t) "
-                "chained after shell separators and SSI directives (<!--#exec / <!--#include)."
+                "chained after shell separators and SSI directives (<!--#exec / <!--#include). "
+                "Wave 7A #1: the path segment is bounded by [^\\n;&|\\\\]{0,200} (no newline, "
+                "no ; & |, no backslash) so a missing wildcard cannot backtrack: "
+                "';/a/b' and ';/bin/ls' do NOT match, ';/bin/c?t' and ';/bin/*' do."
             ),
             pattern=(
-                r"""(?i)(?:(?:[;&|`]\s*|&&\s*|\|\|\s*)(?:/[a-z0-9*?\._\[\]-]+){1,4}(?=[/?*])[^\n]*[?*][a-z0-9*?/\._\[\]-]*"""
+                r"""(?i)(?:(?:[;&|`]\s*|&&\s*|\|\|\s*)/[^\n;&|\\]{0,200}[?*]"""
                 r"""|<!--\s*#\s*(?:exec|include|config|echo|fsize|flastmod|printenv)\b)"""
             ),
         ),

@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -526,6 +527,10 @@ def main() -> None:
 
         py_path = os.pathsep.join([str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine")])
 
+        # Wave 7A #6: one ephemeral admin key shared by both gateway spawns,
+        # plus debug headers so x-waf-* telemetry is readable from a clean shell.
+        admin_key = os.environ.get("ADMIN_API_KEY") or secrets.token_hex(16)
+
         # Gateway Hybrid v3.0 (:8055)
         env_h = os.environ.copy()
         env_h.update(
@@ -539,6 +544,8 @@ def main() -> None:
                 "ANOMALY_ENABLED": "true",
                 "RATE_LIMIT_ENABLED": "false",
                 "DATABASE_URL": f"sqlite:///{db_hybrid.as_posix()}",
+                "ADMIN_API_KEY": admin_key,
+                "EXPOSE_DEBUG_HEADERS": "true",
                 "LOG_LEVEL": "WARNING",
             }
         )
@@ -574,6 +581,8 @@ def main() -> None:
                 "ANOMALY_ENABLED": "false",
                 "RATE_LIMIT_ENABLED": "false",
                 "DATABASE_URL": f"sqlite:///{db_rules.as_posix()}",
+                "ADMIN_API_KEY": admin_key,
+                "EXPOSE_DEBUG_HEADERS": "true",
                 "LOG_LEVEL": "WARNING",
             }
         )

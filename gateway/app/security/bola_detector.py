@@ -48,25 +48,45 @@ class BOLADetectionResult:
 
 
 def extract_resource_object_id(path: str) -> tuple[str, str] | None:
-    """Extracts (normalized_resource_template, object_id) from a REST path if present."""
+    """Extracts (normalized_resource_template, object_id) from a REST path if present.
+
+    Wave 7A #5: every numeric/UUID segment (outside public-catalog collections)
+    is templated to ``{id}`` and all segments are lowercased, so nested paths
+    (``/api/v1/users/1/orders/101``) and case variants (``/Orders/2``) share one
+    bucket. ``object_id`` is the LAST id segment -- unless any numeric segment
+    is a sentinel (``<= 0``), in which case that sentinel is returned so the
+    probe is caught even when it is not the last segment.
+    """
     if not path:
         return None
     segments = [seg for seg in path.strip("/").split("/") if seg]
     if len(segments) < 2:
         return None
 
+    templated = [seg.lower() for seg in segments]
+    ids: list[str] = []
+    sentinel_id: str | None = None
     for idx in range(1, len(segments)):
         seg = segments[idx]
         prev = segments[idx - 1].lower()
         if prev in _SKIP_COLLECTION_NAMES:
             continue
-        if _INT_SEGMENT_RE.match(seg) or _UUID_SEGMENT_RE.match(seg):
-            if any(s.lower() in _PUBLIC_CATALOG_COLLECTIONS for s in segments[:idx]):
-                return None
-            templated = list(segments)
-            templated[idx] = "{id}"
-            return "/" + "/".join(templated), seg
-    return None
+        if not (_INT_SEGMENT_RE.match(seg) or _UUID_SEGMENT_RE.match(seg)):
+            continue
+        # IDs under a public catalog collection (e.g. /books/123) are not tracked.
+        if any(s.lower() in _PUBLIC_CATALOG_COLLECTIONS for s in segments[:idx]):
+            continue
+        templated[idx] = "{id}"
+        ids.append(seg)
+        if sentinel_id is None and _INT_SEGMENT_RE.match(seg):
+            try:
+                if int(seg) <= 0:
+                    sentinel_id = seg
+            except ValueError:
+                pass
+    if not ids:
+        return None
+    return "/" + "/".join(templated), sentinel_id if sentinel_id is not None else ids[-1]
 
 
 class BOLADetector:

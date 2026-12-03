@@ -709,7 +709,13 @@ def extract_26_from_http(
         req_path = _to_utf8_text(sample_dict.get("path", "") or "")
         req_query = sample_dict.get("query_params") if query_params is None else query_params
         req_body = sample_dict.get("body") if body is None else body
-        req_headers = sample_dict.get("headers") if headers is None else headers
+        # Wave 7A #2 (Zero Skew, no retrain): NEVER auto-read
+        # sample_dict.get("headers"). pd.read_csv() yields that column as str
+        # or NaN (float) and MLDetector.predict_http never passes headers, so
+        # reading it here crashed on CSV rows and skewed 10/26 features.
+        # Headers are used only when the caller passes them explicitly AND
+        # they are a Mapping (keeps test_wave2_v2_pipeline A-13 passing).
+        req_headers = headers
     else:
         req_path = _to_utf8_text(path) if path is not None else ""
         req_query = query_params
@@ -722,7 +728,7 @@ def extract_26_from_http(
         req_body = req_body.decode("utf-8", errors="replace")
 
     raw_text = resolve_payload_text(path=req_path, query_params=req_query, body=req_body)
-    if req_headers:
+    if isinstance(req_headers, Mapping) and req_headers:
         header_tokens: list[str] = []
         lower_headers = {str(k).lower(): v for k, v in req_headers.items()}
         for hk in ("cookie", "user-agent", "referer"):

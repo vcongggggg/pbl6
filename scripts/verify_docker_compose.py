@@ -9,6 +9,7 @@ Validates:
 6. Local docker daemon connection readiness.
 """
 
+import argparse
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 REPORTS_DIR = REPO_ROOT / "docs" / "reports"
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_FILE = REPORTS_DIR / "docker_compose_verification.md"
 
 
@@ -30,6 +30,15 @@ def run_cmd(cmd: list[str], cwd: Path = REPO_ROOT) -> tuple[int, str, str]:
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Verify PBL6 multi-container Docker Compose stack")
+    parser.add_argument(
+        "--write-report",
+        action="store_true",
+        help="Write the Markdown verification report to docs/reports/docker_compose_verification.md "
+        "(default: print results only, do not create/overwrite any file).",
+    )
+    args = parser.parse_args()
+
     print("=" * 60)
     print("PBL6 MULTI-CONTAINER DOCKER COMPOSE VERIFICATION SUITE")
     print("=" * 60)
@@ -130,10 +139,12 @@ graph TD
 
         subgraph BridgeNet["pbl6-network (Docker Bridge)"]
             VAPI["1. pbl6-vulnerable-api<br/>Django Bookie Bookstore (Port 5000)<br/>Healthcheck: GET /api/v1/vulnerable/openapi.json"]
-            GW["2. pbl6-gateway<br/>FastAPI WAF AI Engine (Port 8000)<br/>Healthcheck: GET /health<br/>Volumes: ./data, ./ml-engine/artifacts (RO)"]
-            DASH["3. pbl6-dashboard<br/>Next.js SOC Command Center (Port 3000)"]
+            ML["2. pbl6-ml-engine<br/>ML Engine Health Sidecar (Port 8001)<br/>Healthcheck: GET /health<br/>Volumes: ./ml-engine/artifacts (RO), ./ml-engine/features (RO)"]
+            GW["3. pbl6-gateway<br/>FastAPI WAF AI Engine (Port 8000)<br/>Healthcheck: GET /health<br/>Volumes: ./data, ./ml-engine/artifacts (RO)"]
+            DASH["4. pbl6-dashboard<br/>Next.js SOC Command Center (Port 3000)"]
 
             VAPI ==>|condition: service_healthy| GW
+            ML ==>|condition: service_healthy| GW
             GW ==>|condition: service_healthy| DASH
         end
     end
@@ -145,10 +156,10 @@ graph TD
 
 1. **Khử Bất Đồng Bộ Khởi Động (Race Condition Elimination):**
    - Áp dụng cơ chế **Ordered Startup** thông qua `condition: service_healthy`.
-   - `gateway` chỉ khởi động khi `vulnerable-api` đã pass bài kiểm tra nạp dữ liệu SQLite và mở endpoint OpenAPI.
+   - `gateway` chỉ khởi động khi `vulnerable-api` đã pass bài kiểm tra nạp dữ liệu SQLite và mở endpoint OpenAPI, đồng thời `ml-engine` đã pass healthcheck `/health`.
    - `dashboard` chỉ khởi động khi `gateway` đã sẵn sàng phục vụ và tạo schema bảng an ninh.
 2. **Nạp Trực Tiếp Mô Hình Trí Tuệ Nhân Tạo (AI Model Bind-Mounting):**
-   - Đã liên kết thư mục `./ml-engine/artifacts` vào `/app/ml-engine/artifacts` với quyền Read-Only (`ro`), bảo vệ toàn vẹn chữ ký số SHA-256 của các mô hình `iforest_model.joblib` và `rf_model.joblib`.
+   - Đã liên kết thư mục `./ml-engine/artifacts` vào `/app/ml-engine/artifacts` với quyền Read-Only (`ro`), bảo vệ toàn vẹn chữ ký số SHA-256 của các mô hình v2 `xgb_v2.ubj` và `iforest_v2.npz`.
 3. **Phân Vùng Dữ Liệu Bền Vững (Persistent Storage):**
    - Dữ liệu lưu lượng (`requests`) và sự kiện tấn công (`security_events`) được ghi trực tiếp vào `./data/waf_security.db` trên host máy chủ, không bị mất khi container restart.
 
@@ -157,7 +168,7 @@ graph TD
 ### 4. HƯỚNG DẪN VẬN HÀNH 1-CLICK CHO BUỔI BẢO VỆ:
 
 ```bash
-# 1. Khởi động toàn bộ cụm 3 container ở chế độ nền
+# 1. Khởi động toàn bộ cụm 4 container ở chế độ nền
 docker compose up --build -d
 
 # 2. Kiểm tra trạng thái sức khỏe các container
@@ -171,8 +182,12 @@ docker compose down
 ```
 """
 
-    REPORT_FILE.write_text(report_content, encoding="utf-8")
-    print(f"\nGenerated verification report: {REPORT_FILE.relative_to(REPO_ROOT)}")
+    if args.write_report:
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        REPORT_FILE.write_text(report_content, encoding="utf-8")
+        print(f"\nGenerated verification report: {REPORT_FILE.relative_to(REPO_ROOT)}")
+    else:
+        print("\n(No report file written; pass --write-report to save docs/reports/docker_compose_verification.md)")
     print("=" * 60)
     if all_ok:
         print("DOCKER COMPOSE VERIFICATION CHECKS PASSED!")

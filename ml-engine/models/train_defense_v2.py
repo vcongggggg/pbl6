@@ -20,7 +20,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import xgboost as xgb
@@ -95,6 +94,11 @@ def benchmark_candidate_models(
     y_val: np.ndarray,
 ) -> dict[str, dict[str, float]]:
     """Benchmarks 5 candidate classifiers on validation set."""
+    # Wave 7A #3: lightgbm is imported lazily here (not at module top level)
+    # so importing this module / the models package no longer fails on CI
+    # images where lightgbm is not installed.
+    import lightgbm as lgb
+
     logger.info(">>> Benchmarking 5 Candidate Classifiers on 26-D Canonical Features <<<")
     candidates: dict[str, Any] = {
         "LogisticRegression": LogisticRegression(max_iter=300, random_state=42),

@@ -5,7 +5,7 @@ import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.proxy import _is_browser_html_request, get_rate_limiter, proxy_endpoint
+from app.api.proxy import _is_browser_html_request, flush_background_logs, get_rate_limiter, proxy_endpoint
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
@@ -105,6 +105,9 @@ async def lifespan(app: FastAPI):
         await cleanup_task
     except asyncio.CancelledError:
         pass
+    # Wave 7 S-01: flush queued background SQLite logs before disposing the
+    # engine so the last logs are not lost on shutdown.
+    await asyncio.to_thread(flush_background_logs)
     engine.dispose()
     logger.info("Periodic RateLimiter cleanup task cancelled cleanly.")
 

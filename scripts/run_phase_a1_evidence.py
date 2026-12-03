@@ -18,6 +18,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -541,6 +542,9 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
                 time.sleep(0.2)
 
         env_gw = os.environ.copy()
+        # Wave 7A #6: ephemeral admin key + debug headers so x-waf-* telemetry
+        # is readable from a clean shell.
+        admin_key = os.environ.get("ADMIN_API_KEY") or secrets.token_hex(16)
         env_gw.update(
             {
                 "PYTHONIOENCODING": "utf-8",
@@ -549,6 +553,8 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
                 "WAF_MODE": "ACTIVE_BLOCKING",
                 "RATE_LIMIT_ENABLED": "false",
                 "DATABASE_URL": f"sqlite:///{db_path.as_posix()}",
+                "ADMIN_API_KEY": admin_key,
+                "EXPOSE_DEBUG_HEADERS": "true",
                 "LOG_LEVEL": "WARNING",
             }
         )

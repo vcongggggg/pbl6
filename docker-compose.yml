@@ -79,7 +79,9 @@ services:
       - GIT_HEAD_SHA=${GIT_HEAD_SHA:-}
       - PYTHONPATH=/app:/app/ml-engine
     volumes:
-      - ./data:/app/data
+      # Wave 7A #6: named volume (a ./data bind-mount is created root:root by
+      # Docker on Linux, breaking the image's chown to appuser uid 1001).
+      - gateway-data:/app/data
       - ./ml-engine/artifacts:/app/ml-engine/artifacts:ro
       - ./ml-engine/features:/app/ml-engine/features:ro
     depends_on:
@@ -126,3 +128,7 @@ networks:
   pbl6-network:
     name: pbl6-network
     driver: bridge
+
+volumes:
+  gateway-data:
+    name: pbl6-gateway-data

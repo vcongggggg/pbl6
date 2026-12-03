@@ -129,7 +129,14 @@ class ProxyService:
                     content=body_bytes if body_bytes else None,
                 ) as upstream_response:
                     cl_raw = upstream_response.headers.get("content-length")
-                    if cl_raw and cl_raw.isdigit() and int(cl_raw) > max_resp_bytes:
+                    # Wave 7 S-02: HEAD responses have no body, so a large
+                    # Content-Length must not trigger a false 502.
+                    if (
+                        request.method.upper() != "HEAD"
+                        and cl_raw
+                        and cl_raw.isdigit()
+                        and int(cl_raw) > max_resp_bytes
+                    ):
                         return _too_large_response()
                     chunks: list[bytes] = []
                     total_resp_bytes = 0
