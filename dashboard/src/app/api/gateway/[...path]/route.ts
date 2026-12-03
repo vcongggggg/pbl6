@@ -96,7 +96,14 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
         { status: 405 }
       );
     }
-    const hostHeader = request.headers.get("x-forwarded-host") || request.headers.get("host");
+    // Wave 7 #10: không mặc định tin x-forwarded-host (kẻ tấn công tự đặt
+    // được) — chỉ dùng khi opt-in qua BFF_TRUST_X_FORWARDED_HOST=true
+    // (đằng sau reverse proxy đáng tin của chính mình).
+    const trustForwardedHost =
+      (process.env.BFF_TRUST_X_FORWARDED_HOST || "").toLowerCase() === "true";
+    const hostHeader = trustForwardedHost
+      ? request.headers.get("x-forwarded-host") || request.headers.get("host")
+      : request.headers.get("host");
     if (
       !isOriginAllowedForPost(
         request.headers.get("origin"),

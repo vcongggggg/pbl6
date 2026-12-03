@@ -20,6 +20,20 @@ if str(ATTACK_LAB_DIR) not in sys.path:
 import web_ui  # noqa: E402
 
 
+def _mint_stream_token(client: TestClient, **params: object) -> str:
+    """Mint a single-use SSE stream token via POST /api/attack/token (Wave 7 #9).
+
+    Params go into the token (the stream endpoint takes them from the token,
+    not from the query string); the returned token is consumed by one
+    GET /api/attack/stream?stream_token=... call.
+    """
+    payload: dict[str, object] = {"target_url": "http://127.0.0.1:8000"}
+    payload.update(params)
+    r = client.post("/api/attack/token", json=payload)
+    assert r.status_code == 200, r.text
+    return r.json()["stream_token"]
+
+
 def test_zero_gateway_or_ml_engine_imports() -> None:
     """Red Team web_ui.py and traffic_capture.py must have ZERO imports from gateway or ml_engine."""
     forbidden_roots = {"gateway", "ml_engine", "ml-engine", "vulnerable_api"}
@@ -110,7 +124,7 @@ def test_console_routes_and_zero_blueteam_leakage() -> None:
         patch.object(web_ui.httpx, "AsyncClient", _FakeAsyncClient),
     ):
         r_stream = client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=dqn&max_attempts=3&max_cases=1"
+            f"/api/attack/stream?stream_token={_mint_stream_token(client, strategy='dqn', max_attempts=3, max_cases=1)}"
         )
         assert r_stream.status_code == 200
 
@@ -235,8 +249,10 @@ def test_recon_endpoint_and_invalid_url_rejection() -> None:
     for bad_url in ("not-a-url", "ftp://example.com", "javascript:alert(1)"):
         r_bad_recon = client.post("/api/recon", json={"target_url": bad_url})
         assert r_bad_recon.status_code == 400
-        r_bad_stream = client.get(f"/api/attack/stream?target_url={bad_url}")
-        assert r_bad_stream.status_code == 400
+        # Invalid URL is now rejected when minting the stream token (Wave 7 #9:
+        # /api/attack/stream no longer takes target_url directly).
+        r_bad_token = client.post("/api/attack/token", json={"target_url": bad_url})
+        assert r_bad_token.status_code == 400
 
     fake_meta = {
         "target_url": "http://127.0.0.1:8000",
@@ -305,7 +321,7 @@ def test_intercepting_proxy_capture_har_and_replay() -> None:
     sent_requests.clear()
     with patch.object(web_ui.httpx, "AsyncClient", _FakeProxyAsyncClient):
         r_stream = ui_client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&source=captured&strategy=static&max_cases=5"
+            f"/api/attack/stream?stream_token={_mint_stream_token(ui_client, source='captured', strategy='static', max_cases=5)}"
         )
         assert r_stream.status_code == 200
     assert any(req["headers"].get("cookie") == "sessionid=abc123" for req in sent_requests if "/login" in req["url"])
@@ -494,8 +510,7 @@ def test_stream_auth_login_attaches_token_to_probes() -> None:
         session_id = r_login.json()["session_id"]
         assert session_id
         r_stream = test_client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=dqn"
-            f"&max_attempts=3&max_cases=1&auth_session_id={session_id}"
+            f"/api/attack/stream?stream_token={_mint_stream_token(test_client, strategy='dqn', max_attempts=3, max_cases=1, auth_session_id=session_id)}"
         )
         assert r_stream.status_code == 200
 
@@ -586,8 +601,7 @@ def test_stream_parallel_cases_with_concurrency() -> None:
         patch.object(web_ui.httpx, "AsyncClient", _Always200AsyncClient),
     ):
         r_stream = test_client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static"
-            "&max_attempts=1&max_cases=2&concurrency=2"
+            f"/api/attack/stream?stream_token={_mint_stream_token(test_client, strategy='static', max_attempts=1, max_cases=2, concurrency=2)}"
         )
         assert r_stream.status_code == 200
 
@@ -744,8 +758,7 @@ def test_stream_passes_logged_in_session_to_recon_crawl() -> None:
         assert r_login.status_code == 200
         session_id = r_login.json()["session_id"]
         r_stream = test_client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static"
-            f"&max_attempts=1&max_cases=1&crawl=true&auth_session_id={session_id}"
+            f"/api/attack/stream?stream_token={_mint_stream_token(test_client, strategy='static', max_attempts=1, max_cases=1, crawl=True, auth_session_id=session_id)}"
         )
         assert r_stream.status_code == 200
 

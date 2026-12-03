@@ -64,9 +64,11 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
   const hasActiveFilters =
     severityFilter !== "ALL" || attackTypeFilter !== "ALL" || searchQuery.trim().length > 0;
 
-  const copyToClipboard = (text: string, key: string, e: React.MouseEvent) => {
+  const copyToClipboard = async (text: string, key: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    void copyTextSafely(text);
+    // S-04: chỉ bật icon <Check> khi copy thật sự thành công.
+    const ok = await copyTextSafely(text);
+    if (!ok) return;
     setCopiedKey(key);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1800);
@@ -98,6 +100,16 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
       case "COMMAND_INJECTION":
       case "CMD":
         return "text-amber-400 bg-amber-950/60 border-amber-800/60";
+      case "BOLA_IDOR":
+        return "text-fuchsia-400 bg-fuchsia-950/60 border-fuchsia-800/60";
+      case "NOSQL_INJECTION":
+        return "text-sky-400 bg-sky-950/60 border-sky-800/60";
+      case "EXCESSIVE_DATA_EXPOSURE":
+        return "text-orange-400 bg-orange-950/60 border-orange-800/60";
+      case "ANOMALY_ZERO_DAY":
+        return "text-red-400 bg-red-950/60 border-red-800/60";
+      case "SCHEMA_VIOLATION":
+        return "text-teal-400 bg-teal-950/60 border-teal-800/60";
       default:
         return "text-purple-400 bg-purple-950/60 border-purple-800/60";
     }
@@ -201,9 +213,12 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
               <option value="PATH_TRAVERSAL" className="bg-slate-900">Path Traversal</option>
               <option value="COMMAND_INJECTION" className="bg-slate-900">Cmd Injection</option>
               <option value="SSRF" className="bg-slate-900">SSRF</option>
-              <option value="BOLA" className="bg-slate-900">BOLA / IDOR</option>
+              <option value="BOLA_IDOR" className="bg-slate-900">BOLA / IDOR</option>
               <option value="MASS_ASSIGNMENT" className="bg-slate-900">Mass Assignment</option>
-              <option value="SENSITIVE_DATA_EXPOSURE" className="bg-slate-900">Data Exposure</option>
+              <option value="EXCESSIVE_DATA_EXPOSURE" className="bg-slate-900">Data Exposure</option>
+              <option value="NOSQL_INJECTION" className="bg-slate-900">NoSQL Injection</option>
+              <option value="ANOMALY_ZERO_DAY" className="bg-slate-900">Anomaly / Zero-Day</option>
+              <option value="SCHEMA_VIOLATION" className="bg-slate-900">Schema Violation</option>
               <option value="RATE_LIMIT_EXCEEDED" className="bg-slate-900">Rate Limit (429)</option>
               <option value="ML_PREDICTED_ATTACK" className="bg-slate-900">ML Predicted</option>
               <option value="SUSPICIOUS_ANOMALY" className="bg-slate-900">Anomaly</option>

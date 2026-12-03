@@ -39,6 +39,21 @@ from agent.synthesizer import OpenAPIPayloadSynthesizer  # noqa: E402
 from agent.tools import AuthSession, DispatchResult, HttpDispatcher, confirm_exploitation  # noqa: E402
 from runner import execute_endpoint_test, run_sqlmap_scans  # noqa: E402
 
+
+def _mint_stream_token(client: TestClient, **params: object) -> str:
+    """Mint a single-use SSE stream token via POST /api/attack/token (Wave 7 #9).
+
+    Params go into the token (the stream endpoint takes them from the token,
+    not from the query string); the returned token is consumed by one
+    GET /api/attack/stream?stream_token=... call.
+    """
+    payload: dict[str, object] = {"target_url": "http://127.0.0.1:8000"}
+    payload.update(params)
+    r = client.post("/api/attack/token", json=payload)
+    assert r.status_code == 200, r.text
+    return r.json()["stream_token"]
+
+
 # =============================================================================
 # Đợt 2 mục 3: confirm_exploitation() — XSS không unescape + gate 2xx
 # =============================================================================
@@ -392,7 +407,11 @@ def test_auth_login_endpoint_stores_session_in_ram() -> None:
     # Session nằm trong RAM của server (không lộ password/token ra response).
     assert "p1" not in json.dumps(data)
     # Session id sai -> stream từ chối 401 (không âm thầm chạy ẩn danh).
-    r_bad = test_client.get("/api/attack/stream?target_url=http://127.0.0.1:8000&auth_session_id=nope")
+    # Wave 7 #9: stream bắt buộc stream_token, nên mint token với session
+    # sai rồi mới gọi stream — 401 lúc này thực sự do session sai, không
+    # phải do thiếu token.
+    bad_token = _mint_stream_token(test_client, auth_session_id="nope")
+    r_bad = test_client.get(f"/api/attack/stream?stream_token={bad_token}")
     assert r_bad.status_code == 401
 
 
@@ -511,7 +530,7 @@ def test_stream_parallel_rounds_are_unique() -> None:
         patch.object(web_ui.httpx, "AsyncClient", _Always200AsyncClient),
     ):
         r_stream = test_client.get(
-            "/api/attack/stream?target_url=http://127.0.0.1:8000&strategy=static&max_attempts=1&max_cases=2&concurrency=2"
+            f"/api/attack/stream?stream_token={_mint_stream_token(test_client, strategy='static', max_attempts=1, max_cases=2, concurrency=2)}"
         )
         assert r_stream.status_code == 200
 

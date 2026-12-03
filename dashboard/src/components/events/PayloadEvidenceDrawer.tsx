@@ -45,8 +45,10 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
 
   if (!event) return null;
 
-  const copy = (text: string, key: string) => {
-    void copyTextSafely(text);
+  const copy = async (text: string, key: string) => {
+    // S-04: chỉ bật icon <Check> khi copy thật sự thành công.
+    const ok = await copyTextSafely(text);
+    if (!ok) return;
     setCopiedKey(key);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1600);

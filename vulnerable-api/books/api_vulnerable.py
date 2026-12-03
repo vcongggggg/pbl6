@@ -13,11 +13,12 @@ Contains intentional OWASP Top 10 vulnerabilities:
 import itertools
 import json
 import os
+import signal
 import subprocess
 from collections import deque
 
 from django.conf import settings
-from django.db import connection
+from django.db import connection, transaction
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
@@ -266,26 +267,45 @@ def vulnerable_admin_ping(request):
         cmd = f"ping -c 1 {host}"
 
     try:
-        proc = subprocess.run(
+        # Popen in its own session (Linux) so a timeout can kill the whole
+        # process group: subprocess.run() only kills the direct `sh` child
+        # and would orphan the `ping` grandchild. On Windows there is no
+        # process-group concept here, so keep a plain child + proc.kill().
+        proc = subprocess.Popen(
             cmd,
             shell=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=5,
+            start_new_session=(os.name != "nt"),
         )
-        output = (proc.stdout or "") + (proc.stderr or "")
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    # Session leader => pgid == pid; kills shell + ping.
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return JsonResponse({
+                "status": "timeout",
+                "command": cmd,
+                "message": "Ping command timed out after 5s.",
+            }, status=504)
+        output = (stdout or "") + (stderr or "")
         return JsonResponse({
             "status": "success",
             "host": host,
             "command": cmd,
             "output": output,
         }, status=200)
-    except subprocess.TimeoutExpired:
-        return JsonResponse({
-            "status": "timeout",
-            "command": cmd,
-            "message": "Ping command timed out after 5s.",
-        }, status=504)
     except Exception as exc:
         return JsonResponse({
             "status": "error",
@@ -347,7 +367,16 @@ def vulnerable_order_detail(request, order_id):
                 order.shipping_address = data["shipping_address"]
             if "note" in data:
                 order.note = data["note"]
-            order.save()
+            try:
+                # Savepoint: a failed save (e.g. status NULL) must not poison
+                # the caller's transaction; the 400 below stays usable.
+                with transaction.atomic():
+                    order.save()
+            except Exception as exc:
+                return JsonResponse({
+                    "status": "error",
+                    "message": f"Invalid order update: {exc}",
+                }, status=400)
 
             return JsonResponse({
                 "status": "success",
@@ -454,14 +483,18 @@ def vulnerable_profile_update(request):
         return JsonResponse({"status": "error", "message": f"User #{user_id} not found."}, status=404)
 
     forbidden_escalated_fields = []
-    for key, value in data.items():
-        if key in ["is_staff", "is_superuser", "is_active", "role"]:
-            forbidden_escalated_fields.append(f"{key}={value}")
-        if hasattr(user, key):
-            setattr(user, key, value)
-
     try:
-        user.save()
+        for key, value in data.items():
+            if key in ["is_staff", "is_superuser", "is_active", "role"]:
+                forbidden_escalated_fields.append(f"{key}={value}")
+            if hasattr(user, key):
+                # NB: read-only properties (e.g. is_authenticated) and M2M
+                # managers (e.g. groups) raise here, not on save().
+                setattr(user, key, value)
+        # Savepoint: a failed save (e.g. username NULL) must not poison
+        # the caller's transaction; the 400 below stays usable.
+        with transaction.atomic():
+            user.save()
     except Exception as exc:
         return JsonResponse({"status": "error", "message": str(exc)}, status=400)
 

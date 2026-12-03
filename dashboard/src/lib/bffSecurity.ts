@@ -38,7 +38,11 @@ export function parseBasicAuthHeader(authHeader: string | null): { user: string;
   }
   let decoded = "";
   try {
-    decoded = atob(encoded);
+    // Wave 7 #11: atob() trả chuỗi Latin-1 (1 char = 1 byte) — mật khẩu
+    // UTF-8 (vd "mật khẩu") bị biến dạng và luôn 401. Giải mã bytes rồi
+    // decode UTF-8 cho khớp charset="UTF-8" của WWW-Authenticate.
+    const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+    decoded = new TextDecoder().decode(bytes);
   } catch {
     return null;
   }
@@ -82,6 +86,18 @@ export function checkOperatorBasicAuth(
   return { ok: true, user: parsed.user };
 }
 
+/** Strip a default port (:80 for http, :443 for https) so Host/Origin compare equal. */
+export function normalizeHostForScheme(host: string, protocol: string): string {
+  const h = (host || "").toLowerCase();
+  if (protocol === "http:" && h.endsWith(":80")) {
+    return h.slice(0, -3);
+  }
+  if (protocol === "https:" && h.endsWith(":443")) {
+    return h.slice(0, -4);
+  }
+  return h;
+}
+
 export function isOriginAllowedForPost(
   originHeader: string | null,
   refererHeader: string | null,
@@ -99,7 +115,13 @@ export function isOriginAllowedForPost(
 
   try {
     const parsed = new URL(candidate);
-    return parsed.host.toLowerCase() === expectedHost;
+    // Wave 7 #10: chỉ chấp nhận http/https, chuẩn hóa cổng mặc định
+    // (:80/:443) ở cả hai phía trước khi so sánh Host với Origin.
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const expected = normalizeHostForScheme(expectedHost, parsed.protocol);
+    return normalizeHostForScheme(parsed.host.toLowerCase(), parsed.protocol) === expected;
   } catch {
     return false;
   }

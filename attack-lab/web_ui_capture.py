@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
+import os
 import urllib.parse
 from typing import Any, Callable
 
@@ -11,8 +13,24 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, Response
 
-_SKIP_REQ_HEADERS = {"host", "content-length", "accept-encoding", "connection", "keep-alive"}
+_SKIP_REQ_HEADERS = {"host", "content-length", "accept-encoding", "connection", "keep-alive", "x-red-api-key"}
 _SKIP_RESP_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+
+
+def _is_red_api_key_bearer(auth_header: str, red_key: str) -> bool:
+    """True when Authorization carries the proxy's own RED_API_KEY as a Bearer token.
+
+    Such a credential authenticates the caller *to the proxy* (:8081) and must
+    never be forwarded upstream nor stored for replay — unlike a target app's
+    own Bearer token, which is legitimate replay material.
+    """
+    if not red_key:
+        return False
+    auth = (auth_header or "").strip()
+    if not auth.lower().startswith("bearer "):
+        return False
+    token = auth[7:].strip()
+    return bool(token) and hmac.compare_digest(token, red_key)
 
 
 def create_capture_app(
@@ -41,8 +59,12 @@ def create_capture_app(
         upstream_url = f"{capture_target}{norm_path}" + (f"?{query_str}" if query_str else "")
 
         body_bytes = await request.body()
+        red_key = (os.getenv("RED_API_KEY", "") or "").strip()
+        strip_auth = _is_red_api_key_bearer(request.headers.get("authorization") or "", red_key)
         fwd_headers = {
-            k: v for k, v in request.headers.items() if k.lower() not in _SKIP_REQ_HEADERS
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in _SKIP_REQ_HEADERS and not (strip_auth and k.lower() == "authorization")
         }
 
         async with httpx_client_factory(
@@ -84,13 +106,16 @@ def create_capture_app(
                 ).items():
                     body_fields[k] = vals[0] if vals else ""
 
+        record_headers = {
+            k: v for k, v in request.headers.items() if not (strip_auth and k.lower() == "authorization")
+        }
         capture_store.record(
             method=request.method,
             path=norm_path,
             query_params=dict(request.query_params),
             request_type=req_type,
             body_fields=body_fields,
-            headers=dict(request.headers),
+            headers=record_headers,
             status_code=upstream_resp.status_code,
             source="proxy",
         )

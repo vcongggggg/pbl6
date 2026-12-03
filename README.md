@@ -1,7 +1,7 @@
 # Web API Security Platform & Autonomous Red Teaming (PBL6 — An Toàn Thông Tin)
 
 > **Đề tài:** Phát hiện và ngăn chặn tấn công Web API thông minh bằng Machine Learning kết hợp Thao trường An ninh Đối kháng (Distributed Cyber Range).
-> **Kiến trúc hiện tại:** **Blue Team Hybrid** — High-Concurrency Async Reverse Proxy WAF + Multi-Protocol Sniffer (REST / GraphQL / SOAP / JSON-RPC) + Route-Tiered OpenAPI Schema Validator + 28 Hardened Rules + 5 OWASP API Guards + Champion XGBoost (Zero-Pickle UBJSON, Per-Parameter Max-Pooling) + Calibrated Isolation Forest (Zero-Pickle NPZ) + Dual-AI Consensus + Real-time SOC Command Center & Live Arena (`/arena`).
+> **Kiến trúc hiện tại:** **Blue Team Hybrid** — High-Concurrency Async Reverse Proxy WAF + Multi-Protocol Sniffer (REST / GraphQL / SOAP / JSON-RPC) + Route-Tiered OpenAPI Schema Validator + 28 Hardened Rules + 5 OWASP API Guards + Champion XGBoost (Zero-Pickle UBJSON, Per-Parameter Max-Pooling) + Calibrated Isolation Forest (Zero-Pickle NPZ) + Dual-AI Consensus + Real-time SOC Command Center.
 
 ---
 
@@ -20,7 +20,7 @@
     * **Calibrated Isolation Forest (`iforest_v2.npz`):** Phát hiện bất thường Zero-Day đã hiệu chuẩn phân vị thực nghiệm.
   * **Hybrid Risk & Multi-Tier Decision Engine:** Hợp nhất 3 tầng trọng số (`Rule 40% + Supervised ML 35% + Anomaly 25%`) ra quyết định `ALLOW` / `MONITOR` / `RATE_LIMIT 429` / `BLOCK 403`, kết hợp Sliding Window Rate Limiter và bảng `AuditLog` kiểm toán quản trị.
   * **Bookie Bookstore Target API (`vulnerable-api`):** Ứng dụng Web API mục tiêu tự xây dựng (Django, Port 5000), tích hợp 8 kịch bản lỗ hổng chuẩn OWASP Web & API Top 10 (SQLi, XSS, Path Traversal, Command Injection, BOLA/IDOR, SSRF, Mass Assignment, Excessive Data Exposure) kèm đặc tả OpenAPI 3.0 phục vụ AI trinh sát.
-  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Distributed Cyber Range Topology, Protocol Distribution Pie/Bar Chart, Attack Session Kill-Chain Correlation, 26-Feature Payload Evidence Drawer, Real Explainability Modal).
+  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Attack Session Kill-Chain Correlation, 26-Feature Payload Evidence Drawer).
 * **MÁY 2: RED TEAM (ATTACKER — Phụ trách: Nguyễn Công Minh — Red Team):**
   * **AI Attack Planner Agent (`attack-lab/agent/`):** Tác nhân AI tự động trinh sát OpenAPI (`recon.py`), lập kế hoạch chuỗi tấn công (`planner.py`) và mô phỏng môi trường học tăng cường (`environment/`) qua mạng LAN sang Máy 1.
 
@@ -65,7 +65,7 @@ pbl6/
 │   ├── books/            # Nghiệp vụ & api_vulnerable.py (8 lỗ hổng OWASP + OpenAPI 3.0)
 │   └── Dockerfile
 ├── dashboard/            # Next.js 14 SOC Command Center (Port 3000)
-│   ├── src/              # App router, KPI Cards, Topology, Protocol Pie/Bar, Events Drawer, XAI Modal
+│   ├── src/              # App router, KPI Cards, Attack Distribution Chart, Threat Timeline, Events Drawer, Payload Evidence Drawer
 │   └── Dockerfile
 ├── ml-engine/            # AI/ML Pipeline (Unified 26-D Features, XGBoost UBJSON, IForest NPZ, Sidecar Health :8001)
 ├── attack-lab/           # Offensive AI (agent/recon.py, agent/planner.py, 74-D/36-A Dueling Double-DQN)
@@ -88,7 +88,7 @@ cp .env.example .env
 docker compose up --build -d
 ```
 * **WAF Gateway:** [http://localhost:8000](http://localhost:8000)
-* **SOC Dashboard & Live Arena:** [http://localhost:3000](http://localhost:3000) & [http://localhost:3000/arena](http://localhost:3000/arena) (hỗ trợ `Live HTTP (/api/proxy)`, `Replay Traffic`, `Replay 100 Benchmark`, `Export Evidence (D4)` và `In Báo Cáo A4`)
+* **SOC Dashboard:** [http://localhost:3000](http://localhost:3000)
 * **ML Engine Health Sidecar:** [http://127.0.0.1:8001/health](http://127.0.0.1:8001/health) (cô lập loopback, xác thực SHA-256 + 26-D smoke check)
 * **Bookie Bookstore Target API:** [http://127.0.0.1:5000](http://127.0.0.1:5000) (chỉ lắng nghe loopback để tránh vượt qua WAF; tài khoản demo sử dụng `DEMO_ADMIN_PASSWORD` từ runtime env hoặc tự sinh ngẫu nhiên mỗi lần khởi động)
 
@@ -97,9 +97,8 @@ docker compose up --build -d
 2. **Máy 2 (Red Team):** Chạy tác nhân trinh sát và lập kế hoạch tấn công:
    ```bash
    python attack-lab/agent/recon.py --target http://192.168.1.15:8000
-   python attack-lab/agent/planner.py --target http://192.168.1.15:8000/api/proxy
    ```
-3. **Quan sát trực tiếp:** Mở SOC Dashboard trên Máy 1 (`http://localhost:3000`) xem Topology phân tán, phân bổ giao thức và chuỗi tấn công Kill Chain theo thời gian thực.
+3. **Quan sát trực tiếp:** Mở SOC Dashboard trên Máy 1 (`http://localhost:3000`) xem chuỗi tấn công Kill Chain theo thời gian thực.
 
 ---
 

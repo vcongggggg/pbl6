@@ -1,9 +1,10 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import urllib.request
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -203,8 +204,20 @@ class VulnerableAPITestCase(TestCase):
         self.assertTrue(any(u["username"] == "admin" and "internal_secret_token" in u for u in data["users"]))
 
     def test_11_ping_timeout_bounded_reviews_and_vnpay_missing_key(self):
-        """Test A-32/A-33 safety guards: subprocess timeout, deque bound, and missing VNP_HASH_KEY."""
-        with patch.object(api_vulnerable.subprocess, "run", side_effect=subprocess.TimeoutExpired("ping", 5)):
+        """Test A-32/A-33 safety guards: Popen timeout + killpg, deque bound, and missing VNP_HASH_KEY."""
+        # S-03: ping uses subprocess.Popen + os.killpg on timeout (not
+        # subprocess.run), so mock Popen: 1st communicate() times out,
+        # 2nd (after killpg) returns normally.
+        mock_proc = MagicMock()
+        mock_proc.pid = 4242
+        mock_proc.communicate.side_effect = [
+            subprocess.TimeoutExpired("ping", 5),
+            ("", ""),
+        ]
+        with (
+            patch.object(api_vulnerable.subprocess, "Popen", return_value=mock_proc),
+            patch.object(api_vulnerable.os, "killpg") as mock_killpg,
+        ):
             t_resp = self.client.post(
                 "/api/v1/vulnerable/admin/ping/",
                 data=json.dumps({"host": "127.0.0.1"}),
@@ -212,6 +225,7 @@ class VulnerableAPITestCase(TestCase):
             )
         self.assertEqual(t_resp.status_code, 504)
         self.assertEqual(t_resp.json()["status"], "timeout")
+        mock_killpg.assert_called_once_with(4242, signal.SIGKILL)
 
         snapshot = list(api_vulnerable._VULNERABLE_REVIEWS)
         try:

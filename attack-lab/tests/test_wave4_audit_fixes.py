@@ -247,11 +247,18 @@ def test_session_bias_isolation_and_monotonic_sse_summary(monkeypatch: pytest.Mo
         {"endpoint": "/api/b", "method": "GET", "family": "SQL_INJECTION", "param_name": "q", "request_type": "query", "baseline_payload": "case2"},
     ]
     client = TestClient(web_ui.app)
+    # Wave 7 #9: stream requires a single-use token minted via POST /api/attack/token.
+    tok_res = client.post(
+        "/api/attack/token",
+        json={"target_url": "http://127.0.0.1:8000", "concurrency": 2, "max_attempts": 1, "strategy": "static"},
+    )
+    assert tok_res.status_code == 200
+    tok = tok_res.json()["stream_token"]
     with (
         patch.object(web_ui, "_synthesize_cases", return_value=({"spec_source": "mock", "endpoints_discovered": 2, "cases_synthesized": 2, "used_fallback": False, "endpoints": []}, cases)),
         patch.object(web_ui.httpx.AsyncClient, "request", _slow_fast_request),
     ):
-        resp = client.get("/api/attack/stream?target_url=http://127.0.0.1:8000&concurrency=2&max_attempts=1&strategy=static")
+        resp = client.get(f"/api/attack/stream?stream_token={tok}")
 
     assert resp.status_code == 200
     probe_sent = []

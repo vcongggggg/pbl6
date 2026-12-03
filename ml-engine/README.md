@@ -7,10 +7,6 @@ Thư mục `ml-engine/` cung cấp pipeline trích xuất đặc trưng hợp nh
 ml-engine/
 ├── artifacts/                  # Model v2 Zero-Pickle (xgb_v2.ubj, iforest_v2.npz) & metadata SHA-256
 ├── benchmarks/                 # Script benchmark độc lập (vd: evaluate_csic2010.py)
-├── data/
-│   ├── raw/
-│   ├── processed/
-│   └── evaluation/
 ├── features/
 │   ├── canonicalizer.py        # Chuẩn hóa canonical request/payload hợp nhất
 │   ├── payload.py              # Đặc trưng hình thái & entropy payload

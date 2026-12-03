@@ -6,6 +6,11 @@ import { NextRequest } from "next/server";
 
 import * as bffRoute from "@/app/api/gateway/[...path]/route";
 import { middleware } from "@/middleware";
+import {
+  checkOperatorBasicAuth,
+  isOriginAllowedForPost,
+  parseBasicAuthHeader,
+} from "@/lib/bffSecurity";
 import DashboardError from "@/app/error";
 import SOCDashboard from "@/app/page";
 import { Header } from "@/components/Header";
@@ -327,4 +332,169 @@ test("Dashboard core components, error boundary, and clipboard fallback render/e
   // Clipboard helper fails safe cleanly when navigator/document are unavailable (HTTP LAN / headless)
   const copied = await copyTextSafely("test-payload");
   assert.equal(copied, false);
+});
+
+// Wave 7 #10: middleware gắn header chống clickjacking + MIME sniffing
+// cho cả response 200 (đã auth) lẫn 401 (chưa auth).
+test("Wave 7 #10: middleware sets anti-clickjacking and nosniff headers", async () => {
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+    },
+    async () => {
+      const authed = middleware(makeRequest("http://127.0.0.1:3000/", { headers: { Authorization: BASIC_HEADER } }));
+      assert.equal(authed.status, 200);
+      assert.equal(authed.headers.get("x-frame-options"), "DENY");
+      assert.equal(authed.headers.get("content-security-policy"), "frame-ancestors 'none'");
+      assert.equal(authed.headers.get("x-content-type-options"), "nosniff");
+
+      const unauthed = middleware(makeRequest("http://127.0.0.1:3000/"));
+      assert.equal(unauthed.status, 401);
+      assert.equal(unauthed.headers.get("x-frame-options"), "DENY");
+      assert.equal(unauthed.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    }
+  );
+});
+
+// Wave 7 #11: Basic Auth giải mã Base64 theo UTF-8 — mật khẩu có dấu
+// ("mật khẩu") không còn bị atob() Latin-1 làm khóa 401.
+test("Wave 7 #11: Basic Auth accepts UTF-8 passwords", async () => {
+  const utf8Pass = "mật khẩu";
+  const utf8Header = `Basic ${Buffer.from(`${TEST_USER}:${utf8Pass}`, "utf8").toString("base64")}`;
+  const parsed = parseBasicAuthHeader(utf8Header);
+  assert.equal(parsed?.user, TEST_USER);
+  assert.equal(parsed?.pass, utf8Pass);
+
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: utf8Pass,
+      ADMIN_API_KEY: TEST_API_KEY,
+    },
+    async () => {
+      assert.equal(checkOperatorBasicAuth(utf8Header).ok, true);
+      const mwRes = middleware(makeRequest("http://127.0.0.1:3000/", { headers: { Authorization: utf8Header } }));
+      assert.equal(mwRes.status, 200);
+    }
+  );
+});
+
+// Wave 7 #10: Origin check chỉ chấp nhận http/https và chuẩn hóa cổng
+// mặc định :80/:443 khi so sánh Host với Origin.
+test("Wave 7 #10: Origin check normalizes default ports and rejects non-http(s) schemes", async () => {
+  assert.equal(isOriginAllowedForPost("https://app.local", null, "app.local:443"), true);
+  assert.equal(isOriginAllowedForPost("http://app.local", null, "app.local:80"), true);
+  assert.equal(isOriginAllowedForPost("https://app.local:443", null, "app.local"), true);
+  assert.equal(isOriginAllowedForPost("http://app.local:80", null, "app.local"), true);
+  assert.equal(isOriginAllowedForPost("http://127.0.0.1:3000", null, "127.0.0.1:3000"), true);
+  assert.equal(isOriginAllowedForPost("javascript:alert(1)", null, "app.local"), false);
+  assert.equal(isOriginAllowedForPost("ftp://app.local", null, "app.local"), false);
+  assert.equal(isOriginAllowedForPost("http://app.local:8080", null, "app.local"), false);
+  assert.equal(isOriginAllowedForPost("http://app.local", null, "app.local:8080"), false);
+  assert.equal(isOriginAllowedForPost("http://evil.local", null, "app.local"), false);
+});
+
+// Wave 7 #10: BFF mặc định dùng Host thật, không tin x-forwarded-host
+// (kẻ tấn công tự đặt được); chỉ opt-in qua BFF_TRUST_X_FORWARDED_HOST=true.
+test("Wave 7 #10: BFF ignores spoofed x-forwarded-host unless explicitly trusted", async () => {
+  const postWithSpoofedHost = () =>
+    bffRoute.POST(
+      makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/toggle-waf-mode", {
+        method: "POST",
+        headers: {
+          Authorization: BASIC_HEADER,
+          Host: "evil.local",
+          "X-Forwarded-Host": "127.0.0.1:3000",
+          Origin: "http://127.0.0.1:3000",
+        },
+        body: "{}",
+      }),
+      { params: { path: ["api", "dashboard", "toggle-waf-mode"] } }
+    );
+
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+      BACKEND_URL: "http://127.0.0.1:8000",
+    },
+    async () => {
+      // Mặc định: Host thật (evil.local) != Origin -> 403 dù x-forwarded-host khớp.
+      assert.equal((await postWithSpoofedHost()).status, 403);
+    }
+  );
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ status: "success" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    await withEnv(
+      {
+        DASHBOARD_ADMIN_USER: TEST_USER,
+        DASHBOARD_ADMIN_PASS: TEST_PASS,
+        ADMIN_API_KEY: TEST_API_KEY,
+        BACKEND_URL: "http://127.0.0.1:8000",
+        BFF_TRUST_X_FORWARDED_HOST: "true",
+      },
+      async () => {
+        // Opt-in: x-forwarded-host được tin -> POST đi qua.
+        assert.equal((await postWithSpoofedHost()).status, 200);
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// Wave 7 #12: filter attack_type dùng đúng enum gateway lưu vào
+// SecurityEvent.attack_type (BOLA_IDOR / EXCESSIVE_DATA_EXPOSURE /
+// NOSQL_INJECTION / ANOMALY_ZERO_DAY / SCHEMA_VIOLATION).
+test("Wave 7 #12: LiveEventsTable attack-type filter uses gateway enums", async () => {
+  const sampleEvent: SecurityEventItem = {
+    event_id: "evt-ui-2",
+    request_id: "req-ui-2",
+    timestamp: "2026-12-02T12:00:00Z",
+    client_ip: "127.0.0.1",
+    attack_type: "BOLA_IDOR",
+    severity: "HIGH",
+    action: "BLOCKED",
+    risk_score: undefined,
+    rule_score: 80,
+    ml_score: 10,
+    anomaly_score: 5,
+    rule_id: "BOLA-001",
+    rule_name: "BOLA / IDOR",
+    location: "PATH",
+    evidence: "/api/v1/users/1/orders/2",
+  };
+
+  const tableHtml = renderToStaticMarkup(
+    React.createElement(LiveEventsTable, {
+      events: [sampleEvent],
+      totalEvents: 1,
+      page: 1,
+      limit: 12,
+      setPage: () => {},
+      severityFilter: "ALL",
+      setSeverityFilter: () => {},
+      attackTypeFilter: "ALL",
+      setAttackTypeFilter: () => {},
+      searchQuery: "",
+      setSearchQuery: () => {},
+      onSelectEvent: () => {},
+      selectedEventId: sampleEvent.event_id,
+    })
+  );
+  for (const value of ["BOLA_IDOR", "EXCESSIVE_DATA_EXPOSURE", "NOSQL_INJECTION", "ANOMALY_ZERO_DAY", "SCHEMA_VIOLATION"]) {
+    assert.ok(tableHtml.includes(`value="${value}"`), `missing filter option ${value}`);
+  }
+  assert.ok(!tableHtml.includes('value="BOLA"'), "stale filter option BOLA must be gone");
+  assert.ok(!tableHtml.includes('value="SENSITIVE_DATA_EXPOSURE"'), "stale filter option SENSITIVE_DATA_EXPOSURE must be gone");
+  assert.ok(tableHtml.includes("BOLA_IDOR"));
 });

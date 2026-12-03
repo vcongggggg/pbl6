@@ -212,7 +212,7 @@ def _extract_provided_red_key(request: Request) -> str:
 
 def _check_csrf(request: Request) -> None:
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_fetch_site == "cross-site":
+    if sec_fetch_site in ("cross-site", "same-site"):
         raise HTTPException(status_code=403, detail="Cross-site request blocked.")
     host = (request.headers.get("host") or "").strip().lower()
     origin = (request.headers.get("origin") or "").strip()
@@ -721,9 +721,12 @@ async def attack_stream(
         concurrency = int(p.get("concurrency", 1))
         auth_session_id = p.get("auth_session_id")
     else:
+        # Wave 7 #9: /api/attack/stream bắt buộc stream_token (single-use,
+        # cấp qua POST /api/attack/token). Không còn nhánh chạy trực tiếp
+        # GET ?target_url= không token — ngăn <img>/fetch từ host khác
+        # (:5000 -> :8080) kích hoạt scan mà không qua token.
         _check_red_api_access(request, valid_stream_token=False)
-        if not target_url:
-            raise HTTPException(status_code=422, detail="target_url or stream_token is required.")
+        raise HTTPException(status_code=401, detail="stream_token is required.")
 
     target = validate_http_url(target_url)
     spec = validate_http_url(spec_url) if spec_url and spec_url.strip() else None
@@ -1269,9 +1272,22 @@ async def attack_stream(
                         return [ev async for ev in _run_one_case(idx_case, case, totals, round_counter)]
 
                 _tasks = [asyncio.create_task(_run_guarded(i, c)) for i, c in enumerate(selected_cases)]
-                for _finished in asyncio.as_completed(_tasks):
-                    for ev_name, ev_data in await _finished:
-                        yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
+                try:
+                    for _finished in asyncio.as_completed(_tasks):
+                        for ev_name, ev_data in await _finished:
+                            yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
+                finally:
+                    # Wave 7 #9: hủy task còn chạy trước khi thoát
+                    # `async with httpx.AsyncClient` — nếu không, task mồ côi
+                    # dùng client đã đóng và ném `RuntimeError: client has
+                    # been closed` (bị nuốt lặng). Không await khi generator
+                    # đang bị đóng (GeneratorExit): await lúc đó sẽ lại
+                    # raise RuntimeError.
+                    pending = [t for t in _tasks if not t.done()]
+                    for _t in pending:
+                        _t.cancel()
+                    if pending and not isinstance(sys.exception(), GeneratorExit):
+                        await asyncio.gather(*_tasks, return_exceptions=True)
         yield _sse_frame(
             "done",
             {

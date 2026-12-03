@@ -185,10 +185,11 @@ export default function SOCDashboard() {
           console.error("Dashboard load error:", err);
         }
       } finally {
+        // Wave 7 #12: chỉ controller hiện tại mới được tắt spinner — nếu
+        // không, một fetch cũ (đã bị abort/superseded) tắt spinner của
+        // fetch mới, nút Refresh kẹt disabled (deadlock).
         if (fetchAbortRef.current === controller) {
           fetchAbortRef.current = null;
-        }
-        if (showSpinner && !signal.aborted) {
           setIsRefreshing(false);
         }
       }
@@ -200,13 +201,24 @@ export default function SOCDashboard() {
     loadData(false);
   }, [loadData]);
 
+  // S-04: clamp page theo tổng số trang hiện tại (sau Clear Logs total có
+  // thể tụt khiến page đang đứng vượt quá số trang còn lại).
+  const totalPages = Math.max(1, Math.ceil(totalEvents / limit));
+  useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
   const isDrawerOpenRef = useRef(false);
   isDrawerOpenRef.current = selectedEvent !== null;
 
   useEffect(() => {
     if (pollingInterval <= 0) return;
     const interval = setInterval(() => {
-      if (!document.hidden && !isDrawerOpenRef.current) {
+      // S-04: bỏ qua tick polling khi đang có fetch chạy (tránh chồng
+      // request 3s/lần lên fetch chưa xong).
+      if (!document.hidden && !isDrawerOpenRef.current && fetchAbortRef.current === null) {
         loadData(false);
       }
     }, pollingInterval * 1000);
@@ -223,6 +235,8 @@ export default function SOCDashboard() {
       showToast("Đã xóa toàn bộ log sự kiện trong cơ sở dữ liệu.", "info");
       setSelectedEvent(null);
       setSessions([]);
+      // S-04: sau khi xóa hết log, về trang 1 (tránh kẹt ở page vượt total).
+      setPage(1);
       await loadData(true);
     } catch (err: any) {
       showToast(`Clear logs failed: ${err.message}`, "error");
@@ -251,7 +265,7 @@ export default function SOCDashboard() {
   const rateLimitedCount = stats?.rate_limited_count ?? 0;
   const safeRate = stats?.safe_request_rate ?? 100;
   const rps = stats?.current_rps ?? 0;
-  const gatewayOnline = stats !== null;
+  const gatewayOnline = stats !== null && fetchError === null;
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#07090e] text-slate-100 font-sans selection:bg-purple-500 selection:text-white">
