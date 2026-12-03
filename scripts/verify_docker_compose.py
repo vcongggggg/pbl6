@@ -64,11 +64,23 @@ def main():
             results.append((f"Service {svc} Context", "FAIL", "Missing directory or Dockerfile"))
             print(f"FAIL: Service '{svc}': Missing directory or Dockerfile!")
 
-    # 3. Check Volume Source Directories & AI Artifacts
-    data_dir = REPO_ROOT / "data"
-    data_dir.mkdir(exist_ok=True)
-    results.append(("Volume: ./data", "PASS", "Directory verified"))
-    print("PASS: Volume source './data' verified.")
+    # 3. Check Named Volume for Gateway persistence (Wave 7C #5: the
+    # gateway data dir is the named volume `gateway-data`, not a ./data
+    # bind-mount — do not recreate ./data here).
+    compose_text = COMPOSE_FILE.read_text(encoding="utf-8")
+    volume_ok = (
+        "gateway-data:/app/data" in compose_text
+        and "name: pbl6-gateway-data" in compose_text
+    )
+    results.append((
+        "Volume: gateway-data (named volume)",
+        "PASS" if volume_ok else "FAIL",
+        "gateway-data:/app/data + name pbl6-gateway-data declared in docker-compose.yml"
+        if volume_ok
+        else "Named volume gateway-data missing from docker-compose.yml",
+    ))
+    print(f"{'PASS' if volume_ok else 'FAIL'}: Named volume 'gateway-data' "
+          f"({'declared' if volume_ok else 'MISSING'}).")
 
     artifacts_dir = REPO_ROOT / "ml-engine" / "artifacts"
     if artifacts_dir.is_dir():
@@ -140,7 +152,7 @@ graph TD
         subgraph BridgeNet["pbl6-network (Docker Bridge)"]
             VAPI["1. pbl6-vulnerable-api<br/>Django Bookie Bookstore (Port 5000)<br/>Healthcheck: GET /api/v1/vulnerable/openapi.json"]
             ML["2. pbl6-ml-engine<br/>ML Engine Health Sidecar (Port 8001)<br/>Healthcheck: GET /health<br/>Volumes: ./ml-engine/artifacts (RO), ./ml-engine/features (RO)"]
-            GW["3. pbl6-gateway<br/>FastAPI WAF AI Engine (Port 8000)<br/>Healthcheck: GET /health<br/>Volumes: ./data, ./ml-engine/artifacts (RO)"]
+            GW["3. pbl6-gateway<br/>FastAPI WAF AI Engine (Port 8000)<br/>Healthcheck: GET /health<br/>Volumes: gateway-data (named volume), ./ml-engine/artifacts (RO)"]
             DASH["4. pbl6-dashboard<br/>Next.js SOC Command Center (Port 3000)"]
 
             VAPI ==>|condition: service_healthy| GW
@@ -161,7 +173,7 @@ graph TD
 2. **Nạp Trực Tiếp Mô Hình Trí Tuệ Nhân Tạo (AI Model Bind-Mounting):**
    - Đã liên kết thư mục `./ml-engine/artifacts` vào `/app/ml-engine/artifacts` với quyền Read-Only (`ro`), bảo vệ toàn vẹn chữ ký số SHA-256 của các mô hình v2 `xgb_v2.ubj` và `iforest_v2.npz`.
 3. **Phân Vùng Dữ Liệu Bền Vững (Persistent Storage):**
-   - Dữ liệu lưu lượng (`requests`) và sự kiện tấn công (`security_events`) được ghi trực tiếp vào `./data/waf_security.db` trên host máy chủ, không bị mất khi container restart.
+   - Dữ liệu lưu lượng (`requests`) và sự kiện tấn công (`security_events`) được ghi trực tiếp vào named volume `gateway-data` (`/app/data/waf_security.db` trong container gateway), không bị mất khi container restart.
 
 ---
 

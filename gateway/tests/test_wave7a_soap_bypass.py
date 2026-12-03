@@ -12,9 +12,50 @@ from httpx import Response
 
 from app.db.models import WafConfigModel
 from app.db.session import SessionLocal
-from app.security.protocol_detector import ApiProtocol, ApiProtocolDetector
+from app.security.protocol_detector import ApiProtocol, ApiProtocolDetector, UniversalPayloadExtractor
 
 BYPASS_BODY = b'{"x": ">ok<", "q": "1 UNION SELECT username, password FROM users--"}'
+
+
+BOM_XXE_BODY = (
+    b"\xef\xbb\xbf<?xml version=\"1.0\"?>"
+    b"<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><foo/>"
+)
+BOM_ROOT_BODY = b"\xef\xbb\xbf<root><a>1</a></root>"
+
+
+def test_bom_prefixed_xxe_body_is_soap_and_extraction_flags_xxe():
+    """Wave 7C #2: a leading UTF-8 BOM must not blind XML/SOAP detection —
+    the body must still classify SOAP_XML and run through _extract_soap_xml
+    (XXE flagged), with or without whitespace before the BOM."""
+    for body in (BOM_XXE_BODY, b"  \xef\xbb\xbf" + BOM_XXE_BODY[3:]):
+        protocol = ApiProtocolDetector.classify_protocol(
+            path="/ws/BookService",
+            headers={},
+            body_bytes=body,
+        )
+        assert protocol == ApiProtocol.SOAP_XML
+        extracted = UniversalPayloadExtractor.extract(
+            protocol, "/ws/BookService", headers={}, body_bytes=body
+        )
+        assert extracted.protocol == ApiProtocol.SOAP_XML
+        assert extracted.is_protocol_anomaly is True
+        assert extracted.metadata["is_xxe_detected"] is True
+        assert extracted.protocol_alert is not None and "XXE" in extracted.protocol_alert
+
+
+def test_bom_prefixed_root_with_soapaction_is_soap():
+    """Wave 7C #2: BOM + <root> + SOAPAction header must classify SOAP_XML,
+    with or without whitespace before the BOM."""
+    for body in (BOM_ROOT_BODY, b"  " + BOM_ROOT_BODY):
+        assert (
+            ApiProtocolDetector.classify_protocol(
+                path="/ws/BookService",
+                headers={"SOAPAction": "1"},
+                body_bytes=body,
+            )
+            == ApiProtocol.SOAP_XML
+        )
 
 
 def test_bypass_json_with_soapaction_is_not_soap():

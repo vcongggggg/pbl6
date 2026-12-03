@@ -216,7 +216,11 @@ class VulnerableAPITestCase(TestCase):
         ]
         with (
             patch.object(api_vulnerable.subprocess, "Popen", return_value=mock_proc),
-            patch.object(api_vulnerable.os, "killpg") as mock_killpg,
+            # Wave 7C #1: os.killpg does not exist on Windows — create it
+            # when patching, and force the POSIX branch so the killpg
+            # path is exercised on every platform.
+            patch.object(api_vulnerable.os, "killpg", create=True) as mock_killpg,
+            patch.object(api_vulnerable.os, "name", "posix"),
         ):
             t_resp = self.client.post(
                 "/api/v1/vulnerable/admin/ping/",

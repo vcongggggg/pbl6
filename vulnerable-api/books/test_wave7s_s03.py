@@ -98,9 +98,13 @@ class Wave7S03TestCase(TestCase):
                 patch.object(
                     api_vulnerable.subprocess, "Popen", _FakePopen
                 ),
+                # Wave 7C #1: os.killpg does not exist on Windows — create
+                # it when patching, and force the POSIX branch so the
+                # killpg path is exercised on every platform.
                 patch.object(
-                    api_vulnerable.os, "killpg"
+                    api_vulnerable.os, "killpg", create=True
                 ) as mock_killpg,
+                patch.object(api_vulnerable.os, "name", "posix"),
             ):
                 resp = self.client.post(
                     "/api/v1/vulnerable/admin/ping/",
@@ -117,7 +121,12 @@ class Wave7S03TestCase(TestCase):
 
     def test_ping_success_uses_popen_session(self):
         _FakePopen.instances.clear()
-        with patch.object(api_vulnerable.subprocess, "Popen", _FakePopen):
+        with (
+            patch.object(api_vulnerable.subprocess, "Popen", _FakePopen),
+            # Wave 7C #1: start_new_session is True only on the POSIX
+            # branch — force it so this holds on Windows too.
+            patch.object(api_vulnerable.os, "name", "posix"),
+        ):
             resp = self.client.post(
                 "/api/v1/vulnerable/admin/ping/",
                 data=json.dumps({"host": "127.0.0.1"}),
@@ -126,3 +135,25 @@ class Wave7S03TestCase(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("64 bytes from 127.0.0.1", resp.json()["output"])
         self.assertTrue(_FakePopen.instances[0].kwargs["start_new_session"])
+
+    def test_ping_timeout_on_windows_branch_uses_proc_kill(self):
+        """Wave 7C #1: on os.name == "nt" a timeout kills the child with
+        proc.kill() (no process groups / killpg on Windows)."""
+        _FakePopen.instances.clear()
+        _FakePopen.timeout_on_first_call = True
+        try:
+            with (
+                patch.object(api_vulnerable.subprocess, "Popen", _FakePopen),
+                patch.object(api_vulnerable.os, "name", "nt"),
+            ):
+                resp = self.client.post(
+                    "/api/v1/vulnerable/admin/ping/",
+                    data=json.dumps({"host": "127.0.0.1"}),
+                    content_type="application/json",
+                )
+        finally:
+            _FakePopen.timeout_on_first_call = False
+        self.assertEqual(resp.status_code, 504)
+        self.assertEqual(resp.json()["status"], "timeout")
+        self.assertTrue(_FakePopen.instances[0].kill_called)
+        self.assertFalse(_FakePopen.instances[0].kwargs["start_new_session"])

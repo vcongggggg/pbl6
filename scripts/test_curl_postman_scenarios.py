@@ -4,6 +4,8 @@ Automates cURL/Postman verification for all 8 core vulnerable API endpoints
 protected by the WAF Gateway (RFC 7807, RFC 6585, OWASP API Top 10).
 """
 
+import os
+import secrets
 import sys
 import time
 
@@ -127,6 +129,12 @@ def run_scenarios(base_url: str = "http://localhost:8000"):
             gateway_dir = str(root_dir / "gateway")
             if gateway_dir not in sys.path:
                 sys.path.insert(0, gateway_dir)
+            # Wave 7C #5: the in-process fallback imports the gateway
+            # app, which fail-closes without ADMIN_API_KEY; seed a
+            # throwaway key + debug headers so the fallback works
+            # from a clean shell.
+            os.environ.setdefault("ADMIN_API_KEY", secrets.token_hex(16))
+            os.environ.setdefault("EXPOSE_DEBUG_HEADERS", "true")
             from app.main import app
             from starlette.testclient import TestClient
             client = TestClient(app, base_url="http://local-gateway")

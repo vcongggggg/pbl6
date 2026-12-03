@@ -618,11 +618,20 @@ def test_stream_parallel_cases_with_concurrency() -> None:
 
 
 def test_stream_concurrency_param_validated() -> None:
-    """?concurrency= ngoài [1, 10] bị từ chối (422)."""
+    """concurrency ngoài [1, 10] bị từ chối (422) ở POST /api/attack/token
+    (Wave 7C #4: validation nay nằm ở token endpoint, không còn ở GET stream)."""
     test_client = TestClient(web_ui.app)
-    for bad in ("0", "11"):
-        r = test_client.get(f"/api/attack/stream?target_url=http://127.0.0.1:8000&concurrency={bad}")
+    for bad in (0, 11):
+        r = test_client.post(
+            "/api/attack/token",
+            json={"target_url": "http://127.0.0.1:8000", "concurrency": bad},
+        )
         assert r.status_code == 422
+    r_ok = test_client.post(
+        "/api/attack/token",
+        json={"target_url": "http://127.0.0.1:8000", "concurrency": 2},
+    )
+    assert r_ok.status_code == 200
 
 
 def test_synthesize_cases_crawl_uses_shared_auth_session() -> None:

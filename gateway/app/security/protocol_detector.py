@@ -93,7 +93,16 @@ class ApiProtocolDetector:
         headers_lower = {k.lower(): v.lower() for k, v in (headers or {}).items()}
         content_type = headers_lower.get("content-type", "")
         clean_path = path.lower().strip()
-        body_prefix = body_bytes[:1024].decode("utf-8", errors="replace").strip().lower() if body_bytes else ""
+        # Wave 7C #2: strip a leading UTF-8 BOM *and* any leading
+        # whitespace/BOM mix before classifying — mirror proxy.py:216.
+        # A bare .lstrip("\ufeff") is not enough: whitespace before the
+        # BOM ("  \ufeff<?xml ...") would still miss SOAP_XML and skip
+        # the XXE check.
+        body_prefix = (
+            body_bytes[:1024].decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").lower()
+            if body_bytes
+            else ""
+        )
 
         # 1. Check query string first for protocol-specific embedded queries/envelopes
         if query_params:

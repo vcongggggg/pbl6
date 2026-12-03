@@ -668,28 +668,10 @@ def _order_cases_with_planner(cases: list[dict[str, Any]]) -> list[dict[str, Any
 async def attack_stream(
     request: Request,
     stream_token: str | None = Query(default=None, max_length=64),
-    target_url: str | None = Query(default=None, min_length=1, max_length=512),
-    spec_url: str | None = Query(default=None, max_length=512),
-    strategy: str = Query(default="dqn", pattern="^(dqn|random|static)$"),
-    campaign: str = Query(default="all", max_length=32),
-    source: str = Query(default="auto", pattern="^(auto|captured)$"),
-    max_attempts: int = Query(default=3, ge=1, le=6),
-    max_cases: int = Query(default=10, ge=1, le=30),
-    delay_ms: int = Query(default=0, ge=0, le=2000),
-    chain: str = Query(default="auto", pattern="^(auto|off)$"),
-    rotate_ua: bool = Query(default=False),
-    jitter_ms: int = Query(default=0, ge=0, le=2000),
-    xff_rotate: bool = Query(default=False),
-    blind: bool = Query(default=False),
-    oob: bool = Query(default=False),
-    oob_dns_domain: str | None = Query(default=None, max_length=253),
-    oob_dns_port: int = Query(default=53, ge=1, le=65535),
-    payload_variants: int = Query(default=1, ge=1, le=5),
-    crawl: bool = Query(default=False),
-    retries: int = Query(default=1, ge=0, le=3),
-    concurrency: int = Query(default=1, ge=1, le=10),
-    auth_session_id: str | None = Query(default=None, max_length=64),
 ) -> StreamingResponse:
+    # Wave 7C #4: every stream parameter except stream_token lives in the
+    # token minted by POST /api/attack/token — the 21 GET query params
+    # were dead (overwritten by tok_entry["params"] or rejected 401).
     tok_entry: dict[str, Any] | None = None
     if stream_token is not None:
         with _STREAM_TOKENS_LOCK:

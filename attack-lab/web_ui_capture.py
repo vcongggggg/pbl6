@@ -60,11 +60,19 @@ def create_capture_app(
 
         body_bytes = await request.body()
         red_key = (os.getenv("RED_API_KEY", "") or "").strip()
-        strip_auth = _is_red_api_key_bearer(request.headers.get("authorization") or "", red_key)
+        # Wave 7C #6: filter Authorization per (name, value) pair, not by
+        # the first header value — duplicate Authorization headers would
+        # otherwise let a trailing `Bearer <RED_API_KEY>` through when the
+        # first one is a legitimate target-app token (Headers.get returns
+        # the first value, a dict comprehension keeps the last).
         fwd_headers = {
             k: v
             for k, v in request.headers.items()
-            if k.lower() not in _SKIP_REQ_HEADERS and not (strip_auth and k.lower() == "authorization")
+            if k.lower() not in _SKIP_REQ_HEADERS
+            and not (
+                k.lower() == "authorization"
+                and _is_red_api_key_bearer(v, red_key)
+            )
         }
 
         async with httpx_client_factory(
@@ -107,7 +115,12 @@ def create_capture_app(
                     body_fields[k] = vals[0] if vals else ""
 
         record_headers = {
-            k: v for k, v in request.headers.items() if not (strip_auth and k.lower() == "authorization")
+            k: v
+            for k, v in request.headers.items()
+            if not (
+                k.lower() == "authorization"
+                and _is_red_api_key_bearer(v, red_key)
+            )
         }
         capture_store.record(
             method=request.method,

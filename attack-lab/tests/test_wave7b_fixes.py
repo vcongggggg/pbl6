@@ -130,6 +130,42 @@ def test_wave7b_proxy_keeps_target_bearer_token(_proxy_env) -> None:
     assert entries[0]["replay_headers"].get("authorization") == "Bearer target-app-token-xyz"
 
 
+def test_wave7c_proxy_duplicate_authorization_filters_per_pair(_proxy_env) -> None:
+    """Wave 7C #6: duplicate Authorization headers are filtered per (k, v)
+    pair. A trailing Bearer <RED_API_KEY> must not slip through when the
+    first header carries the target app's token, and the target token must
+    survive in both orders (no over-strip)."""
+    proxy_client = TestClient(web_ui.capture_app)
+    # Distinct paths: the capture store dedupes identical (method, path).
+    orders = [
+        ("/api/v1/profile", [
+            ("Authorization", "Bearer target-app-token-xyz"),
+            ("Authorization", "Bearer proxy-key-123"),
+        ]),
+        ("/api/v1/orders", [
+            ("Authorization", "Bearer proxy-key-123"),
+            ("Authorization", "Bearer target-app-token-xyz"),
+        ]),
+    ]
+    with patch.object(web_ui.httpx, "AsyncClient", _FakeProxyAsyncClient):
+        for path, extra in orders:
+            resp = proxy_client.get(
+                path,
+                headers=[("X-Red-API-Key", "proxy-key-123"), *extra],
+            )
+            assert resp.status_code == 200
+
+    assert len(_FakeProxyAsyncClient.sent) == 2
+    for sent in _FakeProxyAsyncClient.sent:
+        fwd = {k.lower(): v for k, v in sent["headers"].items()}
+        assert fwd.get("authorization") == "Bearer target-app-token-xyz"
+
+    entries = web_ui._CAPTURE_STORE.list_entries()
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry["replay_headers"].get("authorization") == "Bearer target-app-token-xyz"
+
+
 # ---------------------------------------------------------------------------
 # #9: /api/attack/stream requires a single-use stream_token; Sec-Fetch-Site
 # same-site is blocked like cross-site; cancelling a concurrency>1 stream
@@ -185,24 +221,43 @@ def test_wave7b_stream_cancel_concurrency2_no_client_closed_error(_stream_env, c
     assert tok_res.status_code == 200
     tok = tok_res.json()["stream_token"]
 
-    async def _slow_request(self, method, url, **kw):
-        await asyncio.sleep(5)
+    cancelled = {"slow": False}
+
+    async def _mixed_request(self, method, url, **kw):
+        # Wave 7C #3: case1 answers at once, case2 sleeps 5 s. Closing
+        # the stream after the fast case's probe must cancel the
+        # still-running case2 task (finally branch) instead of letting
+        # it outlive the shared httpx.AsyncClient.
+        params = kw.get("params") or {}
+        payload = " ".join(str(v) for v in params.values())
+        if "case2" in payload:
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled["slow"] = True
+                raise
         return httpx.Response(403, text="blocked")
 
     with (
         patch.object(web_ui, "_synthesize_cases", return_value=_two_cases()),
-        patch.object(web_ui.httpx.AsyncClient, "request", _slow_request),
+        patch.object(web_ui.httpx.AsyncClient, "request", _mixed_request),
         caplog.at_level(logging.ERROR),
     ):
-        # Read only the first SSE frame, then close early while both
-        # concurrency tasks are still pending inside the shared client.
+        # Read until the fast case's probe arrives — that proves both
+        # concurrency tasks are active inside as_completed — then close
+        # early while the slow case is still pending.
+        saw_probe = False
         with client.stream("GET", f"/api/attack/stream?stream_token={tok}") as resp:
             assert resp.status_code == 200
-            first = next(resp.iter_text())
-            assert "event: start" in first
-        # Let cancelled tasks settle.
-        asyncio.run(asyncio.sleep(0.3))
+            for chunk in resp.iter_text():
+                if "event: probe" in chunk:
+                    saw_probe = True
+                    break
+        assert saw_probe
+        # Let the cancelled slow task settle on the portal loop.
+        asyncio.run(asyncio.sleep(1.0))
 
+    assert cancelled["slow"] is True
     assert "client has been closed" not in caplog.text
 
     # Console stays healthy: a full stream afterwards still completes.
