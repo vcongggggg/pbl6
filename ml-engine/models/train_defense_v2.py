@@ -298,8 +298,18 @@ def train_calibrated_isolation_forest_v2(
     scaler = RobustScaler()
     X_scaled_train = scaler.fit_transform(X_train_benign)
 
+    # Decision #4 (fix2, iforest tune): n_estimators 100 -> 300.
+    # Rationale (see REPORT.md in the fix2 iforest work dir): at the @60
+    # operating point recall is 393/800 (need 400) with 1 non-bare-root FP
+    # (need 0). No threshold / contamination change can fix both at once --
+    # the calibrated risk is a monotone function of the raw score (cutoff
+    # moves trade recall against FP), and contamination only shifts the
+    # offset_, which the percentile calibration cancels out. So the only
+    # lever is a ranking change. More trees cannot worsen the infinite-tree
+    # ranking; it only shrinks Monte-Carlo noise (SE x~0.58) around it.
+    # max_samples / contamination / random_state deliberately unchanged.
     iforest = IsolationForest(
-        n_estimators=100,
+        n_estimators=300,
         max_samples=512,
         contamination=0.04,
         random_state=42,
@@ -447,7 +457,7 @@ def train_calibrated_isolation_forest_v2(
         "feature_count": 27,
         "feature_names": CANONICAL_FEATURE_NAMES_V2,
         "hyperparameters": {
-            "n_estimators": 100,
+            "n_estimators": 300,
             "max_samples": 512,
             "contamination": 0.04,
             "random_state": 42,

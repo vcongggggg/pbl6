@@ -1,12 +1,12 @@
 {
   "metadata": {
     "task_id": "pbl6-v3-4-phase-f-001 (A1.3 / D3 / E4)",
-    "measured_at": "2026-12-03T23:30:08+0700",
+    "measured_at": "2026-12-04T00:16:25+0700",
     "hash_protocol": "SHA-256(canonicalize_payload(canonicalize_http_request(path, query_params, body, headers=None)))",
     "defense_v2_total_rows": 49231,
     "history_snapshot": null,
-    "git_base_sha": "288752db9cce61418ae445e2554e34b0e5abd80f",
-    "last_pointer_update": "2026-12-03T23:30:08.049296"
+    "git_base_sha": "c75e67affaf2c4075908c3137e48284e053ae7a8",
+    "last_pointer_update": "2026-12-04T00:16:25.041659"
   },
   "datasets": {
     "defense_v2_train": {

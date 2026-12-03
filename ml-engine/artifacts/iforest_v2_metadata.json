@@ -2,7 +2,7 @@
   "model_name": "Zero-Pickle Calibrated IsolationForest v2.0",
   "model_file": "iforest_v2.npz",
   "model_version": "2.0.0",
-  "sha256_hash": "53ec406860376629446a87f9cb60e97164f6351fc11bcdcf3b1e1770fc7d3afe",
+  "sha256_hash": "ed617e666dc9131536ed6eeb9ad52ee304ef16270c717ecb1d874ebaa53f279b",
   "feature_count": 27,
   "feature_names": [
     "length",
@@ -34,38 +34,38 @@
     "ssrf_regex_matches"
   ],
   "hyperparameters": {
-    "n_estimators": 100,
+    "n_estimators": 300,
     "max_samples": 512,
     "contamination": 0.04,
     "random_state": 42,
     "n_jobs": 1
   },
   "percentiles": {
-    "p01": -0.18162,
-    "p05": 0.01117,
-    "p10": 0.0557,
-    "p25": 0.09099,
-    "p50": 0.11782,
-    "p95": 0.1383
+    "p01": -0.17458,
+    "p05": 0.01115,
+    "p10": 0.05711,
+    "p25": 0.09188,
+    "p50": 0.11915,
+    "p95": 0.14025
   },
   "benchmark_1000_diverse_eval": {
     "at_60": {
       "threshold": 60.0,
       "total_attacks": 800,
-      "detected_anomalies": 393,
-      "recall": 0.4913,
-      "false_positives": 9,
-      "fpr": 0.045,
+      "detected_anomalies": 392,
+      "recall": 0.49,
+      "false_positives": 8,
+      "fpr": 0.04,
       "recall_target_met": false,
       "fpr_target_met": true
     },
     "at_30": {
       "threshold": 30.0,
       "total_attacks": 800,
-      "detected_anomalies": 550,
-      "recall": 0.6875,
-      "false_positives": 65,
-      "fpr": 0.325,
+      "detected_anomalies": 552,
+      "recall": 0.69,
+      "false_positives": 58,
+      "fpr": 0.29,
       "recall_target_met": true
     }
   }

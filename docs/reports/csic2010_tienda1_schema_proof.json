@@ -9,14 +9,14 @@
       "/tienda1"
     ],
     "total_samples": 3000,
-    "duration_seconds": 6.82
+    "duration_seconds": 5.61
   },
   "operational_decision_engine_t80": {
     "baseline_hybrid_schema_off": {
       "overall_1500": {
-        "tp": 276,
-        "fn": 1224,
-        "recall_pct": 18.4
+        "tp": 275,
+        "fn": 1225,
+        "recall_pct": 18.33
       },
       "group_a_true_payload": {
         "tp": 221,
@@ -24,18 +24,18 @@
         "recall_pct": 100.0
       },
       "group_b_parameter_tampering": {
-        "tp": 55,
+        "tp": 54,
         "total": 1279,
-        "recall_pct": 4.3
+        "recall_pct": 4.22
       },
       "benign_1500": {
         "tn": 1491,
         "fp": 9,
         "fpr_pct": 0.6
       },
-      "precision_pct": 96.84,
-      "f1_score_pct": 30.92,
-      "accuracy_pct": 58.9
+      "precision_pct": 96.83,
+      "f1_score_pct": 30.83,
+      "accuracy_pct": 58.87
     },
     "hybrid_plus_tienda1_schema_strict": {
       "overall_1500": {

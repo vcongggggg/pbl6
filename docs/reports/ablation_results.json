@@ -10,13 +10,13 @@
     "ml_model": "Champion Cost-Sensitive Regularized XGBoost v2.0",
     "anomaly_model": "Calibrated Isolation Forest v2.0 (with bare-root '/' special_char_ratio guard)",
     "feature_dim": 27,
-    "timestamp": "2026-12-03 23:23:32",
+    "timestamp": "2026-12-04 00:14:12",
     "device": "Machine 1 (Blue Team Host)",
     "methodology_note": "Blue Team v3.3 URL-normalized per-parameter max-pooling (normalize_http_for_ml + MLDetector.predict_http) with unified 27-D feature extraction (extract_27_from_http) shared once per request in Hybrid mode with 28 hardened rules; each mode measures ONLY its active detector(s) single-pass latency (never summed across separate modes). Blocking decision follows DecisionEngine ACTIVE_BLOCKING (>=80 block, Rule>=85/ML>=90 override, or Dual-AI Consensus). Anomaly Only also reports detection @60.0.",
     "history_snapshot": null,
-    "git_base_sha": "288752db9cce61418ae445e2554e34b0e5abd80f",
-    "cpu_load_pct": 14.6,
-    "last_pointer_update": "2026-12-03T23:23:32.003791"
+    "git_base_sha": "c75e67affaf2c4075908c3137e48284e053ae7a8",
+    "cpu_load_pct": 17.9,
+    "last_pointer_update": "2026-12-04T00:14:12.106454"
   },
   "modes": {
     "rules_only": {
@@ -26,8 +26,8 @@
       "f1_score_pct": 69.81,
       "fpr_pct": 0.0,
       "youden_j": 0.5363,
-      "avg_latency_ms": 0.197,
-      "p95_latency_ms": 0.373,
+      "avg_latency_ms": 0.188,
+      "p95_latency_ms": 0.343,
       "confusion_matrix": {
         "tp": 429,
         "fp": 0,
@@ -44,8 +44,8 @@
       "f1_score_pct": 98.41,
       "fpr_pct": 0.0,
       "youden_j": 0.9688,
-      "avg_latency_ms": 0.561,
-      "p95_latency_ms": 1.122,
+      "avg_latency_ms": 0.542,
+      "p95_latency_ms": 1.109,
       "confusion_matrix": {
         "tp": 775,
         "fp": 0,
@@ -56,19 +56,19 @@
       "display_name": "2. ML Only (XGBoost v2.0 — 27-D UBJSON)"
     },
     "anomaly_only": {
-      "accuracy_pct": 55.9,
+      "accuracy_pct": 55.6,
       "precision_pct": 100.0,
-      "recall_pct": 44.88,
-      "f1_score_pct": 61.95,
+      "recall_pct": 44.5,
+      "f1_score_pct": 61.59,
       "fpr_pct": 0.0,
-      "youden_j": 0.4487,
-      "avg_latency_ms": 0.323,
-      "p95_latency_ms": 0.516,
+      "youden_j": 0.445,
+      "avg_latency_ms": 0.57,
+      "p95_latency_ms": 1.009,
       "confusion_matrix": {
-        "tp": 359,
+        "tp": 356,
         "fp": 0,
         "tn": 200,
-        "fn": 441
+        "fn": 444
       },
       "mode_name": "anomaly_only",
       "display_name": "3. Anomaly Only (Calibrated IForest v2.0 — NPZ)"
@@ -80,8 +80,8 @@
       "f1_score_pct": 99.18,
       "fpr_pct": 0.0,
       "youden_j": 0.9838,
-      "avg_latency_ms": 1.023,
-      "p95_latency_ms": 1.944,
+      "avg_latency_ms": 1.163,
+      "p95_latency_ms": 1.956,
       "confusion_matrix": {
         "tp": 787,
         "fp": 0,
@@ -94,18 +94,18 @@
   },
   "anomaly_detection_at_60": {
     "accuracy_pct": 59.2,
-    "precision_pct": 99.75,
-    "recall_pct": 49.12,
-    "f1_score_pct": 65.83,
-    "fpr_pct": 0.5,
-    "youden_j": 0.4863,
-    "avg_latency_ms": 0.323,
-    "p95_latency_ms": 0.516,
+    "precision_pct": 100.0,
+    "recall_pct": 49.0,
+    "f1_score_pct": 65.77,
+    "fpr_pct": 0.0,
+    "youden_j": 0.49,
+    "avg_latency_ms": 0.57,
+    "p95_latency_ms": 1.009,
     "confusion_matrix": {
-      "tp": 393,
-      "fp": 1,
-      "tn": 199,
-      "fn": 407
+      "tp": 392,
+      "fp": 0,
+      "tn": 200,
+      "fn": 408
     }
   },
   "hybrid_category_breakdown": {

@@ -43,15 +43,15 @@
       },
       "blocked": 116,
       "recall_pct": 9.07,
-      "blocked_operational_t80": 55,
-      "operational_t80_recall_pct": 4.3
+      "blocked_operational_t80": 54,
+      "operational_t80_recall_pct": 4.22
     },
     "total_overall": {
       "count": 1500,
       "blocked": 337,
       "recall_pct": 22.47,
-      "blocked_operational_t80": 276,
-      "operational_t80_recall_pct": 18.4,
+      "blocked_operational_t80": 275,
+      "operational_t80_recall_pct": 18.33,
       "blocked_standalone_ml": 336,
       "standalone_ml_recall_pct": 22.4
     }
@@ -59,11 +59,11 @@
   "parallel_metrics": {
     "benign_fpr_target_pct": 0.5,
     "operational_decision_engine_t80": {
-      "overall_1500_recall_pct": 18.4,
-      "overall_1500_blocked": 276,
+      "overall_1500_recall_pct": 18.33,
+      "overall_1500_blocked": 275,
       "group_a_recall_pct": 100.0,
       "group_a_blocked": 221,
-      "group_b_recall_pct": 4.3,
+      "group_b_recall_pct": 4.22,
       "benign_fpr_pct": 0.6,
       "benign_fp_count": 9,
       "fpr_within_target": false
@@ -122,8 +122,8 @@
       },
       "PARAMETER_TAMPERING": {
         "total": 1279,
-        "blocked": 55,
-        "recall_pct": 4.3
+        "blocked": 54,
+        "recall_pct": 4.22
       }
     },
     "loose_monitoring": {

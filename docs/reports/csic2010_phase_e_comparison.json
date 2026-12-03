@@ -21,16 +21,16 @@
         "fpr_within_target": true
       },
       "after": {
-        "overall_1500_recall_pct": 18.4,
-        "overall_1500_blocked": 276,
+        "overall_1500_recall_pct": 18.33,
+        "overall_1500_blocked": 275,
         "group_a_recall_pct": 100.0,
         "group_a_blocked": 221,
-        "group_b_recall_pct": 4.3,
+        "group_b_recall_pct": 4.22,
         "benign_fpr_pct": 0.6,
         "benign_fp_count": 9,
         "fpr_within_target": false
       },
-      "delta_overall_1500_recall_pp": 2.67,
+      "delta_overall_1500_recall_pp": 2.6,
       "delta_group_a_recall_pp": 4.07,
       "delta_benign_fpr_pp": 0.6
     },
@@ -136,10 +136,10 @@
       "PARAMETER_TAMPERING": {
         "total": 1279,
         "before_blocked": 24,
-        "after_blocked": 55,
+        "after_blocked": 54,
         "before_recall_pct": 1.88,
-        "after_recall_pct": 4.3,
-        "delta_pp": 2.42
+        "after_recall_pct": 4.22,
+        "delta_pp": 2.34
       }
     },
     "loose_monitoring": {

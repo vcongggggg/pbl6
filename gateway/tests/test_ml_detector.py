@@ -17,9 +17,9 @@ from app.security.ml_detector import (
 def _write_dummy_ubj(path: Path) -> None:
     rng = np.random.RandomState(42)
     X_train = rng.rand(25, 27).astype(np.float32)
-    y_train = np.array([0, 1, 2, 3, 4] * 5, dtype=np.int32)
+    y_train = np.array([0, 1, 2, 3, 4, 5] * 4 + [0], dtype=np.int32)
     booster = xgb.train(
-        {"max_depth": 2, "objective": "multi:softprob", "num_class": 5, "nthread": 1},
+        {"max_depth": 2, "objective": "multi:softprob", "num_class": 6, "nthread": 1},
         xgb.DMatrix(X_train, label=y_train),
         num_boost_round=3,
     )

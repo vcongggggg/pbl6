@@ -1,0 +1,286 @@
+{
+  "task_id": "pbl6-retrain-ssrf-27d-fix2-001",
+  "artifacts": {
+    "xgb_v2_sha256": "5fea0a6981c94d6b2d67001af221a9c608e3eb9a4484f1db03454a379d170780",
+    "iforest_v2_sha256": "ed617e666dc9131536ed6eeb9ad52ee304ef16270c717ecb1d874ebaa53f279b",
+    "iforest_n_estimators": 300
+  },
+  "e4_validation_eval": {
+    "all_e4": {
+      "total": 80,
+      "ml_ssrf": 80,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 80,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 80,
+      "hybrid_block": 80,
+      "hybrid_block_pct": 100.0
+    },
+    "raw_only": {
+      "total": 60,
+      "ml_ssrf": 60,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 60,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 60,
+      "hybrid_block": 60,
+      "hybrid_block_pct": 100.0
+    },
+    "enc_only": {
+      "total": 20,
+      "ml_ssrf": 20,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 20,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 20,
+      "hybrid_block": 20,
+      "hybrid_block_pct": 100.0
+    }
+  },
+  "e4_test_eval": {
+    "all_e4": {
+      "total": 80,
+      "ml_ssrf": 80,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 80,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 80,
+      "hybrid_block": 80,
+      "hybrid_block_pct": 100.0
+    },
+    "raw_only": {
+      "total": 60,
+      "ml_ssrf": 60,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 60,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 60,
+      "hybrid_block": 60,
+      "hybrid_block_pct": 100.0
+    },
+    "enc_only": {
+      "total": 20,
+      "ml_ssrf": 20,
+      "ml_ssrf_recall_pct": 100.0,
+      "ml_is_attack": 20,
+      "ml_attack_recall_pct": 100.0,
+      "rule_ge_85": 20,
+      "hybrid_block": 20,
+      "hybrid_block_pct": 100.0
+    }
+  },
+  "must3_probes": {
+    "gopher_raw": {
+      "ml_attack_type": "SSRF",
+      "ml_ssrf_prob": 0.9979,
+      "ml_benign_prob": 0.0014,
+      "ml_risk_score": 99.86,
+      "ml_is_attack": true,
+      "rule_risk_score": 92.2,
+      "anomaly_score": 21.77,
+      "hybrid_action": "BLOCK",
+      "hybrid_risk_score": 92.2
+    },
+    "imds_raw": {
+      "ml_attack_type": "SSRF",
+      "ml_ssrf_prob": 0.9995,
+      "ml_benign_prob": 0.0001,
+      "ml_risk_score": 99.99,
+      "ml_is_attack": true,
+      "rule_risk_score": 93.1,
+      "anomaly_score": 28.8,
+      "hybrid_action": "BLOCK",
+      "hybrid_risk_score": 93.1
+    },
+    "hf_encoded": {
+      "ml_attack_type": "SSRF",
+      "ml_ssrf_prob": 0.9997,
+      "ml_benign_prob": 0.0001,
+      "ml_risk_score": 99.99,
+      "ml_is_attack": true,
+      "rule_risk_score": 93.1,
+      "anomaly_score": 11.1,
+      "hybrid_action": "BLOCK",
+      "hybrid_risk_score": 93.1
+    },
+    "hf_raw_same": {
+      "ml_attack_type": "SSRF",
+      "ml_ssrf_prob": 0.9996,
+      "ml_benign_prob": 0.0002,
+      "ml_risk_score": 99.98,
+      "ml_is_attack": true,
+      "rule_risk_score": 93.1,
+      "anomaly_score": 0.89,
+      "hybrid_action": "BLOCK",
+      "hybrid_risk_score": 93.1
+    }
+  },
+  "iforest_b1000_tradeoff": {
+    "percentiles": {
+      "p01": -0.17458,
+      "p05": 0.01115,
+      "p10": 0.05711,
+      "p25": 0.09188,
+      "p50": 0.11915,
+      "p95": 0.14025
+    },
+    "at_60_raw": {
+      "tp": 392,
+      "fp": 8
+    },
+    "at_60_anomaly_detector": {
+      "tp": 392,
+      "fp": 0
+    },
+    "at_30_raw_eval": {
+      "threshold": 30.0,
+      "total_attacks": 800,
+      "detected_anomalies": 552,
+      "recall": 0.69,
+      "false_positives": 58,
+      "fpr": 0.29,
+      "recall_target_met": true
+    },
+    "at_30_anomaly_detector": {
+      "tp": 552,
+      "fp": 50
+    },
+    "anomaly_detector_fp_at_60_rows": [],
+    "closest_non_root_benign_to_p10": [
+      {
+        "row_index": 347,
+        "attack_type": "BENIGN",
+        "path": "/cart/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.060964,
+        "anomaly_score": 56.67,
+        "dist_from_p10": 0.003854
+      },
+      {
+        "row_index": 463,
+        "attack_type": "BENIGN",
+        "path": "/books/3/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.062215,
+        "anomaly_score": 55.6,
+        "dist_from_p10": 0.005105
+      },
+      {
+        "row_index": 796,
+        "attack_type": "BENIGN",
+        "path": "/books/4/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.062215,
+        "anomaly_score": 55.6,
+        "dist_from_p10": 0.005105
+      },
+      {
+        "row_index": 647,
+        "attack_type": "BENIGN",
+        "path": "/books/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.064164,
+        "anomaly_score": 53.91,
+        "dist_from_p10": 0.007054
+      },
+      {
+        "row_index": 222,
+        "attack_type": "BENIGN",
+        "path": "/orders/6/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.070162,
+        "anomaly_score": 48.74,
+        "dist_from_p10": 0.013052
+      }
+    ],
+    "closest_7_missed_attacks_above_p10": [
+      {
+        "row_index": 69,
+        "attack_type": "PATH",
+        "path": "/static/..///..///..///..///var/log/apache2/access.log",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.057176,
+        "anomaly_score": 59.94,
+        "dist_from_p10": 6.6e-05
+      },
+      {
+        "row_index": 155,
+        "attack_type": "PATH",
+        "path": "/static/..%2f..%2f..%2f..%2fboot.ini",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.057858,
+        "anomaly_score": 59.35,
+        "dist_from_p10": 0.000748
+      },
+      {
+        "row_index": 565,
+        "attack_type": "PATH",
+        "path": "/static/%2e%2e/%2e%2e/%2e%2e/%2e%2e/boot.ini",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.057858,
+        "anomaly_score": 59.35,
+        "dist_from_p10": 0.000748
+      },
+      {
+        "row_index": 466,
+        "attack_type": "SQLI",
+        "path": "/books/",
+        "query_params": "category=' OR 'a' LIKE 'a",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.058571,
+        "anomaly_score": 58.74,
+        "dist_from_p10": 0.001461
+      },
+      {
+        "row_index": 854,
+        "attack_type": "SQLI",
+        "path": "/books/",
+        "query_params": "category=' OR 'a' LIKE 'a",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.058571,
+        "anomaly_score": 58.74,
+        "dist_from_p10": 0.001461
+      },
+      {
+        "row_index": 4,
+        "attack_type": "PATH",
+        "path": "/static/..././..././..././etc/hosts",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.059805,
+        "anomaly_score": 57.67,
+        "dist_from_p10": 0.002695
+      },
+      {
+        "row_index": 800,
+        "attack_type": "PATH",
+        "path": "/static/..././..././..././etc/hosts",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": false,
+        "raw_score": 0.059805,
+        "anomaly_score": 57.67,
+        "dist_from_p10": 0.002695
+      }
+    ]
+  }
+}
