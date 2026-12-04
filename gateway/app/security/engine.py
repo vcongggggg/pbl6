@@ -1,4 +1,6 @@
 import json
+import logging
+import re
 import time
 from typing import Any
 from urllib.parse import parse_qs
@@ -11,6 +13,31 @@ from app.security.models import (
 from app.security.normalizer import InputNormalizer
 from app.security.rules import BaseRule, get_all_rules
 from app.security.scoring import RuleScorer
+
+logger = logging.getLogger("waf.gateway.security.engine")
+
+_JSON_SHORT_ESCAPE_RE = re.compile(r'\\(["\\/bfnrt])')
+_JSON_SHORT_ESCAPE_MAP: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+class _JsonTraversalLimitError(ValueError):
+    """Raised when recursive JSON inspection exceeds depth or node caps."""
+
+
+def _unescape_json_short_escapes(text: str) -> str:
+    """Decodes JSON short escape sequences (\\t, \\n, \\/, \\\", etc.) for fallback scans."""
+    if "\\" not in text:
+        return text
+    return _JSON_SHORT_ESCAPE_RE.sub(lambda m: _JSON_SHORT_ESCAPE_MAP[m.group(1)], text)
 
 # Headers that are safe and meaningful to inspect for attack patterns
 INSPECTABLE_HEADERS = {
@@ -85,7 +112,8 @@ class RuleEngine:
                                 location_key=qk,
                                 on_match=add_match,
                             )
-                except Exception:
+                except ValueError:
+                    # Exceeded max_num_fields or malformed query encoding; raw_query was already inspected
                     pass
             elif isinstance(query_params, dict):
                 for qk, qv in query_params.items():
@@ -201,20 +229,31 @@ class RuleEngine:
         text = body_bytes.decode("utf-8", errors="replace")
 
         # Attempt full JSON traversal with depth and node caps (object_pairs_hook preserves duplicate keys)
-        try:
-            data = json.loads(text, object_pairs_hook=list)
-            self._inspect_json_recursive(
-                data=data,
-                on_match=on_match,
-                prefix="body",
-                depth=0,
-                max_depth=32,
-                node_budget=[1000],
-            )
-            return
-        except Exception:
-            # Fallback to plain text + URL-encoded form inspection if JSON fails or caps trigger
-            pass
+        stripped_text = text.lstrip()
+        is_json_candidate = stripped_text.startswith(("{", "["))
+        parsed_data: Any = None
+        json_parsed = False
+        if is_json_candidate:
+            try:
+                parsed_data = json.loads(text, object_pairs_hook=list)
+                json_parsed = True
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                # Invalid JSON or C/Python parser depth overflow; fall through to raw body inspection
+                pass
+
+        if json_parsed:
+            try:
+                self._inspect_json_recursive(
+                    data=parsed_data,
+                    on_match=on_match,
+                    prefix="body",
+                    depth=0,
+                    max_depth=32,
+                    node_budget=[1000],
+                )
+                return
+            except _JsonTraversalLimitError as cap_err:
+                logger.warning("JSON traversal cap triggered (%s); falling back to sliding-window body scan", cap_err)
 
         self._inspect_text(
             text=text,
@@ -222,10 +261,18 @@ class RuleEngine:
             location_key="raw_body",
             on_match=on_match,
         )
+        if is_json_candidate:
+            unescaped_text = _unescape_json_short_escapes(text)
+            if unescaped_text != text:
+                self._inspect_text(
+                    text=unescaped_text,
+                    location=InspectionLocation.BODY,
+                    location_key="raw_body",
+                    on_match=on_match,
+                )
 
         # Inspect URL-encoded form parameters (application/x-www-form-urlencoded) so + and %XX decode per field
-        stripped_text = text.lstrip()
-        if "=" in text and not stripped_text.startswith(("<", "{", "[")):
+        if "=" in text and not is_json_candidate:
             try:
                 parsed_form = parse_qs(text, keep_blank_values=True, max_num_fields=1000)
                 for fk, fvals in parsed_form.items():
@@ -242,8 +289,8 @@ class RuleEngine:
                             location_key=fk,
                             on_match=on_match,
                         )
-            except Exception:
-                pass
+            except ValueError as form_err:
+                logger.warning("Form body parsing skipped due to limit/format error: %s", form_err)
 
     def _inspect_json_recursive(
         self,
@@ -256,10 +303,10 @@ class RuleEngine:
     ) -> None:
         """Recursively inspects keys and string values in nested JSON with depth and node caps."""
         if depth > max_depth:
-            raise ValueError(f"JSON nesting depth exceeded maximum threshold ({max_depth})")
+            raise _JsonTraversalLimitError(f"JSON nesting depth exceeded maximum threshold ({max_depth})")
         if node_budget is not None:
             if node_budget[0] <= 0:
-                raise ValueError("JSON node inspection cap exceeded")
+                raise _JsonTraversalLimitError("JSON node inspection cap exceeded")
             node_budget[0] -= 1
 
         if isinstance(data, dict):
@@ -304,10 +351,10 @@ class RuleEngine:
                 location_key=prefix,
                 on_match=on_match,
             )
-            if depth < max_depth and data.lstrip().startswith(("{", "[")):
+            if data.lstrip().startswith(("{", "[")):
                 try:
                     nested = json.loads(data, object_pairs_hook=list)
-                except Exception:
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     nested = None
                 if nested is not None:
                     self._inspect_json_recursive(
