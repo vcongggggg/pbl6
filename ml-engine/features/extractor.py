@@ -75,6 +75,7 @@ CANONICAL_FEATURE_NAMES_V2: list[str] = CANONICAL_FEATURE_NAMES + [
     "natural_text_ratio",
     "safe_structured_ratio",
     "protocol_complexity_score",
+    "ssrf_regex_matches",
 ]
 
 EXTENDED_FEATURE_NAMES: list[str] = CANONICAL_FEATURE_NAMES + HTTP_CONTEXT_FEATURE_NAMES
@@ -162,8 +163,53 @@ def resolve_payload_text(
 
 
 # -----------------------------------------------------------------------------
-# HELPER EXTRACTION FUNCTIONS FOR V2 EXTENDED DIMENSIONS (f18-f26)
+# HELPER EXTRACTION FUNCTIONS FOR V2 EXTENDED DIMENSIONS (f18-f27)
 # -----------------------------------------------------------------------------
+
+# SSRF regex patterns — mirror of gateway/app/security/rules/ssrf.py — keep in sync.
+# SSRF-001..004 compiled with the same flags (re.IGNORECASE | re.DOTALL).
+# Used only by calc_ssrf_regex_matches (f27); gateway code is never imported
+# into ml-engine.
+_SSRF_PATTERN_DANGEROUS_SCHEME = re.compile(
+    r"\b(?:file|gopher|dict|ldap|ldaps|tftp|netdoc|jar|php)://[^\s'\"<>]+",
+    re.IGNORECASE | re.DOTALL,
+)
+_SSRF_PATTERN_IMDS = re.compile(
+    r"(?:https?://)?(?:169\.254\.169\.254|100\.100\.100\.200|"
+    r"metadata\.google\.internal|metadata\.azure\.com|\[?fd00:ec2::254\]?)(?:[:/?#&\s]|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SSRF_PATTERN_PRIVATE_URL = re.compile(
+    r"\bhttps?://(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|"
+    r"\[::1?\]|\[0:0:0:0:0:0:0:1\]|"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(?:[:/?#&\s]|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SSRF_PATTERN_OBFUSCATED_IP = re.compile(
+    r"\bhttps?://(?:0x7f[0-9a-f]{6}|2130706433|0177\.[0-7.]+|"
+    r"2852039166|0xa9fea9fe)(?:[:/?#&\s]|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SSRF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _SSRF_PATTERN_DANGEROUS_SCHEME,
+    _SSRF_PATTERN_IMDS,
+    _SSRF_PATTERN_PRIVATE_URL,
+    _SSRF_PATTERN_OBFUSCATED_IP,
+)
+
+
+def calc_ssrf_regex_matches(text: str) -> float:
+    """Total match count of the SSRF-001..004 rule patterns on canonical text.
+
+    Mirrors gateway/app/security/rules/ssrf.py (same pattern strings and
+    flags). Returns a float count, like the other *_regex_matches features.
+    Callers must pass canonical text WITHOUT header tokens.
+    """
+    if not text:
+        return 0.0
+    return float(sum(len(p.findall(text)) for p in _SSRF_PATTERNS))
 
 _SQL_SPECIAL_PATTERN = re.compile(
     r"(/\*[\s\S]*?\*/|--|\b(?:char|concat|sleep|benchmark|hex|unhex|load_file|md5|sha1|ord|ascii)\s*\(|0x[0-9a-fA-F]{4,})",
@@ -267,7 +313,7 @@ class CanonicalFeatureVector:
 
 @dataclass(frozen=True)
 class CanonicalFeatureVectorV2:
-    """Immutable container holding the canonical 26-dimensional feature vector."""
+    """Immutable container holding the canonical 27-dimensional feature vector."""
 
     length: float
     entropy: float
@@ -295,17 +341,18 @@ class CanonicalFeatureVectorV2:
     natural_text_ratio: float
     safe_structured_ratio: float
     protocol_complexity_score: float
+    ssrf_regex_matches: float
 
     def to_dict(self) -> dict[str, float]:
         """Serializes features into a dictionary keyed by CANONICAL_FEATURE_NAMES_V2."""
         return asdict(self)
 
     def to_list(self) -> list[float]:
-        """Returns the 26 features as an ordered Python float list."""
+        """Returns the 27 features as an ordered Python float list."""
         return [getattr(self, name) for name in CANONICAL_FEATURE_NAMES_V2]
 
     def to_numpy(self, dtype: np.dtype = np.float32) -> np.ndarray:
-        """Converts features to a 1D NumPy array of shape (26,)."""
+        """Converts features to a 1D NumPy array of shape (27,)."""
         return np.array(self.to_list(), dtype=dtype)
 
 
@@ -583,7 +630,7 @@ class FeatureExtractorPipeline:
         query_params: Any = None,
         body: Any = None,
     ) -> CanonicalFeatureVectorV2:
-        """Extracts the exact 26 canonical features as a CanonicalFeatureVectorV2."""
+        """Extracts the exact 27 canonical features as a CanonicalFeatureVectorV2."""
         raw_text = resolve_payload_text(sample, path=path, query_params=query_params, body=body)
         canonical = canonicalize_payload(raw_text)
 
@@ -599,6 +646,8 @@ class FeatureExtractorPipeline:
         nat_ratio = calc_natural_text_ratio(canonical)
         safe_ratio = calc_safe_structured_ratio(canonical)
         proto_score = calc_protocol_complexity_score(canonical)
+        # f27: computed on the canonical payload, which never contains header tokens here.
+        ssrf_matches = calc_ssrf_regex_matches(canonical)
 
         return CanonicalFeatureVectorV2(
             length=morph.length,
@@ -627,9 +676,10 @@ class FeatureExtractorPipeline:
             natural_text_ratio=nat_ratio,
             safe_structured_ratio=safe_ratio,
             protocol_complexity_score=proto_score,
+            ssrf_regex_matches=ssrf_matches,
         )
 
-    def extract_26_vector(
+    def extract_27_vector(
         self,
         sample: Any = None,
         normalize: bool = False,
@@ -638,17 +688,17 @@ class FeatureExtractorPipeline:
         body: Any = None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """Extracts a 1D NumPy array of 26 features."""
+        """Extracts a 1D NumPy array of 27 features."""
         if normalize:
-            raise ValueError("normalize=True is unsupported for 26-D feature vectors")
+            raise ValueError("normalize=True is unsupported for 27-D feature vectors")
         feat = self.extract_canonical_features_v2(sample, path=path, query_params=query_params, body=body)
         return feat.to_numpy(dtype=np.float32)
 
-    def extract_batch_26_vectors(self, samples: list[Any]) -> np.ndarray:
-        """Batch-extracts 26-dimensional feature matrix for a list of samples (N, 26)."""
-        vectors = [self.extract_26_vector(s) for s in samples]
+    def extract_batch_27_vectors(self, samples: list[Any]) -> np.ndarray:
+        """Batch-extracts 27-dimensional feature matrix for a list of samples (N, 27)."""
+        vectors = [self.extract_27_vector(s) for s in samples]
         if not vectors:
-            return np.empty((0, 26), dtype=np.float32)
+            return np.empty((0, 27), dtype=np.float32)
         return np.vstack(vectors)
 
 
@@ -677,32 +727,34 @@ def extract_batch_vectors(
     )
 
 
-def extract_26_features(sample: Any = None, **kwargs: Any) -> CanonicalFeatureVectorV2:
-    """Convenience function returning the canonical 26-dimensional dataclass."""
+def extract_27_features(sample: Any = None, **kwargs: Any) -> CanonicalFeatureVectorV2:
+    """Convenience function returning the canonical 27-dimensional dataclass."""
     return _DEFAULT_PIPELINE.extract_canonical_features_v2(sample, **kwargs)
 
 
-def extract_26_vector(sample: Any = None, **kwargs: Any) -> np.ndarray:
-    """Convenience function returning a 1D NumPy array of 26 features."""
-    return _DEFAULT_PIPELINE.extract_26_vector(sample, **kwargs)
+def extract_27_vector(sample: Any = None, **kwargs: Any) -> np.ndarray:
+    """Convenience function returning a 1D NumPy array of 27 features."""
+    return _DEFAULT_PIPELINE.extract_27_vector(sample, **kwargs)
 
 
-def extract_26_from_http(
+def extract_27_from_http(
     path: Any = None,
     query_params: Any = None,
     body: Any = None,
     headers: Mapping[str, str] | None = None,
     normalize: bool = False,
 ) -> np.ndarray:
-    """Authoritative 26-D feature extraction function ensuring Zero Training-Serving Skew.
+    """Authoritative 27-D feature extraction function ensuring Zero Training-Serving Skew.
 
     Conforms to:
     - SCI-PBL6-001: Mathematical equivalence between training batch and serving single-request vectors.
     - Computes encoding_layer_depth strictly on raw unnormalized composite HTTP text.
-    - Computes the remaining 25 features on the normalized canonical payload.
+    - Computes the remaining 26 features on the normalized canonical payload.
+    - Computes ssrf_regex_matches (f27) on the canonical payload WITHOUT header
+      tokens, so a Referer/Origin header can never inflate the SSRF signal.
     """
     if normalize:
-        raise ValueError("normalize=True is unsupported for 26-D feature vectors")
+        raise ValueError("normalize=True is unsupported for 27-D feature vectors")
 
     if isinstance(path, Mapping):
         sample_dict = path
@@ -712,7 +764,7 @@ def extract_26_from_http(
         # Wave 7A #2 (Zero Skew, no retrain): NEVER auto-read
         # sample_dict.get("headers"). pd.read_csv() yields that column as str
         # or NaN (float) and MLDetector.predict_http never passes headers, so
-        # reading it here crashed on CSV rows and skewed 10/26 features.
+        # reading it here crashed on CSV rows and skewed 10/27 features.
         # Headers are used only when the caller passes them explicitly AND
         # they are a Mapping (keeps test_wave2_v2_pipeline A-13 passing).
         req_headers = headers
@@ -728,6 +780,9 @@ def extract_26_from_http(
         req_body = req_body.decode("utf-8", errors="replace")
 
     raw_text = resolve_payload_text(path=req_path, query_params=req_query, body=req_body)
+    # Capture the pre-header text: f27 (ssrf_regex_matches) is computed on the
+    # canonical form of THIS text, before header tokens are appended below.
+    raw_text_no_headers = raw_text
     if isinstance(req_headers, Mapping) and req_headers:
         header_tokens: list[str] = []
         lower_headers = {str(k).lower(): v for k, v in req_headers.items()}
@@ -738,6 +793,7 @@ def extract_26_from_http(
         if header_tokens:
             raw_text = " ".join([raw_text, *header_tokens]).strip()
     canonical = canonicalize_payload(raw_text)
+    canonical_no_headers = canonicalize_payload(raw_text_no_headers)
 
     morph = extract_payload_features(canonical)
     kw = extract_keyword_features(canonical)
@@ -751,6 +807,7 @@ def extract_26_from_http(
     nat_ratio = calc_natural_text_ratio(canonical)
     safe_ratio = calc_safe_structured_ratio(canonical)
     proto_score = calc_protocol_complexity_score(canonical)
+    ssrf_matches = calc_ssrf_regex_matches(canonical_no_headers)
 
     feat = CanonicalFeatureVectorV2(
         length=morph.length,
@@ -779,13 +836,14 @@ def extract_26_from_http(
         natural_text_ratio=nat_ratio,
         safe_structured_ratio=safe_ratio,
         protocol_complexity_score=proto_score,
+        ssrf_regex_matches=ssrf_matches,
     )
     return feat.to_numpy(dtype=np.float32)
 
 
-def extract_batch_26_vectors(samples: list[Any]) -> np.ndarray:
-    """Convenience function for high-throughput batch extraction (26 features)."""
-    vectors = [extract_26_from_http(s) for s in samples]
+def extract_batch_27_vectors(samples: list[Any]) -> np.ndarray:
+    """Convenience function for high-throughput batch extraction (27 features)."""
+    vectors = [extract_27_from_http(s) for s in samples]
     if not vectors:
-        return np.empty((0, 26), dtype=np.float32)
+        return np.empty((0, 27), dtype=np.float32)
     return np.vstack(vectors)

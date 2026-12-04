@@ -42,14 +42,14 @@ def test_ml_proxy_integration_with_active_model(client: TestClient):
 
     into RiskEngine, attaches X-WAF-ML headers, and records ml_score in SQLite.
     """
-    # 1. Train a lightweight XGBoost UBJSON classifier on representative 26-D feature vectors
-    benign_vec = MLDetector.extract_features_26("apple fresh organic")
-    sqli_vec = MLDetector.extract_features_26("' UNION SELECT null,null--")
+    # 1. Train a lightweight XGBoost UBJSON classifier on representative 27-D feature vectors
+    benign_vec = MLDetector.extract_features_27("apple fresh organic")
+    sqli_vec = MLDetector.extract_features_27("' UNION SELECT null,null--")
     X_train = np.array([benign_vec] * 10 + [sqli_vec] * 10, dtype=np.float32)
     y_train = np.array([0] * 10 + [3] * 10, dtype=np.int32)
 
     booster = xgb.train(
-        {"max_depth": 3, "objective": "multi:softprob", "num_class": 5, "nthread": 1},
+        {"max_depth": 3, "objective": "multi:softprob", "num_class": 6, "nthread": 1},
         xgb.DMatrix(X_train, label=y_train),
         num_boost_round=5,
     )

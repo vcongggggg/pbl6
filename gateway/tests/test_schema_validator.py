@@ -196,11 +196,11 @@ def test_proxy_positive_security_flag_disabled(client: TestClient):
 def test_c3_fp_tuning_root_anomaly_and_openapi_routes():
     """Phase C3: Verifies 0.0 anomaly score on bare root '/' and valid schema on /openapi.json & /reviews/."""
     from app.security.anomaly import AnomalyDetector
-    from app.security.ml_detector import extract_26_from_http
+    from app.security.ml_detector import extract_27_from_http
 
     anom = AnomalyDetector()
     assert anom.is_loaded is True
-    vec_root = extract_26_from_http(path="/", query_params=None, body=None).tolist()
+    vec_root = extract_27_from_http(path="/", query_params=None, body=None).tolist()
     res_root = anom.predict("/", feature_vector=vec_root)
     assert res_root.is_anomaly is False
     assert res_root.anomaly_score == 0.0

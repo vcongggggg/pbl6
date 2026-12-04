@@ -4,7 +4,9 @@ Conforms to:
 - Task: pbl6-blueteam-v2-sprint2-ml-v2
 - SCI-PBL6-001: Zero data leakage between Train/Val/Test and CSIC 2010 / Benchmark 1000 Diverse.
 - Canonical Hashing: Uses canonicalize_payload() + canonicalize_http_request().
-- 5 Standard Classes: BENIGN (0), SQL_INJECTION (1), XSS (2), PATH_TRAVERSAL (3), COMMAND_INJECTION (4).
+- 6 Standard Classes: BENIGN (0), SQL_INJECTION (1), XSS (2), PATH_TRAVERSAL (3), COMMAND_INJECTION (4), SSRF (5).
+  SSRF is a real 6th class (Finding #1, main @ 9f0cacb): it was previously
+  folded into BENIGN, poisoning the training data.
 """
 
 from __future__ import annotations
@@ -40,7 +42,6 @@ logger = logging.getLogger("build_defense_dataset_v2")
 
 CANONICAL_CLASS_MAP = {
     "BENIGN": "BENIGN",
-    "SSRF_BENIGN_CONTEXT": "BENIGN",
     "0": "BENIGN",
     "SQLI": "SQL_INJECTION",
     "SQL_INJECTION": "SQL_INJECTION",
@@ -57,6 +58,11 @@ CANONICAL_CLASS_MAP = {
     "COMMAND_INJECTION": "COMMAND_INJECTION",
     "CMDI_SSTI": "COMMAND_INJECTION",
     "4": "COMMAND_INJECTION",
+    # Finding #1: SSRF is a real attack class. The old entry
+    # "SSRF_BENIGN_CONTEXT": "BENIGN" is REMOVED (it relabeled SSRF
+    # payloads as BENIGN). Numeric "5" matches the HF prep mapping.
+    "SSRF": "SSRF",
+    "5": "SSRF",
 }
 
 LABEL_TO_INT = {
@@ -65,6 +71,7 @@ LABEL_TO_INT = {
     "XSS": 2,
     "PATH_TRAVERSAL": 3,
     "COMMAND_INJECTION": 4,
+    "SSRF": 5,
 }
 
 
@@ -137,6 +144,7 @@ def main() -> None:
         "XSS": 8000,
         "PATH_TRAVERSAL": 8000,
         "COMMAND_INJECTION": 8000,
+        "SSRF": 8000,
     }
     class_counts = {k: 0 for k in target_caps}
 
@@ -280,6 +288,15 @@ def main() -> None:
     # Export paths
     out_dir = REPO_ROOT / "data" / "processed" / "defense_v2"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # A rebuild invalidates any pre-Phase-E baseline snapshot: the augmentation
+    # script reuses train_pre_phase_e_backup.csv as its base when present, so a
+    # stale backup would silently resurrect the old train.csv. Drop it here,
+    # after zero-leakage verification passed and right before the new CSVs land.
+    stale_backup = out_dir / "train_pre_phase_e_backup.csv"
+    if stale_backup.is_file():
+        stale_backup.unlink()
+        logger.info(f"Removed stale pre-Phase-E backup: {stale_backup}")
 
     cols_to_save = [
         "method", "path", "query_params", "headers", "body",

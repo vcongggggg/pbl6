@@ -37,7 +37,7 @@ from app.security.risk_engine import RiskEngine  # noqa: E402
 from app.security.schema_validator import SchemaValidator  # noqa: E402
 from audit_csic2010_taxonomy import classify_payload_taxonomy  # noqa: E402
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 BENCHMARK_CSV = ROOT_DIR / "data" / "benchmarks" / "csic2010" / "csic_2010_benchmark.csv"
 SCHEMA_JSON = ROOT_DIR / "data" / "schemas" / "csic2010_tienda1_openapi.json"
@@ -275,10 +275,10 @@ def run_experiment() -> dict[str, Any]:
         # Hybrid inference via predict_http on raw HTTP (no normalized-string fallback).
         ml_out = ml_detector.predict_http(path=path, query_params=query, body=body)
         if isinstance(ml_out, tuple) and len(ml_out) == 2:
-            ml_res, vec26 = ml_out
+            ml_res, vec27 = ml_out
         else:
             ml_res = ml_out
-            vec26 = ml_res.feature_vector or extract_26_from_http(
+            vec27 = ml_res.feature_vector or extract_27_from_http(
                 path=path, query_params=query, body=body
             ).tolist()
         if normalize_http_for_ml is not None:
@@ -287,7 +287,7 @@ def run_experiment() -> dict[str, Any]:
         else:
             canon_payload = canonicalize_http_request(path=path, query_params=query, body=body)
 
-        anom_res = anomaly_detector.predict(canon_payload, feature_vector=vec26)
+        anom_res = anomaly_detector.predict(canon_payload, feature_vector=vec27)
         rule_res = rule_engine.inspect_request(
             path=path,
             query_params=query,

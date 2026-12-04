@@ -309,7 +309,7 @@ def generate_cyber_range_figure(m: dict[str, Any]) -> Path:
             "Rate Limiter (LRU 50k) & Protocol Sniffer",
             f"InputNormalizer + {rules_n} Hardened Rules (Anti-ReDoS)",
             "OpenAPI Route-Tiered + BOLA + Outbound DLP",
-            "Unified 26-D + Max-Pooling (predict_http)",
+            "Unified 27-D + Max-Pooling (predict_http)",
             "XGBoost (UBJ) + IForest (NPZ) & Hybrid Risk",
         ],
         BLUE_EDGE,
@@ -364,7 +364,7 @@ def generate_cyber_range_figure(m: dict[str, Any]) -> Path:
         "SOC Command Center & Live SSE Pentest Arena (Next.js — Port 3000)",
         [
             "Server-Side BFF Proxy (/api/gateway/* chèn X-API-Key, 0 Secret trong trình duyệt)",
-            "/ (SOC Overview): KPI thực tế, Biểu đồ 60s RPS, MITRE Kill Chain, 26-D Evidence & XAI",
+            "/ (SOC Overview): KPI thực tế, Biểu đồ 60s RPS, MITRE Kill Chain, 27-D Evidence & XAI",
             "/arena: Điều phối Red vs Blue trực tiếp qua Server-Sent Events (SSE), Replay & Export D4",
         ],
         NAVY,
@@ -468,7 +468,7 @@ def generate_waf_pipeline_figure(m: dict[str, Any]) -> Path:
             0.268,
             "Tầng 2: XGBoost",
             [
-                "Unified 26-D + Max-Pooling",
+                "Unified 27-D + Max-Pooling",
                 "xgb_v2.ubj (Zero-Pickle)",
                 "SHA-256 Fail-Closed",
                 f"Acc {xgb_acc:.2f}% | {ml_ms:.3f} ms",
@@ -522,7 +522,7 @@ def generate_waf_pipeline_figure(m: dict[str, Any]) -> Path:
         "Hybrid Risk & Decision Engine",
         [
             "Risk = 0.40·S_Rule + 0.35·S_ML + 0.25·S_Anom",
-            "Override (Rule>=85 | ML>=90) & Dual-AI Consensus",
+            "Override (Rule>=85 | ML>=93) & Dual-AI Consensus",
             "<30 ALLOW | 30-59 MON | 60-79 429 | >=80 BLOCK 403",
         ],
         AMBER_EDGE,
@@ -744,6 +744,76 @@ def generate_dqn_loop_figure(m: dict[str, Any]) -> Path:
     return out_path
 
 
+def generate_model_comparison_figure(m: dict[str, Any]) -> Path:
+    """Generate Fig 4.1: Live 5-Model Comparison Bar Chart on defense_v2 Test Set."""
+    mv2 = m["models_v2"]
+    xgb_m = m["xgb"]["metrics"]
+    n_test = int(m["leak"]["datasets"]["defense_v2_test"]["row_count"])
+
+    labels = [
+        "Logistic\nRegression",
+        "Decision\nTree",
+        "Random\nForest",
+        "LightGBM",
+        "XGBoost\n(Champion)",
+    ]
+    acc_vals = [
+        float(mv2["LogisticRegression"]["accuracy"]) * 100.0,
+        float(mv2["DecisionTree"]["accuracy"]) * 100.0,
+        float(mv2["RandomForest"]["accuracy"]) * 100.0,
+        float(mv2["LightGBM"]["accuracy"]) * 100.0,
+        float(xgb_m["test_accuracy"]) * 100.0,
+    ]
+    f1_vals = [
+        float(mv2["LogisticRegression"]["f1_macro"]) * 100.0,
+        float(mv2["DecisionTree"]["f1_macro"]) * 100.0,
+        float(mv2["RandomForest"]["f1_macro"]) * 100.0,
+        float(mv2["LightGBM"]["f1_macro"]) * 100.0,
+        float(xgb_m["test_f1_macro"]) * 100.0,
+    ]
+
+    fig, ax = plt.subplots(figsize=(10.5, 5.2), dpi=300)
+    fig.patch.set_facecolor("#FFFFFF")
+    x = np.arange(len(labels))
+    w = 0.36
+    bars1 = ax.bar(x - w / 2, acc_vals, width=w, color=NAVY, edgecolor="#0F172A", linewidth=0.6, label="Accuracy (%)", zorder=3)
+    bars2 = ax.bar(x + w / 2, f1_vals, width=w, color=TEAL_EDGE, edgecolor="#0F172A", linewidth=0.6, label="Macro F1-Score (%)", zorder=3)
+
+    ax.set_ylim(88.0, 101.2)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=9.8, fontweight="bold", color=DARK_TEXT)
+    ax.set_ylabel("Phần trăm (%)", fontsize=10.5, fontweight="bold", color=NAVY)
+    ax.set_title(
+        f"Đối Sánh 5 Mô Hình Học Máy Trên Tập Kiểm Thử Zero-Leakage defense_v2 (N = {n_test:,})".replace(",", "."),
+        fontsize=11.5,
+        fontweight="bold",
+        color=NAVY,
+        pad=12,
+    )
+    ax.grid(axis="y", linestyle="--", alpha=0.5, zorder=1)
+    ax.legend(loc="lower right", fontsize=9.5, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+
+    for bars in (bars1, bars2):
+        for b in bars:
+            val = b.get_height()
+            ax.text(
+                b.get_x() + b.get_width() / 2,
+                val + 0.18,
+                f"{val:.2f}%",
+                ha="center",
+                va="bottom",
+                fontsize=8.3,
+                fontweight="bold",
+                color=DARK_TEXT,
+            )
+
+    fig.tight_layout()
+    out_path = FIGURES_DIR / "fig1_model_comparison_v2.png"
+    fig.savefig(out_path, dpi=300, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
+    return out_path
+
+
 def generate_cm_and_latency_figure(m: dict[str, Any]) -> Path:
     """Generate Fig 4.1b: Live XGBoost Confusion Matrix + Inline vs 2-Hop Latency."""
     xgb_m = m["xgb"]["metrics"]
@@ -752,7 +822,15 @@ def generate_cm_and_latency_figure(m: dict[str, Any]) -> Path:
     n_test = int(cm.sum())
     acc_pct = float(xgb_m["test_accuracy"]) * 100.0
     f1_pct = float(xgb_m["test_f1_macro"]) * 100.0
-    labels = ["BENIGN", "CMD", "PATH", "SQLI", "XSS"]
+    short_map = {
+        "BENIGN": "BENIGN",
+        "COMMAND_INJECTION": "CMD",
+        "PATH_TRAVERSAL": "PATH",
+        "SQL_INJECTION": "SQLI",
+        "XSS": "XSS",
+        "SSRF": "SSRF",
+    }
+    labels = [short_map.get(c, c[:6]) for c in m["xgb"]["classes"]]
 
     abl_m = m["abl"]["modes"]
     e2e = m["lat"]["http_e2e_latency_ms"]
@@ -855,6 +933,8 @@ def main() -> None:
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
     metrics = {
         "xgb": _load_json(ROOT_DIR / "ml-engine" / "artifacts" / "xgb_v2_metadata.json"),
+        "models_v2": _load_json(ROOT_DIR / "ml-engine" / "artifacts" / "models_benchmark_v2.json"),
+        "leak": _load_json(REPORTS_DIR / "zero_leakage_v3_verification.json"),
         "iforest": _load_json(ROOT_DIR / "ml-engine" / "artifacts" / "iforest_v2_metadata.json"),
         "abl": _load_json(REPORTS_DIR / "ablation_results.json"),
         "lat": _load_json(REPORTS_DIR / "latency_e2e_v3_csic.json"),
@@ -865,6 +945,7 @@ def main() -> None:
         "bv2p": _load_json(REPORTS_DIR / "blind_heldout_vault_v2_postfix2_results.json"),
     }
     outputs = [
+        generate_model_comparison_figure(metrics),
         generate_cyber_range_figure(metrics),
         generate_waf_pipeline_figure(metrics),
         generate_dqn_loop_figure(metrics),

@@ -46,7 +46,7 @@ class AnomalyDetector:
     """
 
     DEFAULT_MODEL_PATHS: list[str] = [
-        # Calibrated IsolationForest v2.0 (Zero-Pickle NPZ format, 26-D)
+        # Calibrated IsolationForest v2.0 (Zero-Pickle NPZ format, 27-D)
         "ml-engine/artifacts/iforest_v2.npz",
         "../ml-engine/artifacts/iforest_v2.npz",
         "gateway/models/iforest_v2.npz",
@@ -217,20 +217,20 @@ class AnomalyDetector:
         self._is_loaded = False
         self._percentiles = {}
 
-    def _predict_raw_score_npz(self, feat_26: Any) -> float:
+    def _predict_raw_score_npz(self, feat_27: Any) -> float:
         """Fast native list tree traversal for single-request inference (<0.2ms)."""
         d = self._npz_data
         if d is None or not getattr(self, "_tree_lists", None):
             return 0.0
 
-        if isinstance(feat_26, np.ndarray):
-            f_list = feat_26.tolist()
+        if isinstance(feat_27, np.ndarray):
+            f_list = feat_27.tolist()
         else:
-            f_list = list(feat_26)
+            f_list = list(feat_27)
 
         center = self._center_list
         scale = self._scale_list
-        x = [(f_list[i] - center[i]) / scale[i] for i in range(26)]
+        x = [(f_list[i] - center[i]) / scale[i] for i in range(27)]
 
         c_n_table = self._c_n_list
         c_max = d["c_max"]
@@ -331,16 +331,16 @@ class AnomalyDetector:
                 )
 
             is_npz = getattr(self, "_is_npz", False)
-            expected_dim = 26 if is_npz else getattr(self._model, "n_features_in_", 26 if self._scaler is not None else 17)
+            expected_dim = 27 if is_npz else getattr(self._model, "n_features_in_", 27 if self._scaler is not None else 17)
             if feature_vector is not None:
                 features = feature_vector
-                if expected_dim == 17 and len(features) == 26:
+                if expected_dim == 17 and len(features) == 27:
                     features = features[:17]
-                elif expected_dim == 26 and len(features) == 17:
-                    features = MLDetector.extract_features_26(payload)
+                elif expected_dim == 27 and len(features) == 17:
+                    features = MLDetector.extract_features_27(payload)
             else:
-                if expected_dim == 26 or self._scaler is not None or is_npz:
-                    features = MLDetector.extract_features_26(payload)
+                if expected_dim == 27 or self._scaler is not None or is_npz:
+                    features = MLDetector.extract_features_27(payload)
                 else:
                     features = MLDetector.extract_features(payload)
 

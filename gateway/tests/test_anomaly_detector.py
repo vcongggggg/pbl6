@@ -12,8 +12,8 @@ from app.security.anomaly import AnomalyDetector, AnomalyResult
 def _write_dummy_npz(path: Path) -> None:
     np.savez(
         path,
-        scaler_center=np.zeros(26, dtype=np.float32),
-        scaler_scale=np.ones(26, dtype=np.float32),
+        scaler_center=np.zeros(27, dtype=np.float32),
+        scaler_scale=np.ones(27, dtype=np.float32),
         children_left=np.array([[1, -1, -1]], dtype=np.int32),
         children_right=np.array([[2, -1, -1]], dtype=np.int32),
         feature=np.array([[0, -2, -2]], dtype=np.int32),

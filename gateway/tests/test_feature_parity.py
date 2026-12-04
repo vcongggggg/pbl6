@@ -14,7 +14,7 @@ for candidate in [
 from features.extractor import (  # noqa: E402
     CANONICAL_FEATURE_NAMES,
     extract_17_vector,
-    extract_batch_26_vectors,
+    extract_batch_27_vectors,
 )
 
 from app.security.ml_detector import FEATURE_NAMES, MLDetector  # noqa: E402
@@ -96,8 +96,8 @@ def test_vector_parity_across_50_samples():
         )
 
 
-def test_26d_http_train_serve_parity():
-    """A-09: Verifies 0 train/serve skew between MLDetector.predict_http and training 26-D extractor."""
+def test_27d_http_train_serve_parity():
+    """A-09: Verifies 0 train/serve skew between MLDetector.predict_http and training 27-D extractor."""
     http_samples = [
         {
             "path": "/api/v1/books",
@@ -132,7 +132,7 @@ def test_26d_http_train_serve_parity():
     ]
 
     detector = MLDetector(model_path="/nonexistent/model.ubj")
-    train_vecs = extract_batch_26_vectors(http_samples)
+    train_vecs = extract_batch_27_vectors(http_samples)
 
     for idx, sample in enumerate(http_samples):
         _, serve_vec = detector.predict_http(
@@ -145,10 +145,10 @@ def test_26d_http_train_serve_parity():
             train_vecs[idx],
             rtol=1e-5,
             atol=1e-5,
-            err_msg=f"26-D HTTP train/serve skew on sample #{idx}: {sample!r}",
+            err_msg=f"27-D HTTP train/serve skew on sample #{idx}: {sample!r}",
         )
 
-    # Confirm double-encoding and inline comments survive into raw 26-D serve features
+    # Confirm double-encoding and inline comments survive into raw 27-D serve features
     _, vec_double = detector.predict_http(
         path="/api/v1/books",
         query_params="q=%2527%2520OR%25201%253D1--",

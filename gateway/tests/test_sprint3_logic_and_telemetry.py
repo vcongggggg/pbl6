@@ -485,7 +485,7 @@ def test_sci_002_real_current_rps_telemetry(client: TestClient):
 @respx.mock
 def test_benign_rest_post_json_not_blocked_in_active_mode(client: TestClient):
     """Benign REST POST JSON must return HTTP 200 (not 403) and ML score < 30.0 in ACTIVE_BLOCKING."""
-    from app.security.ml_detector import MLDetector, extract_26_from_http
+    from app.security.ml_detector import MLDetector, extract_27_from_http
 
     get_rate_limiter().reset()
     prev_mode = _set_db_waf_mode("ACTIVE_BLOCKING")
@@ -496,9 +496,9 @@ def test_benign_rest_post_json_not_blocked_in_active_mode(client: TestClient):
         raw_json_bytes = b'{"book_id": 1, "author": "Alice", "comment": "Great book"}'
         raw_json_str = raw_json_bytes.decode("utf-8")
 
-        # Verify zero bytes -> b'...' corruption in 26-D feature extraction
-        fv_bytes = extract_26_from_http("/api/v1/vulnerable/reviews/", None, raw_json_bytes)
-        fv_str = extract_26_from_http("/api/v1/vulnerable/reviews/", None, raw_json_str)
+        # Verify zero bytes -> b'...' corruption in 27-D feature extraction
+        fv_bytes = extract_27_from_http("/api/v1/vulnerable/reviews/", None, raw_json_bytes)
+        fv_str = extract_27_from_http("/api/v1/vulnerable/reviews/", None, raw_json_str)
         assert fv_bytes.tolist() == fv_str.tolist()
         assert fv_bytes[2] == 0.0  # count_single_quote must be 0.0 (no b'...' wrapper)
 

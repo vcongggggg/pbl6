@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -35,7 +36,7 @@ from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
 from app.security.ml_detector import MLDetector  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 OUTPUT_JSON = ROOT_DIR / "docs" / "reports" / "fp_recall_tradeoff_v32.json"
 
@@ -119,10 +120,10 @@ def precompute_scores(datasets: dict[str, pd.DataFrame]):
             if bola_res.is_bola:
                 rule_score = max(rule_score, 92.0)
 
-            vec26 = extract_26_from_http(path=path, query_params=query, body=body).tolist()
+            vec27 = extract_27_from_http(path=path, query_params=query, body=body).tolist()
             payload = f"{path} {query or ''} {body or ''}".strip()
-            ml_res = ml_detector.predict(payload, feature_vector=vec26)
-            anom_res = anomaly_detector.predict(payload, feature_vector=vec26)
+            ml_res = ml_detector.predict(payload, feature_vector=vec27)
+            anom_res = anomaly_detector.predict(payload, feature_vector=vec27)
 
             rb = risk_engine.calculate_weighted_score(
                 rule_score=rule_score,
@@ -251,11 +252,18 @@ def run_tradeoff_sweep():
     final_payload = {
         "metadata": {
             "task_id": "pbl6-v3-2-phase-d-001 / D2",
-            "evaluated_at": "2026-11-24T19:15:00+0700",
+            "evaluated_at": datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"),
             "total_benign_samples": total_benign,
             "total_csic_attacks": total_csic_attack,
             "csic_group_a_payload_attacks": csic_group_a_total,
             "total_b1000_attacks": total_b1000_attack,
+            "measurement_note": (
+                "Sweep harness counts a block as is_blocked only, uses raw (non-canonical) payloads + a fake BOLA IP, "
+                "and its Baseline-80 config runs with dual-ai OFF. Its chosen-point CSIC totals therefore differ BY DESIGN "
+                "from the CSIC 2010 benchmark Op tier in csic2010_benchmark_results.json, which counts is_blocked OR "
+                "is_rate_limited with DecisionEngine defaults (dual-ai ON) on canonical HTTP payloads. Do NOT compare the "
+                "two files' CSIC totals / Group A recall cross-wise; B1000 recall and operational FP agree across both harnesses."
+            ),
         },
         "chosen_operating_point": {
             "config_name": chosen["config_name"],

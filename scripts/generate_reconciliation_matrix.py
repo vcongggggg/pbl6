@@ -344,7 +344,7 @@ def main(argv: list[str] | None = None) -> None:
             "E2 Zero-Leakage Augmented Train Rows Added",
             "phase_e_augmentation_manifest.json",
             "added_total_rows",
-            f"+{aug['added_total_rows']} ({aug['added_by_source']['phase_e_e2a_sandbox']} E2a + {aug['added_by_source']['phase_e_e3_group_a_synth']} E3)",
+            f"+{aug['added_total_rows']} ({aug['added_by_source']['phase_e_e2a_sandbox']} E2a + {aug['added_by_source']['phase_e_e3_group_a_synth']} E3 + {aug['added_by_source']['phase_e_e4_ssrf_raw']} E4)",
             f"{aug['added_total_rows']}",
             [("DOCX", docx_txt), ("PPTX", pptx_txt)],
         ),

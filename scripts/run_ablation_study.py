@@ -1,14 +1,14 @@
 """Ablation Study Benchmark Runner (Master Plan B3 — Blue Team v2.0).
 
 Quantitatively measures and compares the individual and combined effectiveness
-of the 4 defense configurations using the unified 26-D feature pipeline
+of the 4 defense configurations using the unified 27-D feature pipeline
 (Zero Training-Serving Skew) and Zero-Pickle Blue Team v2.0 artifacts:
 1. Rules Only (Deterministic Signature Engine — 26 hardened OWASP rules)
 2. ML Only (Champion Cost-Sensitive Regularized XGBoost v2.0 — xgb_v2.ubj)
 3. Anomaly Only (Calibrated Isolation Forest v2.0 — iforest_v2.npz)
 4. Hybrid Defense (Rule 40% + XGBoost v2.0 35% + IForest v2.0 25% + Override)
 
-Latency is measured independently per mode (single-pass 26-D feature extraction
+Latency is measured independently per mode (single-pass 27-D feature extraction
 shared across XGBoost v2.0 and IForest v2.0 inside Hybrid mode, identical to
 gateway/app/api/proxy.py production execution).
 """
@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT_DIR / "ml-engine"))
 from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.decision import DecisionEngine  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_27_from_http  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -88,7 +88,7 @@ def run_ablation_benchmark() -> dict[str, Any]:
     decision_engine = DecisionEngine()
 
     assert ml_detector.ml_available, "XGBoost v2.0 model failed to load!"
-    warm_vec = extract_26_from_http(path="/api/v1/books", query_params="q=test", body=None).tolist()
+    warm_vec = extract_27_from_http(path="/api/v1/books", query_params="q=test", body=None).tolist()
     assert anomaly_detector.predict("/api/v1/books q=test", feature_vector=warm_vec).model_loaded, (
         "Isolation Forest v2.0 model failed to load!"
     )
@@ -102,7 +102,7 @@ def run_ablation_benchmark() -> dict[str, Any]:
     modes = ["rules_only", "ml_only", "anomaly_only", "hybrid"]
     display_names = {
         "rules_only": f"1. Rules Only ({n_rules} Hardened OWASP Signatures)",
-        "ml_only": "2. ML Only (XGBoost v2.0 — 26-D UBJSON)",
+        "ml_only": "2. ML Only (XGBoost v2.0 — 27-D UBJSON)",
         "anomaly_only": "3. Anomaly Only (Calibrated IForest v2.0 — NPZ)",
         "hybrid": f"4. Hybrid Defense v3.3 ({n_rules} Rules + XGBoost v2 + IForest v2 + Dual-AI)",
     }
@@ -132,14 +132,14 @@ def run_ablation_benchmark() -> dict[str, Any]:
             "rule_engine": f"{n_rules} Hardened OWASP Signatures (including SQLI-006/007 & CMD-006)",
             "ml_model": getattr(ml_detector, "model_name", "XGBoost v2.0"),
             "anomaly_model": "Calibrated Isolation Forest v2.0 (with bare-root '/' special_char_ratio guard)",
-            "feature_dim": 26,
+            "feature_dim": 27,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "device": "Machine 1 (Blue Team Host)",
             "methodology_note": (
                 f"Blue Team v3.3 URL-normalized per-parameter max-pooling (normalize_http_for_ml + MLDetector.predict_http) "
-                f"with unified 26-D feature extraction (extract_26_from_http) shared once per request in Hybrid mode with {n_rules} hardened rules; "
+                f"with unified 27-D feature extraction (extract_27_from_http) shared once per request in Hybrid mode with {n_rules} hardened rules; "
                 "each mode measures ONLY its active detector(s) single-pass latency (never summed across separate modes). "
-                "Blocking decision follows DecisionEngine ACTIVE_BLOCKING (>=80 block, Rule>=85/ML>=90 override, or Dual-AI Consensus). "
+                f"Blocking decision follows DecisionEngine ACTIVE_BLOCKING (>=80 block, Rule>=85/ML>={DecisionEngine.DEFAULT_CRITICAL_ML_THRESHOLD:g} override, or Dual-AI Consensus). "
                 "Anomaly Only also reports detection @60.0."
             ),
             "history_snapshot": None,
@@ -192,7 +192,7 @@ def run_ablation_benchmark() -> dict[str, Any]:
                 decision = decision_engine.evaluate(risk_breakdown=breakdown, waf_mode="ACTIVE_BLOCKING")
 
             elif mode == "ml_only":
-                ml_res, _vec_26 = ml_detector.predict_http(path=path, query_params=query, body=body_val)
+                ml_res, _vec_27 = ml_detector.predict_http(path=path, query_params=query, body=body_val)
                 ml_score = ml_res.risk_score if ml_res.model_loaded else None
                 breakdown = risk_engine.calculate_weighted_score(
                     rule_score=0.0,
@@ -203,8 +203,8 @@ def run_ablation_benchmark() -> dict[str, Any]:
                 decision = decision_engine.evaluate(risk_breakdown=breakdown, waf_mode="ACTIVE_BLOCKING")
 
             elif mode == "anomaly_only":
-                vec_26 = extract_26_from_http(path=path, query_params=query, body=body_val).tolist()
-                anom_res = anomaly_detector.predict(payload, feature_vector=vec_26)
+                vec_27 = extract_27_from_http(path=path, query_params=query, body=body_val).tolist()
+                anom_res = anomaly_detector.predict(payload, feature_vector=vec_27)
                 anom_score = anom_res.anomaly_score if anom_res.model_loaded else 0.0
                 anom_y_pred_60.append(1 if anom_score >= 60.0 else 0)
                 breakdown = risk_engine.calculate_weighted_score(
@@ -215,7 +215,7 @@ def run_ablation_benchmark() -> dict[str, Any]:
                 )
                 decision = decision_engine.evaluate(risk_breakdown=breakdown, waf_mode="ACTIVE_BLOCKING")
 
-            else:  # hybrid (mirrors gateway/app/api/proxy.py single-pass 26-D pipeline)
+            else:  # hybrid (mirrors gateway/app/api/proxy.py single-pass 27-D pipeline)
                 det = rule_engine.inspect_request(
                     path=path,
                     query_params=query,
@@ -223,9 +223,9 @@ def run_ablation_benchmark() -> dict[str, Any]:
                     body_bytes=body_bytes,
                 )
                 rule_score = det.rule_risk_score if det else 0.0
-                ml_res, vec_26 = ml_detector.predict_http(path=path, query_params=query, body=body_val)
+                ml_res, vec_27 = ml_detector.predict_http(path=path, query_params=query, body=body_val)
                 ml_score = ml_res.risk_score if ml_res.model_loaded else None
-                anom_res = anomaly_detector.predict(payload, feature_vector=vec_26)
+                anom_res = anomaly_detector.predict(payload, feature_vector=vec_27)
                 anom_score = anom_res.anomaly_score if anom_res.model_loaded else None
 
                 breakdown = risk_engine.calculate_weighted_score(
@@ -305,8 +305,8 @@ def generate_markdown_report(data: dict[str, Any]) -> None:
 > **Người thực hiện:** Nguyễn Văn Công (`vcongggggg` — Tech Lead / Blue Team)
 > **Thời gian đo kiểm:** {meta['timestamp']}
 > **Tập dữ liệu:** `{meta['dataset']}` ({meta['total_samples']} mẫu độc lập: {meta['benign_samples']} Benign, {meta['attack_samples']} Attacks — `0` mẫu trùng với tập train `defense_v2`)
-> **Mô hình thực thi:** `{meta['ml_model']}` (`xgb_v2.ubj`, 26-D) + `{meta['anomaly_model']}` (`iforest_v2.npz`, Zero-Pickle) + Rule Engine ({n_rules_md} hardened signatures, bao gồm `SQLI-006`)
-> **Phương pháp đo Latency:** Cô lập thời gian thực thi single-pass của từng cấu hình; trong chế độ Hybrid, vector 26-D (`extract_26_from_http`) chỉ trích xuất **1 lần duy nhất** dùng chung cho cả XGBoost v2.0 và Isolation Forest v2.0 giống hệt production (`gateway/app/api/proxy.py`).
+> **Mô hình thực thi:** `{meta['ml_model']}` (`xgb_v2.ubj`, 27-D) + `{meta['anomaly_model']}` (`iforest_v2.npz`, Zero-Pickle) + Rule Engine ({n_rules_md} hardened signatures, bao gồm `SQLI-006`)
+> **Phương pháp đo Latency:** Cô lập thời gian thực thi single-pass của từng cấu hình; trong chế độ Hybrid, vector 27-D (`extract_27_from_http`) chỉ trích xuất **1 lần duy nhất** dùng chung cho cả XGBoost v2.0 và Isolation Forest v2.0 giống hệt production (`gateway/app/api/proxy.py`).
 
 ---
 
@@ -324,9 +324,9 @@ def generate_markdown_report(data: dict[str, Any]) -> None:
 
 ## 2. Phân Tích Trade-Off Hiệu Năng & Độ Trễ (Hybrid Defense v3.2 so với Blue Team v1.0)
 
-1. **Bước nhảy vọt về tốc độ nhờ chuyển sang Zero-Pickle (`xgb_v2.ubj` + `iforest_v2.npz`) & Single-Pass 26-D:**
+1. **Bước nhảy vọt về tốc độ nhờ chuyển sang Zero-Pickle (`xgb_v2.ubj` + `iforest_v2.npz`) & Single-Pass 27-D:**
    - Ở **Blue Team v1.0** (`rf_model.joblib` + `iforest_model.joblib`), chế độ Hybrid tiêu tốn **16.10 ms/req** (vượt ngưỡng inline SLA 10 ms), trong đó `Anomaly Only` mất 9.49 ms và chỉ đạt Recall 5.88%.
-   - Ở **Hybrid Defense v3.2** ({n_rules_md} Hardened Rules + **XGBoost v2.0 UBJSON** + **Isolation Forest v2.0 NumPy NPZ** kết hợp trích xuất 26-D một lần duy nhất):
+   - Ở **Hybrid Defense v3.2** ({n_rules_md} Hardened Rules + **XGBoost v2.0 UBJSON** + **Isolation Forest v2.0 NumPy NPZ** kết hợp trích xuất 27-D một lần duy nhất):
      - **Rules Only:** `{rl['avg_latency_ms']:.3f} ms/req` (P95 `{rl['p95_latency_ms']:.3f} ms`).
      - **ML Only (XGBoost v2.0):** `{ml['avg_latency_ms']:.3f} ms/req` (P95 `{ml['p95_latency_ms']:.3f} ms`).
      - **Anomaly Only (IForest v2.0 NPZ):** `{an['avg_latency_ms']:.3f} ms/req` (tăng tốc vượt trội so với 9.49 ms của v1.0; tại ngưỡng cảnh báo `>= 60.0` đạt Recall **`{anom60['recall_pct']:.2f}%`** với FPR chỉ **`{anom60['fpr_pct']:.2f}%`**).

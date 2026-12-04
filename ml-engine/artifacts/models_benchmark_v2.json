@@ -1,42 +1,42 @@
 {
   "LogisticRegression": {
-    "accuracy": 0.9586,
-    "precision_macro": 0.9362,
-    "recall_macro": 0.9383,
-    "f1_macro": 0.9365,
-    "fit_time_s": 2.21,
-    "latency_ms_per_req": 0.0002
+    "accuracy": 0.9563,
+    "precision_macro": 0.9247,
+    "recall_macro": 0.8916,
+    "f1_macro": 0.9045,
+    "fit_time_s": 3.45,
+    "latency_ms_per_req": 0.0004
   },
   "DecisionTree": {
-    "accuracy": 0.9834,
-    "precision_macro": 0.9729,
-    "recall_macro": 0.9755,
-    "f1_macro": 0.9742,
-    "fit_time_s": 0.19,
+    "accuracy": 0.9795,
+    "precision_macro": 0.9592,
+    "recall_macro": 0.9621,
+    "f1_macro": 0.96,
+    "fit_time_s": 0.25,
     "latency_ms_per_req": 0.0001
   },
   "RandomForest": {
-    "accuracy": 0.9906,
-    "precision_macro": 0.9893,
-    "recall_macro": 0.9877,
-    "f1_macro": 0.9885,
-    "fit_time_s": 0.74,
-    "latency_ms_per_req": 0.0053
+    "accuracy": 0.9927,
+    "precision_macro": 0.9929,
+    "recall_macro": 0.9859,
+    "f1_macro": 0.9894,
+    "fit_time_s": 1.46,
+    "latency_ms_per_req": 0.0066
   },
   "XGBoost": {
-    "accuracy": 0.9909,
-    "precision_macro": 0.9869,
-    "recall_macro": 0.9874,
-    "f1_macro": 0.9871,
-    "fit_time_s": 2.08,
-    "latency_ms_per_req": 0.0025
+    "accuracy": 0.993,
+    "precision_macro": 0.9907,
+    "recall_macro": 0.9848,
+    "f1_macro": 0.9876,
+    "fit_time_s": 3.51,
+    "latency_ms_per_req": 0.0042
   },
   "LightGBM": {
-    "accuracy": 0.9919,
-    "precision_macro": 0.9882,
-    "recall_macro": 0.9898,
-    "f1_macro": 0.989,
-    "fit_time_s": 0.89,
-    "latency_ms_per_req": 0.0078
+    "accuracy": 0.9936,
+    "precision_macro": 0.9893,
+    "recall_macro": 0.9863,
+    "f1_macro": 0.9878,
+    "fit_time_s": 1.61,
+    "latency_ms_per_req": 0.0144
   }
 }

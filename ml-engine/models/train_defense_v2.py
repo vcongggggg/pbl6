@@ -2,7 +2,10 @@
 
 Conforms to:
 - Task: pbl6-blueteam-v2-sprint2-ml-v2
-- 26-Dimensional Unified Canonical Feature Extraction (f1-f26)
+- 27-Dimensional Unified Canonical Feature Extraction (f1-f27)
+- 6 Classes: BENIGN, COMMAND_INJECTION, PATH_TRAVERSAL, SQL_INJECTION, XSS, SSRF
+  (SSRF added as 6th class for Finding #1, main @ 9f0cacb — SSRF payloads were
+  previously trained as BENIGN)
 - 5-Model Benchmark: LogisticRegression, DecisionTree, RandomForest, XGBoost, LightGBM
 - Champion Cost-Sensitive Regularized XGBoost exported to UBJSON (Zero Pickle Vulnerability)
 - RobustScaler + IsolationForest v2 with Empirical Percentile Calibration
@@ -45,7 +48,7 @@ if str(ML_ENGINE_DIR) not in sys.path:
 
 from features.extractor import (  # noqa: E402
     CANONICAL_FEATURE_NAMES_V2,
-    extract_batch_26_vectors,
+    extract_batch_27_vectors,
 )
 
 logging.basicConfig(
@@ -55,12 +58,33 @@ logging.basicConfig(
 )
 logger = logging.getLogger("waf.ml_engine.train_defense_v2")
 
+# Canonical 6-class taxonomy (alphabetical; SSRF appended LAST so the
+# existing indices 0-4 never shift).
+# Finding #1 (main @ 9f0cacb): SSRF payloads were trained as BENIGN because
+# the HF prep mapped label 3 to SSRF_BENIGN_CONTEXT and the build script
+# folded that into BENIGN. SSRF is now its own class (id 5) end to end:
+# fetch_and_prepare_hf_dataset.py (3 -> (5, "SSRF")) ->
+# build_defense_dataset_v2.py (CANONICAL_CLASS_MAP/LABEL_TO_INT) -> here.
+# NOTE on features: the 27-D extractor adds ssrf_regex_matches (f27), the
+# total match count of the SSRF-001..004 rule patterns (dangerous schemes,
+# IMDS hosts, loopback/RFC1918 URLs, obfuscated-IP URLs) mirrored from
+# gateway/app/security/rules/ssrf.py, computed on the canonical payload /
+# query / body URL text WITHOUT header tokens. It gives the 6th class a
+# direct raw-SSRF signal the 26 generic features could not see (a raw
+# "http://169.254.169.254/..." previously scored BENIGN because the model
+# had learned encoding_layer_depth, not SSRF). The rule layer
+# (SSRF-001..004 in gateway/app/security/rules/ssrf.py) remains the
+# primary runtime control for obfuscated / complex SSRF forms the regex
+# feature cannot see (multi-layer encoding, nested JSON, non-literal IPs);
+# this feature exists so raw SSRF rows are no longer learned as BENIGN
+# and the IsolationForest "normal" set stays clean.
 CANONICAL_CLASSES = [
     "BENIGN",
     "COMMAND_INJECTION",
     "PATH_TRAVERSAL",
     "SQL_INJECTION",
     "XSS",
+    "SSRF",
 ]
 CLASS_TO_INT = {name: idx for idx, name in enumerate(CANONICAL_CLASSES)}
 
@@ -75,11 +99,11 @@ def compute_file_sha256(path: Path) -> str:
 
 
 def extract_features_and_labels(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Extracts 26-D feature matrix X and integer class labels y."""
-    logger.info(f"Extracting 26-D features for {len(df)} samples...")
+    """Extracts 27-D feature matrix X and integer class labels y."""
+    logger.info(f"Extracting 27-D features for {len(df)} samples...")
     t0 = time.perf_counter()
     records = df.to_dict(orient="records")
-    X = extract_batch_26_vectors(records)
+    X = extract_batch_27_vectors(records)
     elapsed = time.perf_counter() - t0
     logger.info(f"Feature extraction completed in {elapsed:.2f}s ({len(df)/max(1e-5, elapsed):.1f} req/s). Shape: {X.shape}")
 
@@ -99,7 +123,7 @@ def benchmark_candidate_models(
     # images where lightgbm is not installed.
     import lightgbm as lgb
 
-    logger.info(">>> Benchmarking 5 Candidate Classifiers on 26-D Canonical Features <<<")
+    logger.info(">>> Benchmarking 5 Candidate Classifiers on 27-D Canonical Features <<<")
     candidates: dict[str, Any] = {
         "LogisticRegression": LogisticRegression(max_iter=300, random_state=42),
         "DecisionTree": DecisionTreeClassifier(max_depth=12, random_state=42),
@@ -226,7 +250,7 @@ def train_champion_xgboost(
         "model_file": "xgb_v2.ubj",
         "model_version": "2.0.0",
         "sha256_hash": model_sha256,
-        "feature_count": 26,
+        "feature_count": 27,
         "feature_names": CANONICAL_FEATURE_NAMES_V2,
         "classes": CANONICAL_CLASSES,
         "class_mapping": CLASS_TO_INT,
@@ -274,8 +298,18 @@ def train_calibrated_isolation_forest_v2(
     scaler = RobustScaler()
     X_scaled_train = scaler.fit_transform(X_train_benign)
 
+    # Decision #4 (fix2, iforest tune): n_estimators 100 -> 300.
+    # Rationale (see REPORT.md in the fix2 iforest work dir): at the @60
+    # operating point recall is 393/800 (need 400) with 1 non-bare-root FP
+    # (need 0). No threshold / contamination change can fix both at once --
+    # the calibrated risk is a monotone function of the raw score (cutoff
+    # moves trade recall against FP), and contamination only shifts the
+    # offset_, which the percentile calibration cancels out. So the only
+    # lever is a ranking change. More trees cannot worsen the infinite-tree
+    # ranking; it only shrinks Monte-Carlo noise (SE x~0.58) around it.
+    # max_samples / contamination / random_state deliberately unchanged.
     iforest = IsolationForest(
-        n_estimators=100,
+        n_estimators=300,
         max_samples=512,
         contamination=0.04,
         random_state=42,
@@ -318,7 +352,7 @@ def train_calibrated_isolation_forest_v2(
     bench_eval: dict[str, Any] = {}
     if bench_path.exists():
         df_bench = pd.read_csv(bench_path)
-        X_bench = extract_batch_26_vectors(df_bench.to_dict(orient="records"))
+        X_bench = extract_batch_27_vectors(df_bench.to_dict(orient="records"))
         y_bench_is_attack = df_bench["label"].to_numpy() != 0
 
         X_bench_scaled = scaler.transform(X_bench)
@@ -420,10 +454,10 @@ def train_calibrated_isolation_forest_v2(
         "model_file": "iforest_v2.npz",
         "model_version": "2.0.0",
         "sha256_hash": npz_sha256,
-        "feature_count": 26,
+        "feature_count": 27,
         "feature_names": CANONICAL_FEATURE_NAMES_V2,
         "hyperparameters": {
-            "n_estimators": 100,
+            "n_estimators": 300,
             "max_samples": 512,
             "contamination": 0.04,
             "random_state": 42,

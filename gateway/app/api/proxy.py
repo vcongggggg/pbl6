@@ -32,7 +32,7 @@ from app.security.anomaly import AnomalyDetector, get_anomaly_detector
 from app.security.bola_detector import BOLADetector
 from app.security.decision import DecisionEngine, PolicyAction
 from app.security.engine import RuleEngine
-from app.security.ml_detector import MLDetector, extract_26_from_http
+from app.security.ml_detector import MLDetector, extract_27_from_http
 from app.security.models import AttackType, DetectionResult
 from app.security.protocol_detector import (
     ApiProtocol,
@@ -204,7 +204,7 @@ def _run_security_inspection(
                 None,
             )
 
-    # 4. Single-pass 26-D feature extraction shared across ML and Anomaly detectors (SCI-PBL6-001)
+    # 4. Single-pass 27-D feature extraction shared across ML and Anomaly detectors (SCI-PBL6-001)
     try:
         raw_decoded = body_bytes.decode("utf-8", errors="replace") if body_bytes else None
         if api_protocol == ApiProtocol.SOAP_XML and not extracted_api.is_protocol_anomaly:
@@ -220,7 +220,7 @@ def _run_security_inspection(
     except Exception:
         ml_body = None
 
-    feature_vector_26: list[float] | None = None
+    feature_vector_27: list[float] | None = None
     if settings.ml_enabled:
         used_predict_http = False
         if callable(getattr(ml_detector, "predict_http", None)):
@@ -231,21 +231,21 @@ def _run_security_inspection(
                     body=ml_body,
                 )
                 if isinstance(ml_out, tuple) and len(ml_out) == 2:
-                    ml_result, feature_vector_26 = ml_out
+                    ml_result, feature_vector_27 = ml_out
                     used_predict_http = True
             except (TypeError, ValueError):
                 used_predict_http = False
 
         if not used_predict_http:
             try:
-                feature_vector_26 = extract_26_from_http(
+                feature_vector_27 = extract_27_from_http(
                     path=path_norm,
                     query_params=query_str,
                     body=ml_body,
                 ).tolist()
             except Exception:
-                feature_vector_26 = None
-            ml_result = ml_detector.predict(payload_content, feature_vector=feature_vector_26)
+                feature_vector_27 = None
+            ml_result = ml_detector.predict(payload_content, feature_vector=feature_vector_27)
 
         ml_is_available = bool(ml_result.model_loaded and ml_detector.ml_available)
         ml_score = ml_result.risk_score if ml_is_available else None
@@ -255,16 +255,16 @@ def _run_security_inspection(
         ml_score = None
         if settings.anomaly_enabled:
             try:
-                feature_vector_26 = extract_26_from_http(
+                feature_vector_27 = extract_27_from_http(
                     path=path_norm,
                     query_params=query_str,
                     body=ml_body,
                 ).tolist()
             except Exception:
-                feature_vector_26 = None
+                feature_vector_27 = None
 
     if settings.anomaly_enabled:
-        anomaly_result = anomaly_detector.predict(payload_content, feature_vector=feature_vector_26)
+        anomaly_result = anomaly_detector.predict(payload_content, feature_vector=feature_vector_27)
         anomaly_score = anomaly_result.anomaly_score if anomaly_result.model_loaded else None
     else:
         anomaly_result = None

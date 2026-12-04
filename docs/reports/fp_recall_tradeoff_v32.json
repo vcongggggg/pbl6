@@ -1,11 +1,12 @@
 {
   "metadata": {
     "task_id": "pbl6-v3-2-phase-d-001 / D2",
-    "evaluated_at": "2026-11-24T19:15:00+0700",
+    "evaluated_at": "2026-12-04T14:40:54+0700",
     "total_benign_samples": 1715,
     "total_csic_attacks": 1500,
-    "csic_group_a_payload_attacks": 196,
-    "total_b1000_attacks": 800
+    "csic_group_a_payload_attacks": 221,
+    "total_b1000_attacks": 800,
+    "measurement_note": "Sweep harness counts a block as is_blocked only, uses raw (non-canonical) payloads + a fake BOLA IP, and its Baseline-80 config runs with dual-ai OFF. Its chosen-point CSIC totals therefore differ BY DESIGN from the CSIC 2010 benchmark Op tier in csic2010_benchmark_results.json, which counts is_blocked OR is_rate_limited with DecisionEngine defaults (dual-ai ON) on canonical HTTP payloads. Do NOT compare the two files' CSIC totals / Group A recall cross-wise; B1000 recall and operational FP agree across both harnesses."
   },
   "chosen_operating_point": {
     "config_name": "V3.2 Dual-AI Standard (T=80, ML>=75, Anom>=70)",
@@ -15,10 +16,10 @@
     "dual_ai_anomaly_threshold": 70.0,
     "fp_operational_count": 0,
     "fp_operational_pct": 0.0,
-    "csic_total_recall_pct": 12.6,
-    "csic_group_a_recall_pct": 85.71,
-    "b1000_recall_pct": 97.75,
-    "decision_rationale": "Maintains strict zero operational false positives (0.000%, 0/1715) across all three benign corpora while achieving 85.71% (168/196) block recall on CSIC Group A True Payload Attacks, 12.60% (189/1500) block recall on CSIC total, and 97.75% (782/800) on B1000. On standard CSIC 2010 and B1000 corpora, Dual-AI Consensus yields identical block metrics to Baseline-80 (168/196, 782/800) with 0 false positive regressions, serving as an architectural safeguard against score dilution on evasive vectors."
+    "csic_total_recall_pct": 16.67,
+    "csic_group_a_recall_pct": 99.55,
+    "b1000_recall_pct": 98.12,
+    "decision_rationale": "Maintains strict zero operational false positives (0.000%, 0/1715) across all three benign corpora while achieving 99.55% (220/221) block recall on CSIC Group A True Payload Attacks, 16.67% (250/1500) block recall on CSIC total, and 98.12% (785/800) on B1000. On standard CSIC 2010 and B1000 corpora, Dual-AI Consensus yields identical block metrics to Baseline-80 (220/221, 785/800) with 0 false positive regressions, serving as an architectural safeguard against score dilution on evasive vectors."
   },
   "tradeoff_curve": [
     {
@@ -31,14 +32,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 189,
-      "csic_total_recall_pct": 12.6,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Strict-85 (No Dual-AI)",
@@ -50,14 +51,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 189,
-      "csic_total_recall_pct": 12.6,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Baseline-80 (No Dual-AI)",
@@ -69,14 +70,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 189,
-      "csic_total_recall_pct": 12.6,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Standard-75 (No Dual-AI)",
@@ -88,14 +89,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 192,
-      "csic_total_recall_pct": 12.8,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 171,
-      "csic_group_a_recall_pct": 87.24,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Permissive-70 (No Dual-AI)",
@@ -107,14 +108,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 196,
-      "csic_total_recall_pct": 13.07,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 175,
-      "csic_group_a_recall_pct": 89.29,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Permissive-65 (No Dual-AI)",
@@ -126,14 +127,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 198,
-      "csic_total_recall_pct": 13.2,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 177,
-      "csic_group_a_recall_pct": 90.31,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Permissive-60 (No Dual-AI)",
@@ -145,14 +146,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 198,
-      "csic_total_recall_pct": 13.2,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 177,
-      "csic_group_a_recall_pct": 90.31,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Aggressive-55 (No Dual-AI)",
@@ -164,14 +165,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 198,
-      "csic_total_recall_pct": 13.2,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 177,
-      "csic_group_a_recall_pct": 90.31,
+      "csic_total_blocked": 248,
+      "csic_total_recall_pct": 16.53,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "Aggressive-50 (No Dual-AI)",
@@ -183,14 +184,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 199,
-      "csic_total_recall_pct": 13.27,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 178,
-      "csic_group_a_recall_pct": 90.82,
+      "csic_total_blocked": 249,
+      "csic_total_recall_pct": 16.6,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "V3.2 Dual-AI Standard (T=80, ML>=75, Anom>=70)",
@@ -202,14 +203,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 189,
-      "csic_total_recall_pct": 12.6,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 250,
+      "csic_total_recall_pct": 16.67,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "V3.2 Dual-AI Moderate (T=80, ML>=70, Anom>=65)",
@@ -221,14 +222,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 190,
-      "csic_total_recall_pct": 12.67,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 252,
+      "csic_total_recall_pct": 16.8,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     },
     {
       "config_name": "V3.2 Dual-AI Conservative (T=80, ML>=80, Anom>=70)",
@@ -240,14 +241,14 @@
       "fp_operational_count": 0,
       "fp_operational_pct": 0.0,
       "csic_total_attacks": 1500,
-      "csic_total_blocked": 189,
-      "csic_total_recall_pct": 12.6,
-      "csic_group_a_total": 196,
-      "csic_group_a_blocked": 168,
-      "csic_group_a_recall_pct": 85.71,
+      "csic_total_blocked": 250,
+      "csic_total_recall_pct": 16.67,
+      "csic_group_a_total": 221,
+      "csic_group_a_blocked": 220,
+      "csic_group_a_recall_pct": 99.55,
       "b1000_total_attacks": 800,
-      "b1000_total_blocked": 782,
-      "b1000_recall_pct": 97.75
+      "b1000_total_blocked": 785,
+      "b1000_recall_pct": 98.12
     }
   ]
 }

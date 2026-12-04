@@ -42,7 +42,7 @@ from app.security.anomaly import AnomalyDetector  # noqa: E402
 from app.security.bola_detector import BOLADetector  # noqa: E402
 from app.security.decision import DecisionEngine, PolicyAction  # noqa: E402
 from app.security.engine import RuleEngine  # noqa: E402
-from app.security.ml_detector import MLDetector, extract_26_from_http  # noqa: E402
+from app.security.ml_detector import MLDetector, extract_27_from_http  # noqa: E402
 from app.security.risk_engine import RiskEngine  # noqa: E402
 from app.security.rules import get_all_rules  # noqa: E402
 from app.security.schema_validator import SchemaValidator  # noqa: E402
@@ -220,8 +220,8 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
                 rule_fp_counter[m.rule_id] += 1
 
             payload = f"{path} {query or ''} {body or ''}".strip()
-            ml_res, vec26 = ml_detector.predict_http(path=path, query_params=query, body=body)
-            anom_res = anomaly_detector.predict(payload, feature_vector=vec26)
+            ml_res, vec27 = ml_detector.predict_http(path=path, query_params=query, body=body)
+            anom_res = anomaly_detector.predict(payload, feature_vector=vec27)
 
             rb = risk_engine.calculate_weighted_score(
                 rule_score=rule_score,
@@ -435,7 +435,7 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
             p_a = "/" + p_a
         q_a = str(r_atk["query_params"]).strip() if pd.notna(r_atk.get("query_params")) and str(r_atk["query_params"]).strip() else None
         b_a = str(r_atk["body"]).strip() if pd.notna(r_atk.get("body")) and str(r_atk["body"]).strip() else None
-        v_a = extract_26_from_http(path=p_a, query_params=q_a, body=b_a).tolist()
+        v_a = extract_27_from_http(path=p_a, query_params=q_a, body=b_a).tolist()
         ar_a = anomaly_detector.predict(p_a, feature_vector=v_a)
         mr_a = ml_detector.predict(p_a, feature_vector=v_a)
         dr_a = rule_engine.inspect_request(p_a, q_a, {}, b_a.encode("utf-8", errors="replace") if b_a else None)
@@ -446,11 +446,72 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
         if dec_a.is_blocked:
             atk_tp_hyb += 1
 
+    c3_path = REPORTS_DIR / "fp_v3_tuning_c3.json"
+    existing_c3: dict[str, Any] = {}
+    if c3_path.exists():
+        try:
+            existing_c3 = json.loads(c3_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_c3 = {}
+    existing_rounds_by_id: dict[int, dict[str, Any]] = {
+        int(r["round"]): r for r in existing_c3.get("rounds", []) if isinstance(r, dict) and "round" in r
+    }
+
+    round_0 = existing_rounds_by_id.get(
+        0,
+        {
+            "round": 0,
+            "label": "Baseline (Phase A1.1 pre-tuning)",
+            "b1000_strict_schema_off_pct": 4.0,
+            "b1000_strict_schema_on_pct": 8.5,
+            "aggregate_strict_schema_off_pct": 0.466,
+            "aggregate_strict_schema_on_pct": 1.224,
+            "b1000_anomaly_recall_pct": 57.75,
+            "b1000_hybrid_recall_pct": 97.75,
+        },
+    )
+    # Preserve historical Round 1 telemetry if already recorded so later threshold rounds
+    # (e.g. ML 90 -> 93) do not retroactively overwrite Round 1's 98.38% B1000 recall.
+    round_1 = existing_rounds_by_id.get(
+        1,
+        {
+            "round": 1,
+            "label": "AnomalyDetector bare-root '/' degeneracy guard (special_char_ratio=1.0 on 1-byte '/')",
+            "b1000_strict_schema_off_pct": res_b1000["fp_strict_schema_off_pct"],
+            "aggregate_strict_schema_off_pct": out["aggregate_summary"]["fp_strict_schema_off_pct"],
+            "b1000_anomaly_recall_pct": round((atk_tp_anom / len(df_b1000_atk)) * 100.0, 2),
+            "b1000_hybrid_recall_pct": round((atk_tp_hyb / len(df_b1000_atk)) * 100.0, 2),
+        },
+    )
+    round_2 = {
+        "round": 2,
+        "label": "Sync BUILTIN_TARGET_SPEC with Bookie /openapi.json, /docs/, and /reviews/ fields (Route-Tiered Policy)",
+        "b1000_strict_schema_on_pct": res_b1000["fp_strict_schema_on_pct"],
+        "aggregate_strict_schema_on_pct": out["aggregate_summary"]["fp_strict_schema_on_pct"],
+        "api_evolving_client_strict_schema_on_pct": res_api["fp_strict_schema_on_pct"],
+        "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
+        "policy_conclusion": (
+            f"Strict FPR on B1000 dropped from 4.0% -> {res_b1000['fp_strict_schema_off_pct']:.1f}% (Schema OFF) "
+            f"and 8.5% -> {res_b1000['fp_strict_schema_on_pct']:.1f}% (Schema ON) with 0.00% Recall loss; "
+            f"under default route_tiered policy (SCHEMA_VALIDATION_ENABLED=True, SCHEMA_ENFORCEMENT_POLICY='{schema_validator.enforcement_policy}'), "
+            f"Operational FPR remains {res_api['fp_operational_pct']:.1f}% ({res_api['fp_operational_count']}/{res_api['benign_samples']}) "
+            f"while strict schema-on flags on the evolving REST corpus stand at {res_api['fp_strict_schema_on_pct']:.2f}% "
+            f"({res_api['fp_strict_schema_on_count']}/{res_api['benign_samples']}: missing required query param / sensitive additionalProperties lock; "
+            f"undocumented routes emit telemetry-only X-WAF-Schema-Notice without penalty)."
+        ),
+    }
+    later_rounds = [
+        existing_rounds_by_id[rid]
+        for rid in sorted(existing_rounds_by_id)
+        if rid >= 3
+    ]
+    all_rounds = [round_0, round_1, round_2, *later_rounds]
+
     c3_tuning = {
         "metadata": {
             "task_id": "pbl6-v3-4-phase-f-001 / C3 Controlled FP Tuning",
             "measured_at": out["metadata"]["measured_at"],
-            "tuning_rounds_executed": 2,
+            "tuning_rounds_executed": max(2, max(r["round"] for r in all_rounds)),
             "recall_preservation_verified": True,
             "schema_validation_enabled_default": True,
             "schema_enforcement_policy_default": schema_validator.enforcement_policy,
@@ -460,45 +521,9 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
             "last_pointer_update": now_iso,
         },
         "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
-        "rounds": [
-            {
-                "round": 0,
-                "label": "Baseline (Phase A1.1 pre-tuning)",
-                "b1000_strict_schema_off_pct": 4.0,
-                "b1000_strict_schema_on_pct": 8.5,
-                "aggregate_strict_schema_off_pct": 0.466,
-                "aggregate_strict_schema_on_pct": 1.224,
-                "b1000_anomaly_recall_pct": 57.75,
-                "b1000_hybrid_recall_pct": 97.75,
-            },
-            {
-                "round": 1,
-                "label": "AnomalyDetector bare-root '/' degeneracy guard (special_char_ratio=1.0 on 1-byte '/')",
-                "b1000_strict_schema_off_pct": res_b1000["fp_strict_schema_off_pct"],
-                "aggregate_strict_schema_off_pct": out["aggregate_summary"]["fp_strict_schema_off_pct"],
-                "b1000_anomaly_recall_pct": round((atk_tp_anom / len(df_b1000_atk)) * 100.0, 2),
-                "b1000_hybrid_recall_pct": round((atk_tp_hyb / len(df_b1000_atk)) * 100.0, 2),
-            },
-            {
-                "round": 2,
-                "label": "Sync BUILTIN_TARGET_SPEC with Bookie /openapi.json, /docs/, and /reviews/ fields (Route-Tiered Policy)",
-                "b1000_strict_schema_on_pct": res_b1000["fp_strict_schema_on_pct"],
-                "aggregate_strict_schema_on_pct": out["aggregate_summary"]["fp_strict_schema_on_pct"],
-                "api_evolving_client_strict_schema_on_pct": res_api["fp_strict_schema_on_pct"],
-                "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
-                "policy_conclusion": (
-                    f"Strict FPR on B1000 dropped from 4.0% -> {res_b1000['fp_strict_schema_off_pct']:.1f}% (Schema OFF) "
-                    f"and 8.5% -> {res_b1000['fp_strict_schema_on_pct']:.1f}% (Schema ON) with 0.00% Recall loss; "
-                    f"under default route_tiered policy (SCHEMA_VALIDATION_ENABLED=True, SCHEMA_ENFORCEMENT_POLICY='{schema_validator.enforcement_policy}'), "
-                    f"Operational FPR remains {res_api['fp_operational_pct']:.1f}% ({res_api['fp_operational_count']}/{res_api['benign_samples']}) "
-                    f"while strict schema-on flags on the evolving REST corpus stand at {res_api['fp_strict_schema_on_pct']:.2f}% "
-                    f"({res_api['fp_strict_schema_on_count']}/{res_api['benign_samples']}: missing required query param / sensitive additionalProperties lock; "
-                    f"undocumented routes emit telemetry-only X-WAF-Schema-Notice without penalty)."
-                ),
-            },
-        ],
+        "rounds": all_rounds,
     }
-    (REPORTS_DIR / "fp_v3_tuning_c3.json").write_text(json.dumps(c3_tuning, indent=2, ensure_ascii=False), encoding="utf-8")
+    c3_path.write_text(json.dumps(c3_tuning, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(out["aggregate_summary"], indent=2))
     print("  API Benign Schema OFF vs ON:", res_api["fp_strict_schema_off_pct"], "% vs", res_api["fp_strict_schema_on_pct"], "%")
     return out
@@ -656,7 +681,7 @@ def run_a1_2_http_e2e_latency() -> dict[str, Any]:
                 "transport": "Real TCP HTTP/1.1 Keep-Alive (httpx.Client -> uvicorn WAF Gateway :8055 -> uvicorn ASGI Upstream :5055)",
                 "waf_mode": (
                     f"ACTIVE_BLOCKING (Full v3.3: InputNormalizer + {n_active_rules} Rules + 5 OWASP API Guards "
-                    "+ Per-Param Max-Pooling XGBoost 26-D + IForest 26-D + Dual-AI Consensus + Route-Tiered Schema + Response DLP + Background SQLite WAL)"
+                    "+ Per-Param Max-Pooling XGBoost 27-D + IForest 27-D + Dual-AI Consensus + Route-Tiered Schema + Response DLP + Background SQLite WAL)"
                 ),
                 "wall_clock_seconds": round(wall_sec, 2),
                 "sequential_rps": round(len(e2e_latencies) / wall_sec, 1),

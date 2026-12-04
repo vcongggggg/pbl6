@@ -5,38 +5,42 @@
     "SQL_INJECTION",
     "XSS",
     "PATH_TRAVERSAL",
-    "COMMAND_INJECTION"
+    "COMMAND_INJECTION",
+    "SSRF"
   ],
-  "total_samples": 46187,
+  "total_samples": 49231,
   "splits": {
     "train": {
-      "size": 32330,
+      "size": 34897,
       "distribution": {
-        "BENIGN": 18199,
-        "PATH_TRAVERSAL": 5600,
-        "XSS": 5600,
-        "COMMAND_INJECTION": 1644,
-        "SQL_INJECTION": 1287
+        "BENIGN": 18610,
+        "XSS": 5724,
+        "PATH_TRAVERSAL": 5693,
+        "COMMAND_INJECTION": 1867,
+        "SQL_INJECTION": 1619,
+        "SSRF": 1384
       }
     },
     "val": {
-      "size": 6928,
+      "size": 7167,
       "distribution": {
         "BENIGN": 3900,
         "PATH_TRAVERSAL": 1200,
         "XSS": 1200,
         "COMMAND_INJECTION": 352,
-        "SQL_INJECTION": 276
+        "SQL_INJECTION": 276,
+        "SSRF": 239
       }
     },
     "test": {
-      "size": 6929,
+      "size": 7167,
       "distribution": {
-        "BENIGN": 3901,
-        "XSS": 1200,
+        "BENIGN": 3900,
         "PATH_TRAVERSAL": 1200,
+        "XSS": 1200,
         "COMMAND_INJECTION": 353,
-        "SQL_INJECTION": 275
+        "SQL_INJECTION": 276,
+        "SSRF": 238
       }
     }
   },

@@ -2,7 +2,7 @@
 
 Conforms to:
 - Task: pbl6-blueteam-v2-sprint2-fix1
-- SCI-PBL6-001: Zero data leakage, authoritative extract_26_from_http
+- SCI-PBL6-001: Zero data leakage, authoritative extract_27_from_http
 - Reports both Standalone XGBoost v2 and Hybrid Defense-in-Depth (XGBoost + IForest + RuleEngine)
 - Reads real in-domain baseline metrics directly from xgb_v2_metadata.json (no hardcoded legacy values)
 """
@@ -40,7 +40,7 @@ from audit_csic2010_taxonomy import (  # noqa: E402
     classify_payload_taxonomy,
 )
 from features.canonicalizer import canonicalize_http_request  # noqa: E402
-from features.extractor import extract_26_from_http  # noqa: E402
+from features.extractor import extract_27_from_http  # noqa: E402
 
 
 def compute_metrics(results: list[dict[str, Any]], pred_key: str, total_samples: int) -> dict[str, Any]:
@@ -113,21 +113,21 @@ def run_csic2010_evaluation() -> None:
         if callable(getattr(ml_detector, "predict_http", None)):
             ml_out = ml_detector.predict_http(path=path, query_params=query, body=body)
             if isinstance(ml_out, tuple) and len(ml_out) == 2:
-                pred_ml, vec_26 = ml_out
+                pred_ml, vec_27 = ml_out
             else:
                 pred_ml = ml_out
-                vec_26 = pred_ml.feature_vector or extract_26_from_http(
+                vec_27 = pred_ml.feature_vector or extract_27_from_http(
                     path=path, query_params=query, body=body
                 ).tolist()
         else:
-            vec_26 = extract_26_from_http(path=path, query_params=query, body=body).tolist()
+            vec_27 = extract_27_from_http(path=path, query_params=query, body=body).tolist()
             pred_ml = ml_detector.predict(
                 canonicalize_http_request(path=path, query_params=query, body=body),
-                feature_vector=vec_26,
+                feature_vector=vec_27,
             )
         canonical_payload = canonicalize_http_request(path=path, query_params=query, body=body)
 
-        pred_anom = anomaly_detector.predict(canonical_payload, feature_vector=vec_26)
+        pred_anom = anomaly_detector.predict(canonical_payload, feature_vector=vec_27)
         rules_eval = rule_engine.inspect_request(
             path=path,
             query_params=query,
@@ -370,7 +370,7 @@ def run_csic2010_evaluation() -> None:
 **Chuẩn mực khoa học:** NIST SP 800-115, ISO/IEC 27004:2016, Liu et al. (IEEE ICDM 2008), Torrano-Gimenez et al. (Wiley SCN 2015)
 **Tập dữ liệu kiểm định chéo:** CSIC 2010 HTTP Dataset (Viện Nghiên cứu CSIC, Tây Ban Nha)
 **Quy mô mẫu kiểm định:** {total_samples} requests (1.500 Benign và 1.500 Attacks)
-**Mô hình được đánh giá:** Champion Cost-Sensitive XGBoost v2 (Zero-Pickle UBJSON, 26 chiều) + Calibrated Isolation Forest v2 (.npz) + Rule Engine
+**Mô hình được đánh giá:** Champion Cost-Sensitive XGBoost v2 (Zero-Pickle UBJSON, 27 chiều) + Calibrated Isolation Forest v2 (.npz) + Rule Engine
 **Thời gian thực thi:** {total_duration:.2f} giây | **Tốc độ suy luận:** {rps:.1f} requests/giây
 
 ---
