@@ -1705,6 +1705,8 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
     )
     ab_atk = m.aug["added_by_attack_type"]
     ov_pairs = m.leak["pairwise_canonical_hash_overlaps"]
+    forb_n = int(m.aug["dedup_and_zero_leakage"]["total_unique_forbidden_hashes"])
+    forb_fmt = f"{forb_n:,}".replace(",", ".")
     add_styled_table(
         slide,
         tx2,
@@ -1715,7 +1717,7 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
         [
             ["Nguồn E2a + E3 + E4", f"{aug_e2a} + {aug_e3} + {aug_e4}", f"Tổng +{aug_tot} dòng vào Train ({m.aug['baseline_train_rows']:,} → {m.aug['augmented_train_rows']:,})".replace(",", ".")],
             ["Phân bố nhãn mới", f"{ab_atk['BENIGN']} Benign", f"SQLi {ab_atk['SQL_INJECTION']}, CMD {ab_atk['COMMAND_INJECTION']}, XSS {ab_atk['XSS']}, Path {ab_atk['PATH_TRAVERSAL']}, SSRF {ab_atk.get('SSRF', 0)}"],
-            ["Loại trừ trước gộp", f"{m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} đụng hash", "Chặn mẫu trùng 16.125 hash cấm (Val/Test/CSIC/Vault)"],
+            ["Loại trừ trước gộp", f"{m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} đụng hash", f"Chặn mẫu trùng {forb_fmt} hash cấm (Val/Test/CSIC/Vault)"],
             ["Kiểm tra chéo toàn cục", f"{sum(ov_pairs.values())} overlaps", "8 cặp đối chiếu Canonical SHA-256 đều bằng 0"],
         ],
         [2.15, 1.25, 2.28],
@@ -1729,7 +1731,7 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
         "Slide 18 khẳng định độ tin cậy vận hành và tính sạch tuyệt đối của quy trình dữ liệu. "
         "Trên tổng cộng 1.715 yêu cầu sạch gộp từ Benchmark 1000, CSIC 2010 và ứng dụng REST Bookie, tỉ lệ chặn nhầm Operational FPR đạt 0.00%. "
         "Nhờ thêm cơ chế bảo vệ chuỗi gốc '/' khỏi báo nhầm của Isolation Forest và đồng bộ đặc tả OpenAPI, tỉ lệ báo động chặt trên Benchmark 1000 giảm từ 4.0% xuống 0.0% khi tắt schema và từ 8.5% xuống 0.0% khi bật schema mà không hề giảm Recall. "
-        f"Ở nửa dưới bên phải, trong đợt bổ sung {aug_tot:,} mẫu cho Phase E gồm {aug_e2a} mẫu sandbox E2a, {aug_e3} mẫu tổng hợp E3 và {aug_e4} mẫu SSRF E4, thuật toán đối chiếu Canonical SHA-256 đã tự động loại bỏ {m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} mẫu đụng độ với 16.125 mã băm cấm, bảo đảm không có bất kỳ mẫu trùng lặp nào giữa tập huấn luyện và các tập kiểm thử.".replace(",", "."),
+        + f"Ở nửa dưới bên phải, trong đợt bổ sung {aug_tot:,} mẫu cho Phase E gồm {aug_e2a} mẫu sandbox E2a, {aug_e3} mẫu tổng hợp E3 và {aug_e4} mẫu SSRF E4, thuật toán đối chiếu Canonical SHA-256 đã tự động loại bỏ {m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} mẫu đụng độ với {forb_n:,} mã băm cấm, bảo đảm không có bất kỳ mẫu trùng lặp nào giữa tập huấn luyện và các tập kiểm thử.".replace(",", "."),
     )
 
 

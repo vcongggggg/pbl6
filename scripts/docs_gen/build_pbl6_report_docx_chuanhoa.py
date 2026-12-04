@@ -103,6 +103,28 @@ def _fmt_vi(n: int) -> str:
     return f"{n:,}".replace(",", ".")
 
 
+def _apply_replacements_checked(
+    txt: str,
+    replacements: list[tuple[str, str]],
+    *,
+    section: str,
+    required_absent: tuple[str, ...] = (),
+) -> str:
+    """Apply required replacements and fail closed if any rule is a no-op or stale literal survives."""
+    for old_s, new_s in replacements:
+        if old_s == new_s:
+            continue
+        if old_s not in txt:
+            raise AssertionError(f"[{section}] Replace rule no-op (target not found): {old_s!r}")
+        txt = txt.replace(old_s, new_s)
+        if old_s not in new_s and old_s in txt:
+            raise AssertionError(f"[{section}] Replace rule failed to eliminate target: {old_s!r}")
+    for tok in required_absent:
+        if tok in txt:
+            raise AssertionError(f"[{section}] Forbidden stale literal survived: {tok!r}")
+    return txt
+
+
 def _build_matrix_md(suite_matrix: dict[str, Any], tier2_label: str, lat_col_title: str) -> str:
     """Build a 3x3 adversarial benchmark markdown table from JSON."""
     lines = [
@@ -704,7 +726,7 @@ Mô hình `iforest_v2.npz` ({if_kb:.1f} KB, {if_trees} cây cô lập, `max_samp
 
 | Ngưỡng điểm rủi ro | Mức chính sách | TP / 800 | Recall (%) | FP / 200 | FPR (%) | Precision (%) | Ghi chú khoa học (so với Baseline `5.88%`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `>= 30.0` | Giám sát (`MONITOR`) | {if30_tp} / 800 | {if30_rec:.2f}% | {if30_fp} / 200 | {if30_fpr:.2f}% | {if30_prec:.2f}% | Độ phủ dị biệt rộng (`iforest_v2` độc lập) |
+| `>= 30.0` | Giám sát (`MONITOR`) | {if30_tp} / 800 | {if30_rec:.2f}% | {if30_fp} / 200 | {if30_fpr:.2f}% | {if30_prec:.2f}% | Độ phủ dị biệt rộng (`iforest_v2` độc lập, trước bare-root `'/'` guard) |
 | `>= 60.0` | Cảnh báo / Rate-Limit | {if60_tp} / 800 | {if60_rec:.2f}% | {if60_fp} / 200 | {if60_fpr:.2f}% | {if60_prec:.2f}% | Gấp {gain_60:.1f}x Baseline; sau bare-root `'/'` guard FPR = `0.00%` (mốc `50%` chỉ là mục tiêu nội bộ) |
 | `>= 80.0` | Chặn độc lập (`BLOCK`) | {if80_tp} / 800 | {if80_rec:.2f}% | {if80_fp} / 200 | {if80_fpr:.2f}% | {if80_prec:.2f}% | Gấp {gain_80:.1f}x Baseline, chặn an toàn `0.00%` FPR sau bare-root `'/'` guard |
 
@@ -922,7 +944,6 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
     """Canonicalize Conclusion section (Req 1: NO 'Chương 5', unnumbered top title, Sentence Case)."""
     ab_hy = m["abl"]["modes"]["hybrid"]
     ab_ml = m["abl"]["modes"]["ml_only"]
-    ab_a60 = m["abl"]["anomaly_detection_at_60"]
     e2e = m["lat"]["http_e2e_latency_ms"]
     leak = m["leak"]
     d2_tot = int(leak["metadata"]["defense_v2_total_rows"])
@@ -940,24 +961,29 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
     delta_f1 = ab_hy["f1_score_pct"] - ab_ml["f1_score_pct"]
     delta_rec = ab_hy["recall_pct"] - ab_ml["recall_pct"]
 
-    txt = raw_md
-    txt = txt.replace("0.803 ms/req", f"{ab_hy['avg_latency_ms']:.3f} ms/req")
-    txt = txt.replace("P95 1.465 ms", f"P95 {ab_hy['p95_latency_ms']:.3f} ms")
-    txt = txt.replace("0.803 ms", f"{ab_hy['avg_latency_ms']:.3f} ms")
-    txt = txt.replace("4.138 ms", f"{e2e['mean_ms']:.3f} ms")
-    txt = txt.replace("p50 = 3.777 ms", f"p50 = {e2e['p50_ms']:.3f} ms")
-    txt = txt.replace("47.372", _fmt_vi(d2_tot)).replace("33.515", _fmt_vi(d2_tr))
-    txt = txt.replace("6.928", _fmt_vi(d2_va)).replace("6.929", _fmt_vi(d2_te))
-    txt = txt.replace("98.86%", f"{ab_hy['f1_score_pct']:.2f}%").replace("97.75%", f"{ab_hy['recall_pct']:.2f}%")
-    txt = txt.replace("0.9775", f"{ab_hy['youden_j']:.4f}")
-    txt = txt.replace("97.50%", f"{ab_ml['f1_score_pct']:.2f}%").replace("95.12%", f"{ab_ml['recall_pct']:.2f}%")
-    txt = txt.replace("+1.36%", f"{delta_f1:+.2f}%").replace("+2.63%", f"{delta_rec:+.2f}%")
-    txt = txt.replace("253–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS")
-    txt = txt.replace("250–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS")
-    txt = txt.replace("16.40%", f"{pm_op['overall_1500_recall_pct']:.2f}%").replace("17.27%", f"{pm_lo['overall_1500_recall_pct']:.2f}%")
-    txt = txt.replace("66.54%", f"{td_gb:.2f}%").replace("71.47%", f"{td_ov:.2f}%")
-    txt = txt.replace("57.75%", f"{ab_a60['recall_pct']:.2f}%")
     replacements = [
+        ("0.803 ms/req", f"{ab_hy['avg_latency_ms']:.3f} ms/req"),
+        ("P95 `1.465 ms`", f"P95 `{ab_hy['p95_latency_ms']:.3f} ms`"),
+        ("0.803 ms", f"{ab_hy['avg_latency_ms']:.3f} ms"),
+        ("4.138 ms", f"{e2e['mean_ms']:.3f} ms"),
+        ("p50 = 3.777 ms", f"p50 = {e2e['p50_ms']:.3f} ms"),
+        ("47.372", _fmt_vi(d2_tot)),
+        ("33.515", _fmt_vi(d2_tr)),
+        ("6.928", _fmt_vi(d2_va)),
+        ("6.929", _fmt_vi(d2_te)),
+        ("98.86%", f"{ab_hy['f1_score_pct']:.2f}%"),
+        ("97.75%", f"{ab_hy['recall_pct']:.2f}%"),
+        ("0.9775", f"{ab_hy['youden_j']:.4f}"),
+        ("97.50%", f"{ab_ml['f1_score_pct']:.2f}%"),
+        ("95.12%", f"{ab_ml['recall_pct']:.2f}%"),
+        ("+1.36%", f"{delta_f1:+.2f}%"),
+        ("+2.63%", f"{delta_rec:+.2f}%"),
+        ("253–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS"),
+        ("250–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS"),
+        ("16.40%", f"{pm_op['overall_1500_recall_pct']:.2f}%"),
+        ("17.27%", f"{pm_lo['overall_1500_recall_pct']:.2f}%"),
+        ("66.54%", f"{td_gb:.2f}%"),
+        ("71.47%", f"{td_ov:.2f}%"),
         ("# CHƯƠNG 5: KẾT LUẬN VÀ HƯỚNG PHÁT TRIỂN", "# KẾT LUẬN VÀ HƯỚNG PHÁT TRIỂN"),
         ("## 5.1. Tổng Kết Các Kết Quả Đạt Được Của Đề Tài", "## 1. Tổng kết các kết quả đạt được của đề tài"),
         ("### 5.1.1. Thành tựu về mặt Học thuật và Khoa học Dữ liệu", "### 1.1. Thành tựu về mặt học thuật và khoa học dữ liệu"),
@@ -979,9 +1005,17 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
         ("26-D", f"{feat_dim}-D"),
         ("extract_26_from_http", f"extract_{feat_dim}_from_http"),
     ]
-    for old_s, new_s in replacements:
-        txt = txt.replace(old_s, new_s)
-    return txt
+    return _apply_replacements_checked(
+        raw_md,
+        replacements,
+        section="Chapter 5",
+        required_absent=(
+            "1.465", "0.803", "4.138", "3.777", "47.372", "33.515", "32.330", "1.185",
+            "6.928", "6.929", "98.86%", "97.75%", "0.9775", "97.50%", "95.12%",
+            "16.40%", "17.27%", "66.54%", "71.47%", "253–340", "250–340",
+            "26-D", "26 đặc trưng", "extract_26",
+        ),
+    )
 
 
 def prepare_ref_appendix_markdown(raw_md: str) -> str:
