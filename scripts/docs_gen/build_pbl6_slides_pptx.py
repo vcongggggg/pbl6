@@ -677,7 +677,8 @@ def build_slide_01_cover(prs: Presentation) -> None:
     )
 
 
-def build_slide_02_problem_context(prs: Presentation) -> None:
+def build_slide_02_problem_context(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_content_chrome(slide, "01 / ĐẶT VẤN ĐỀ (1/2)", "Bối Cảnh Web API & 4 Điểm Nghẽn Của WAF Truyền Thống", 2)
 
@@ -702,7 +703,7 @@ def build_slide_02_problem_context(prs: Presentation) -> None:
         ["Khía Cạnh", "WAF Truyền Thống (Regex)", "Giải Pháp Nền Tảng PBL6"],
         [
             ["Giao thức & API", "Chỉ quét URL thô; mù GraphQL, SOAP, BOLA", "Sniffer đa giao thức + OpenAPI + DLP"],
-            ["Chống né tránh", "Lọt qua mã hóa lồng, comment chèn", "Chuẩn hóa đệ quy + AI 26-D + Anomaly"],
+            ["Chống né tránh", "Lọt qua mã hóa lồng, comment chèn", f"Chuẩn hóa đệ quy + AI {feat_dim}-D + Anomaly"],
             ["An toàn vận hành", "Nguy cơ ReDoS, Pickle CWE-502; test tĩnh", "ReDoS-safe, Zero-Pickle SHA-256 + RL"],
         ],
         [2.30, 4.95, 4.98],
@@ -849,7 +850,8 @@ def build_slide_04_topology(prs: Presentation) -> None:
     )
 
 
-def build_slide_05_proxy_pipeline(prs: Presentation) -> None:
+def build_slide_05_proxy_pipeline(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_content_chrome(slide, "02 / KIẾN TRÚC TỔNG THỂ (2/2)", "Quy Trình Xử Lý Đường Ống Reverse Proxy 6 Tầng", 5)
 
@@ -858,7 +860,7 @@ def build_slide_05_proxy_pipeline(prs: Presentation) -> None:
         ("B2", "Sniffer", "Phân loại REST, GraphQL, SOAP, JSON-RPC.", TEXT_BLUE),
         ("B3", "OpenAPI", "Positive Security theo route_tiered.", TEXT_AMBER),
         ("B4", "28 Rules", "Normalizer d<=3 + 28 luật + 5 lá chắn.", TEAL_DEEP),
-        ("B5", "Dual-AI", "Vector 26-D chung XGBoost + IForest.", NAVY_MID),
+        ("B5", "Dual-AI", f"Vector {feat_dim}-D chung XGBoost + IForest.", NAVY_MID),
         ("B6", "DLP & WAL", "Hợp nhất 40/35/25, DLP & SQLite WAL.", TEXT_RED),
     ]
     add_step_row(slide, steps, 0.55, 1.24, 12.23, 2.15, gap=0.20)
@@ -875,7 +877,7 @@ def build_slide_05_proxy_pipeline(prs: Presentation) -> None:
             ["Tầng 2", "ApiProtocolDetector", "Giải bọc REST, GraphQL, SOAP-XML, JSON-RPC; giới hạn độ sâu."],
             ["Tầng 3", "SchemaValidator", "Chính sách route_tiered: chặn sai trường định danh; notice route lạ."],
             ["Tầng 4", "Normalizer & RuleEngine", "Khử zero-width/comment; 28 chữ ký + SSRF, NoSQLi, Mass, BOLA."],
-            ["Tầng 5", "ML & AnomalyDetector", "Chia sẻ 1 vector 26-D cho XGBoost UBJSON + IForest NPZ (SHA-256)."],
+            ["Tầng 5", "ML & AnomalyDetector", f"Chia sẻ 1 vector {feat_dim}-D cho XGBoost UBJSON + IForest NPZ (SHA-256)."],
             ["Tầng 6", "Decision, DLP & WAL", "Ghi log bất đồng bộ Leader-Follower; DLP che bí mật <=512KB."],
         ],
         [0.95, 3.05, 8.23],
@@ -889,7 +891,7 @@ def build_slide_05_proxy_pipeline(prs: Presentation) -> None:
         "Từ trái sang phải: Tầng 1 kiểm soát tần suất bằng cửa sổ trượt trong RAM nhằm chặn brute-force ngay từ biên bằng HTTP 429. "
         "Tầng 2 phân loại giao thức Web API để bóc tách đúng tải trọng từ GraphQL hay phong bì SOAP-XML. "
         "Tầng 3 đối chiếu đặc tả OpenAPI theo chính sách route_tiered. Tầng 4 chuẩn hóa đệ quy và quét qua 28 chữ ký cứng cùng các lá chắn logic API. "
-        "Tầng 5 chỉ trích xuất vector 26 đặc trưng đúng một lần rồi dùng chung cho cả XGBoost và Isolation Forest để tiết kiệm CPU. "
+        f"Tầng 5 chỉ trích xuất vector {feat_dim} đặc trưng đúng một lần rồi dùng chung cho cả XGBoost và Isolation Forest để tiết kiệm CPU. "
         "Cuối cùng, Tầng 6 hợp nhất điểm rủi ro, ra quyết định ALLOW, MONITOR, RATE_LIMIT hoặc BLOCK, quét DLP chiều phản hồi và đẩy log qua nhóm ghi bất đồng bộ SQLite WAL.",
     )
 
@@ -911,7 +913,7 @@ def build_slide_06_raw_data(prs: Presentation, m: DeckMetrics) -> None:
         2.75,
         ["Tập Dữ Liệu", "Quy Mô", "Ví Dụ HTTP Thô Thực Tế", "Đặc Điểm & Nhãn"],
         [
-            ["defense_v2", f"{d2_total:,} dòng\n({d2_tr:,}/{d2_va:,}/{d2_te:,})".replace(",", "."), "/api/v1/books?q=1'/**/UN/**/ION%20SEL/**/ECT%201,2--", "Attack (SQLi/XSS/Path/CMD) & Benign"],
+            ["defense_v2", f"{d2_total:,} dòng\n({d2_tr:,}/{d2_va:,}/{d2_te:,})".replace(",", "."), "/api/v1/books?q=1'/**/UN/**/ION%20SEL/**/ECT%201,2--", "Attack (SQLi/XSS/Path/CMD/SSRF) & Benign"],
             ["CSIC 2010", "3.000 dòng\n(1.500 B / 1.500 A)", "/tienda1/publico/anadir.jsp?id=1'+OR+'1'='1", "Domain shift + Parameter Tampering"],
             ["Benchmark 1000", "1.000 dòng\n(200 B / 800 A)", "GET /api/v1/vulnerable/books/search/?q=Clean+Code", "4 họ tấn công + 200 benign đa dạng"],
             ["Strange & Blind Vault", "38 + 30 ca\n(Khóa SHA-256)", "POST /api/v4/billing/invoices {\"q\":\"1e0union select 1\"}", "Endpoint mới & biến thể Phase E"],
@@ -937,14 +939,15 @@ def build_slide_06_raw_data(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Slide 6 tổng quan toàn bộ nguồn dữ liệu thô phục vụ huấn luyện và kiểm định độc lập. "
-        "Tập chính defense_v2 gồm 47.372 mẫu chia tách chặt theo train, validation và test với 5 lớp nhãn. "
-        "Bên cạnh đó là bộ chuẩn ngoài miền CSIC 2010 gồm 3.000 yêu cầu, Benchmark 1000 để chạy ablation, cùng hai bộ kiểm định mù Strange Suite và Blind Vault khóa mã băm SHA-256. "
+        + f"Tập chính defense_v2 gồm {d2_total:,} mẫu chia tách chặt theo train, validation và test với {len(m.xgb_meta['classes'])} lớp nhãn. ".replace(",", ".")
+        + "Bên cạnh đó là bộ chuẩn ngoài miền CSIC 2010 gồm 3.000 yêu cầu, Benchmark 1000 để chạy ablation, cùng hai bộ kiểm định mù Strange Suite và Blind Vault khóa mã băm SHA-256. "
         "Bốn thẻ bên dưới nêu rõ bốn thách thức thực tế của dữ liệu HTTP thô: biến thể mã hóa ẩn, hiện tượng lệch miền và Parameter Tampering trong CSIC 2010, "
         "kỹ thuật làm nhiễu JSON trùng khóa hoặc HPP, và yêu cầu tối quan trọng là không rò rỉ dữ liệu giữa tập huấn luyện và tập đánh giá.",
     )
 
 
-def build_slide_07_preprocessing(prs: Presentation) -> None:
+def build_slide_07_preprocessing(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_content_chrome(slide, "03 / DỮ LIỆU & TIỀN XỬ LÝ (2/3)", "Quy Trình Tiền Xử Lý & Chuẩn Hóa Đệ Quy 6 Bước", 7)
 
@@ -966,7 +969,7 @@ def build_slide_07_preprocessing(prs: Presentation) -> None:
         3.14,
         ["Kỹ Thuật Né Tránh", "Chuỗi Thô (Before)", "Sau InputNormalizer (After)", "Kết Quả Phát Hiện"],
         [
-            ["SQL Comment + '+'", "1%27+UN/**/ION+SEL/**/ECT+1,2--", "1' UN ION SEL ECT 1,2--", "Bắt bởi SQLI & Vector 26-D"],
+            ["SQL Comment + '+'", "1%27+UN/**/ION+SEL/**/ECT+1,2--", "1' UN ION SEL ECT 1,2--", f"Bắt bởi SQLI & Vector {feat_dim}-D"],
             ["Double URL + HTML", "%253Cimg%2520onerror%253Dalert(1)%253E", "<img onerror=alert(1)> (depth=2)", "Bắt bởi XSS-002 & depth"],
             ["JSON Duplicate Key", "{\"q\":\"ok\",\"q\":\"\\u0027 OR 1=1--\"}", "Giữ đủ 2 cặp ('q','ok') & ('q',\"' OR 1=1--\")", "Không bị che bởi khóa sạch"],
             ["Zero-Width + Fullwidth", "＜ｓｃｒｉｐｔ＞al\\u200bert(1)", "<script>alert(1) (NFKC + strip)", "Khôi phục nguyên dạng ASCII"],
@@ -986,12 +989,13 @@ def build_slide_07_preprocessing(prs: Presentation) -> None:
     )
 
 
-def build_slide_08_features_pooling(prs: Presentation) -> None:
+def build_slide_08_features_pooling(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "03 / DỮ LIỆU & TIỀN XỬ LÝ (3/3)", "Trích Xuất Vector 26 Đặc Trưng & Per-Parameter Max-Pooling", 8)
+    add_content_chrome(slide, "03 / DỮ LIỆU & TIỀN XỬ LÝ (3/3)", f"Trích Xuất Vector {feat_dim} Đặc Trưng & Per-Parameter Max-Pooling", 8)
 
     tx1, ty1, tw1 = add_card_shell(
-        slide, 0.55, 1.20, 6.45, 5.66, fill=WHITE, border=BORDER_SLATE, header_fill=NAVY, header_h=0.44, title="Vector 26 Đặc Trưng Thống Nhất", title_color=WHITE, title_size=15.5
+        slide, 0.55, 1.20, 6.45, 5.66, fill=WHITE, border=BORDER_SLATE, header_fill=NAVY, header_h=0.44, title=f"Vector {feat_dim} Đặc Trưng Thống Nhất", title_color=WHITE, title_size=15.5
     )
     add_styled_table(
         slide,
@@ -1002,7 +1006,7 @@ def build_slide_08_features_pooling(prs: Presentation) -> None:
         ["Nhóm Đặc Trưng", "Chiều", "Các Thành Phần Đại Diện"],
         [
             ["1. Hình thái &\nEntropy", "12", "length, entropy Shannon, số ký tự ', \", <, >, ;, -, /, \\, (), special_char_ratio."],
-            ["2. Từ khóa &\nMẫu Regex", "7", "sql_keyword, xss_keyword, sqli_regex, xss_regex, path_traversal, cmd_keyword, cmd_regex."],
+            ["2. Từ khóa &\nMẫu Regex", "8", "sql_keyword, xss_keyword, sqli_regex, xss_regex, path_traversal, cmd_keyword, cmd_regex, ssrf_regex."],
             ["3. Độ sâu & SQL", "4", "encoding_layer_depth, sql_comment_and_func_score, param_value_entropy_ratio, numeric_anomaly."],
             ["4. Ngữ cảnh & Safe", "3", "natural_text_ratio, safe_structured_ratio (email/UUID/date), protocol_complexity."],
         ],
@@ -1018,7 +1022,7 @@ def build_slide_08_features_pooling(prs: Presentation) -> None:
     pool_steps = [
         ("1. Vấn đề pha loãng điểm", "Gộp request dài (nhiều trường sạch) làm giảm mật độ ký tự đặc biệt, che khuất payload ngắn.", WHITE, BORDER_SLATE, TEXT_RED),
         ("2. Tách từng tham số độc lập", "predict_http() tách từng (key, value) từ Query, Form, JSON (giữ khóa trùng) + path_norm.", WHITE, BORDER_SLATE, TEXT_BLUE),
-        ("3. Chấm điểm & Lấy Cực Đại", "Mỗi tham số nghi vấn qua XGBoost 26-D -> chọn max(risk_score) làm điểm ML cuối.", TINT_BLUE, BORDER_BLUE, TEAL_DEEP),
+        ("3. Chấm điểm & Lấy Cực Đại", f"Mỗi tham số nghi vấn qua XGBoost {feat_dim}-D -> chọn max(risk_score) làm điểm ML cuối.", TINT_BLUE, BORDER_BLUE, TEAL_DEEP),
     ]
     cy = ty2 + 0.04
     for head, body, bfill, bborder, hcol in pool_steps:
@@ -1034,8 +1038,8 @@ def build_slide_08_features_pooling(prs: Presentation) -> None:
 
     set_notes(
         slide,
-        "Sau khi chuẩn hóa, dữ liệu được ánh xạ thành vector 26 đặc trưng ở bảng bên trái. "
-        "Ngoài 12 chỉ số hình thái và 7 chỉ số từ khóa đa họ tấn công, nhóm bổ sung 7 đặc trưng mới đo độ sâu giải mã, hàm SQL, "
+        f"Sau khi chuẩn hóa, dữ liệu được ánh xạ thành vector {feat_dim} đặc trưng ở bảng bên trái. "
+        "Ngoài 12 chỉ số hình thái và 8 chỉ số từ khóa/regex đa họ tấn công (bao gồm SSRF), nhóm bổ sung 7 đặc trưng ngữ cảnh đo độ sâu giải mã, hàm SQL, "
         "tỉ lệ văn bản tự nhiên và cấu trúc dữ liệu an toàn như email hay UUID để giảm báo nhầm trên lưu lượng hợp lệ. "
         "Ở phía bên phải là cải tiến kỹ thuật quan trọng: Per-Parameter Max-Pooling trong hàm predict_http. "
         "Thay vì chấm điểm toàn cục trên một chuỗi dài dễ bị các trường sạch pha loãng, hệ thống tách riêng từng tham số trong URL và JSON kể cả khóa trùng, "
@@ -1360,7 +1364,8 @@ def build_slide_13_red_dqn_curriculum(prs: Presentation, m: DeckMetrics) -> None
     )
 
 
-def build_slide_14_infra_bff(prs: Presentation) -> None:
+def build_slide_14_infra_bff(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_content_chrome(slide, "06 / HIỆN THỰC HÓA & GIA CỐ HẠ TẦNG", "SOC Dashboard, BFF Proxy (4 Route) & Đóng Gói Docker", 14, title_size=24.0)
 
@@ -1370,7 +1375,7 @@ def build_slide_14_infra_bff(prs: Presentation) -> None:
     add_textbox(
         slide, tx1, ty1, tw1, 1.80,
         [
-            ("• / (SOC): KPI thực, RPS 60s, giao thức, Evidence 26-D & XAI.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 6}),
+            (f"• / (SOC): KPI thực, RPS 60s, giao thức, Evidence {feat_dim}-D & XAI.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 6}),
             ("• /arena: Đối kháng trực tiếp, Replay Benchmark & Export SHA-256.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
         ],
     )
@@ -1407,7 +1412,7 @@ def build_slide_14_infra_bff(prs: Presentation) -> None:
     set_notes(
         slide,
         "Slide 14 hoàn tất phần thiết kế và hiện thực hóa hạ tầng trước khi bước sang phần kết quả thực nghiệm. "
-        "Giao diện vận hành được tách làm hai màn hình chính: trang chủ SOC Command Center hiển thị thông lượng thực, dòng thời gian tấn công và ngăn kéo giải trình 26 chiều XAI; "
+        f"Giao diện vận hành được tách làm hai màn hình chính: trang chủ SOC Command Center hiển thị thông lượng thực, dòng thời gian tấn công và ngăn kéo giải trình {feat_dim} chiều XAI; "
         "và trang AI Arena dùng để kích hoạt trận đấu đối kháng trực tiếp hoặc xuất bằng chứng kiểm định. "
         "Về mặt kiến trúc web, toàn bộ bốn route của Next.js gồm trang chủ, arena, api/config và bộ chuyển tiếp api/gateway/[...path] đóng vai trò Backend-for-Frontend: "
         "khóa quản trị X-API-Key được tiêm hoàn toàn ở phía máy chủ và lọc chặt whitelist đường dẫn để chống SSRF cũng như lộ bí mật phía trình duyệt. "
@@ -1462,24 +1467,25 @@ def build_slide_15_model_comparison(prs: Presentation, m: DeckMetrics) -> None:
     add_textbox(
         slide, 6.77, 4.65, 5.89, 2.05,
         [
-            ("Hình 1: Đối sánh 5 mô hình học máy trên defense_v2 (N = 6.929).", {"font": FONT_BODY, "size": 14.0, "bold": True, "color": TEXT_DARK, "space_after": 6}),
+            (f"Hình 1: Đối sánh 5 mô hình học máy trên defense_v2 (N = {d2_te:,}).".replace(",", "."), {"font": FONT_BODY, "size": 14.0, "bold": True, "color": TEXT_DARK, "space_after": 6}),
             ("• Cost-Sensitive + Regularization (max_depth=6, reg_lambda=2.0) cân bằng Recall lớp SQLi hiếm mà giữ nguyên FPR thấp.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
         ],
     )
 
     set_notes(
         slide,
-        "Bắt đầu phần kết quả thực nghiệm, slide 15 trình bày phép đối sánh năm mô hình học máy trên tập dữ liệu Zero-Leakage defense_v2 gồm 47.372 dòng, "
-        "trong đó tập kiểm thử độc lập gồm 6.929 mẫu. Các mô hình cây quyết định và ensemble đều vượt xa hồi quy tuyến tính. "
-        "Nhóm lựa chọn XGBoost làm mô hình vô địch cho sản phẩm vì ba lý do kỹ thuật: đạt độ chính xác kiểm thử 99.16% và Macro F1 98.77%, "
-        "được tinh chỉnh phạt chi phí và chính quy hóa để không bỏ sót nhóm SQL Injection ít mẫu, và quan trọng nhất là lưu trữ bằng định dạng UBJSON thuần giúp loại bỏ rủi ro Pickle "
-        "với độ trễ suy luận trung bình chỉ 0.439 mili-giây.",
+        f"Bắt đầu phần kết quả thực nghiệm, slide 15 trình bày phép đối sánh năm mô hình học máy trên tập dữ liệu Zero-Leakage defense_v2 gồm {d2_tot:,} dòng, ".replace(",", ".")
+        + f"trong đó tập kiểm thử độc lập gồm {d2_te:,} mẫu. Các mô hình cây quyết định và ensemble đều vượt xa hồi quy tuyến tính. ".replace(",", ".")
+        + f"Nhóm lựa chọn XGBoost làm mô hình vô địch cho sản phẩm vì ba lý do kỹ thuật: đạt độ chính xác kiểm thử {xgb_m['test_accuracy']*100:.2f}% và Macro F1 {xgb_m['test_f1_macro']*100:.2f}%, "
+        + "được tinh chỉnh phạt chi phí và chính quy hóa để không bỏ sót nhóm SQL Injection ít mẫu, và quan trọng nhất là lưu trữ bằng định dạng UBJSON thuần giúp loại bỏ rủi ro Pickle "
+        + f"với độ trễ suy luận trung bình chỉ {xgb_lat['mean_ms']:.3f} mili-giây.",
     )
 
 
 def build_slide_16_ablation(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.abl["metadata"].get("feature_dim", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "07 / KẾT QUẢ THỰC NGHIỆM (2/6)", "Nghiên Cứu Triệt Tiêu (Ablation Study) — Benchmark 1000 (28 Rules)", 16)
+    add_content_chrome(slide, "07 / KẾT QUẢ THỰC NGHIỆM (2/6)", "Nghiên Cứu Triệt Tiêu (Ablation Study) — Benchmark 1000", 16, title_size=24.0)
 
     ab = m.abl["modes"]
     rl, ml, an, hy = ab["rules_only"], ab["ml_only"], ab["anomaly_only"], ab["hybrid"]
@@ -1547,7 +1553,7 @@ def build_slide_16_ablation(prs: Presentation, m: DeckMetrics) -> None:
         0.90,
         [
             (
-                f"Hybrid Defense ({n_rules} luật + Per-Param Max-Pooling + chia sẻ vector 26-D): "
+                f"Hybrid Defense ({n_rules} luật + Per-Param Max-Pooling + chia sẻ vector {feat_dim}-D): "
                 f"{hy['recall_pct']:.2f}% Recall, {hy['f1_score_pct']:.2f}% F1-Score, "
                 f"{hy['fpr_pct']:.2f}% FPR, độ trễ inline {hy['avg_latency_ms']:.3f} ms.",
                 {"font": FONT_BODY, "size": 13.0, "bold": True, "color": TEXT_DARK, "space_after": 0},
@@ -1560,9 +1566,9 @@ def build_slide_16_ablation(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Slide 16 trả lời câu hỏi nghiên cứu thứ nhất thông qua thí nghiệm triệt tiêu bốn cấu hình trên Benchmark 1000 gồm 800 mẫu tấn công và 200 mẫu sạch. "
-        "Nếu chỉ chạy 28 luật tĩnh, tỉ lệ phát hiện chỉ đạt 53.62% và F1 là 69.81%. Khi chạy riêng XGBoost, F1 tăng vọt lên 97.50% nhưng vẫn bỏ lọt 39 mẫu tấn công. "
-        "Khi kết hợp đầy đủ trong kiến trúc Hybrid Defense, điểm F1 đạt 98.86%, Recall đạt 97.75%, giảm số ca bỏ lọt xuống còn 18 mẫu mà vẫn giữ tuyệt đối 0.00% báo nhầm. "
-        "Đáng chú ý, nhờ chia sẻ một lần trích xuất vector 26-D và dùng Max-Pooling tối ưu, độ trễ nội tuyến của cả chế độ Hybrid chỉ mất 0.716 mili-giây, đạt sâu dưới ngưỡng SLA 1.5 mili-giây.",
+        f"Nếu chỉ chạy {n_rules} luật tĩnh, tỉ lệ phát hiện chỉ đạt {rl['recall_pct']:.2f}% và F1 là {rl['f1_score_pct']:.2f}%. Khi chạy riêng XGBoost, F1 tăng vọt lên {ml['f1_score_pct']:.2f}% nhưng vẫn bỏ lọt {ml['confusion_matrix']['fn']} mẫu tấn công. "
+        f"Khi kết hợp đầy đủ trong kiến trúc Hybrid Defense, điểm F1 đạt {hy['f1_score_pct']:.2f}%, Recall đạt {hy['recall_pct']:.2f}%, giảm số ca bỏ lọt xuống còn {hy['confusion_matrix']['fn']} mẫu mà vẫn giữ tuyệt đối {hy['fpr_pct']:.2f}% báo nhầm. "
+        f"Đáng chú ý, nhờ chia sẻ một lần trích xuất vector {feat_dim}-D và dùng Max-Pooling tối ưu, độ trễ nội tuyến của cả chế độ Hybrid chỉ mất {hy['avg_latency_ms']:.3f} mili-giây, đạt sâu dưới ngưỡng SLA 1.5 mili-giây.",
     )
 
 
@@ -1576,6 +1582,12 @@ def build_slide_17_csic_twotier(prs: Presentation, m: DeckMetrics) -> None:
     ga_cnt = m.csic_tax["two_tier_breakdown"]["group_a_true_payload"]["count"]
     td_on = m.csic_tienda1["operational_decision_engine_t80"]["hybrid_plus_tienda1_schema_strict"]
 
+    csic_op = m.csic["hybrid_operational_t80"]
+    csic_lo = m.csic["hybrid_defense_in_depth"]
+    gb_off = tt["group_b_parameter_tampering"]["hybrid_operational_t80"]
+    td_gb = td_on["group_b_parameter_tampering"]
+    td_ov = td_on["overall_1500"]
+
     add_styled_table(
         slide,
         0.55,
@@ -1584,12 +1596,12 @@ def build_slide_17_csic_twotier(prs: Presentation, m: DeckMetrics) -> None:
         3.40,
         ["Phạm Vi Đánh Giá CSIC (N=3.000)", "Recall / Rate", "FPR (1.500 B)"],
         [
-            ["Hybrid Overall (Operational T=80)", f"{ov['hybrid_operational_t80_recall_pct']:.2f}% (246/1.500)", f"{ov['benign_fpr_hybrid_operational_t80_pct']:.2f}% (0/1.500)"],
-            ["Hybrid Overall (Loose Monitoring)", f"{ov['hybrid_loose_recall_pct']:.2f}% (259/1.500)", f"{m.csic['hybrid_defense_in_depth']['fpr']:.2f}% (1/1.500)"],
+            ["Hybrid Overall (Operational T=80)", f"{ov['hybrid_operational_t80_recall_pct']:.2f}% ({csic_op['tp']}/1.500)", f"{ov['benign_fpr_hybrid_operational_t80_pct']:.2f}% ({csic_op['fp']}/1.500)"],
+            ["Hybrid Overall (Loose Monitoring)", f"{ov['hybrid_loose_recall_pct']:.2f}% ({csic_lo['tp']}/1.500)", f"{csic_lo['fpr']:.2f}% ({csic_lo['fp']}/1.500)"],
             ["Group A: True Payload (SQLi + XSS)", f"{ga['group_a_recall_pct']:.2f}% ({ga['group_a_blocked']}/{ga_cnt})", "0.00% (T=80)"],
-            ["Group B: Parameter Tampering (OFF)", f"{tt['group_b_parameter_tampering']['hybrid_operational_t80']['recall_pct']:.2f}% (25/1.279)", "0.00% (T=80)"],
-            ["/tienda1 Schema ON — Group B", f"{td_on['group_b_parameter_tampering']['recall_pct']:.2f}% (851/1.279)", "0.00% (0/1.500)"],
-            ["/tienda1 Schema ON — Overall 1.500", f"{td_on['overall_1500']['recall_pct']:.2f}% (1.072/1.500)", "0.00% (0/1.500)"],
+            ["Group B: Parameter Tampering (OFF)", f"{gb_off['recall_pct']:.2f}% ({gb_off['tp']}/1.279)", "0.00% (T=80)"],
+            ["/tienda1 Schema ON — Group B", f"{td_gb['recall_pct']:.2f}% ({td_gb['tp']}/1.279)", "0.00% (0/1.500)"],
+            ["/tienda1 Schema ON — Overall 1.500", f"{td_ov['recall_pct']:.2f}% ({td_ov['tp']:,}/1.500)".replace(",", "."), "0.00% (0/1.500)"],
         ],
         [2.90, 1.85, 1.35],
         font_size=11.0,
@@ -1629,11 +1641,11 @@ def build_slide_17_csic_twotier(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Slide 17 đánh giá khả năng tổng quát hóa Zero-Shot trên bộ dữ liệu ngoài miền CSIC 2010 gồm 3.000 mẫu hoàn toàn không xuất hiện khi huấn luyện. "
-        "Điểm đáng chú ý là tỉ lệ báo nhầm chỉ còn 0.07% ở mức giám sát lỏng và tuyệt đối 0.00% ở ngưỡng vận hành T=80. "
-        "Khi kiểm toán chi tiết, chúng em giải thích minh bạch vì sao Recall tổng ban đầu chỉ đạt 16.40% ở T=80 hoặc 17.27% ở ngưỡng Loose: "
-        "có tới 1.279 trên 1.500 mẫu tấn công của CSIC thuộc Nhóm B Parameter Tampering như bỏ trống trường hoặc đổi kiểu dữ liệu mà không chứa payload độc. "
-        "Trên Nhóm A mang payload thật, hệ thống chặn tuyệt đối 100.00% (221/221). Và khi suy diễn lược đồ OpenAPI cho /tienda1 chỉ từ các mẫu sạch, "
-        "khả năng chặn Nhóm B nhảy vọt lên 66.54%, đưa Recall tổng lên 71.47% mà vẫn giữ 0.00% FPR.",
+        f"Điểm đáng chú ý là tỉ lệ báo nhầm ở mức giám sát lỏng chỉ {csic_lo['fpr']:.2f}% ({csic_lo['fp']}/1.500) và đạt tuyệt đối {ov['benign_fpr_hybrid_operational_t80_pct']:.2f}% ({csic_op['fp']}/1.500) ở ngưỡng vận hành T=80. "
+        f"Khi kiểm toán chi tiết, chúng em giải thích minh bạch vì sao Recall tổng ban đầu đạt {ov['hybrid_operational_t80_recall_pct']:.2f}% ({csic_op['tp']}/1.500) ở T=80 hoặc {ov['hybrid_loose_recall_pct']:.2f}% ({csic_lo['tp']}/1.500) ở ngưỡng Loose: "
+        f"có tới {gb_off['total']:,} trên 1.500 mẫu tấn công của CSIC thuộc Nhóm B Parameter Tampering như bỏ trống trường hoặc đổi kiểu dữ liệu mà không chứa payload độc. ".replace(",", ".")
+        + f"Trên Nhóm A mang payload thật, hệ thống chặn tuyệt đối {ga['group_a_recall_pct']:.2f}% ({ga['group_a_blocked']}/{ga_cnt}). Và khi suy diễn lược đồ OpenAPI cho /tienda1 chỉ từ các mẫu sạch, "
+        + f"khả năng chặn Nhóm B nhảy vọt lên {td_gb['recall_pct']:.2f}% ({td_gb['tp']}/1.279), đưa Recall tổng lên {td_ov['recall_pct']:.2f}% ({td_ov['tp']:,}/1.500) mà vẫn giữ 0.00% FPR.".replace(",", "."),
     )
 
 
@@ -1717,7 +1729,7 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
         "Slide 18 khẳng định độ tin cậy vận hành và tính sạch tuyệt đối của quy trình dữ liệu. "
         "Trên tổng cộng 1.715 yêu cầu sạch gộp từ Benchmark 1000, CSIC 2010 và ứng dụng REST Bookie, tỉ lệ chặn nhầm Operational FPR đạt 0.00%. "
         "Nhờ thêm cơ chế bảo vệ chuỗi gốc '/' khỏi báo nhầm của Isolation Forest và đồng bộ đặc tả OpenAPI, tỉ lệ báo động chặt trên Benchmark 1000 giảm từ 4.0% xuống 0.0% khi tắt schema và từ 8.5% xuống 0.0% khi bật schema mà không hề giảm Recall. "
-        "Ở nửa dưới bên phải, trong đợt bổ sung 1185 mẫu cho Phase E gồm 417 mẫu sandbox E2a và 768 mẫu tổng hợp E3, thuật toán đối chiếu Canonical SHA-256 đã tự động loại bỏ 6 mẫu đụng độ với 16.125 mã băm cấm, bảo đảm không có bất kỳ mẫu trùng lặp nào giữa tập huấn luyện và các tập kiểm thử.",
+        f"Ở nửa dưới bên phải, trong đợt bổ sung {aug_tot:,} mẫu cho Phase E gồm {aug_e2a} mẫu sandbox E2a, {aug_e3} mẫu tổng hợp E3 và {aug_e4} mẫu SSRF E4, thuật toán đối chiếu Canonical SHA-256 đã tự động loại bỏ {m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} mẫu đụng độ với 16.125 mã băm cấm, bảo đảm không có bất kỳ mẫu trùng lặp nào giữa tập huấn luyện và các tập kiểm thử.".replace(",", "."),
     )
 
 
@@ -1878,6 +1890,10 @@ def build_slide_21_performance_sla(prs: Presentation, m: DeckMetrics) -> None:
         y_max=430.0,
         label_fmt="0.0",
     )
+    feat_dim = int(m.abl["metadata"].get("feature_dim", 27))
+    comps = micro["components"]
+    risk_rl_ms = float(comps["risk_and_decision_engine"]["mean_ms"]) + float(comps["sliding_window_rate_limiter"]["mean_ms"])
+    feat_comp_key = "feature_extractor_27d" if "feature_extractor_27d" in comps else "feature_extractor_26d"
     add_rect(slide, 0.67, 5.72, 5.96, 1.04, fill=TINT_TEAL, line=BORDER_TEAL, line_pt=1.0, rounded=True, adjust=0.08)
     add_textbox(
         slide,
@@ -1888,8 +1904,8 @@ def build_slide_21_performance_sla(prs: Presentation, m: DeckMetrics) -> None:
         [
             (
                 f"Vi đo thành phần: {micro['full_inspection_pipeline_mean_ms']:.3f} ms full pipeline "
-                f"(Normalizer 0.020 + Rules 0.195 + 26-D 0.155 + XGB 0.618 + IF 0.095 ms).",
-                {"font": FONT_BODY, "size": 12.5, "bold": True, "color": TEXT_DARK, "space_after": 3},
+                f"(Norm {comps['input_normalizer']['mean_ms']:.3f} + Rules {comps['rule_engine']['mean_ms']:.3f} + {feat_dim}-D {comps[feat_comp_key]['mean_ms']:.3f} + XGB {comps['ml_detector_xgb_v2']['mean_ms']:.3f} + IF {comps['anomaly_detector_iforest_v2']['mean_ms']:.3f} + RL {risk_rl_ms:.3f}).",
+                {"font": FONT_BODY, "size": 11.8, "bold": True, "color": TEXT_DARK, "space_after": 3},
             ),
             (
                 f"Tải C=50 (500 req): 100% thành công, 0 lỗi, RAM Δ +{res_tel['rss_memory_delta_mb']:.2f} MB (ngưỡng SLA ≥ 150 RPS).",
@@ -1900,7 +1916,8 @@ def build_slide_21_performance_sla(prs: Presentation, m: DeckMetrics) -> None:
         margin=(0.02, 0.02, 0.02, 0.02),
     )
 
-    c50_rps = benign_conc[-1]["rps"]
+    c50_ben = benign_conc[-1]
+    c50_rps = c50_ben["rps"]
     inline_ms = m.abl["modes"]["hybrid"]["avg_latency_ms"]
     e2e = m.lat["http_e2e_latency_ms"]
 
@@ -1923,7 +1940,7 @@ def build_slide_21_performance_sla(prs: Presentation, m: DeckMetrics) -> None:
         [
             ["Inline Engine (Ablation)", f"{inline_ms:.3f} ms", "—", f"{m.abl['modes']['hybrid']['p95_latency_ms']:.3f} ms", "<= 1.5 ms (Đạt)"],
             ["2-Hop TCP HTTP E2E (CSIC)", f"{e2e['mean_ms']:.3f} ms", f"{e2e['p50_ms']:.3f} ms", f"{e2e['p95_ms']:.3f} ms", "<= 5.5 ms (Đạt)"],
-            ["Concurrency C=50 (500 req)", "139.26 ms", "125.08 ms", "232.63 ms", "0 lỗi / 340 RPS"],
+            [f"Concurrency C=50 ({c50_ben['total_requests']} req)", f"{c50_ben['mean_latency_ms']:.2f} ms", f"{c50_ben['p50_latency_ms']:.2f} ms", f"{c50_ben['p95_latency_ms']:.2f} ms", f"0 lỗi / {c50_rps:.2f} RPS"],
         ],
         [1.95, 0.90, 0.90, 0.95, 1.10],
         font_size=11.0,
@@ -1935,10 +1952,10 @@ def build_slide_21_performance_sla(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Slide 21 trả lời câu hỏi nghiên cứu thứ ba về hiệu năng và độ trễ dưới tải thực tế. "
-        "Ở bài kiểm tra tải đồng thời mức C=50 với 500 yêu cầu song song, cổng WAF đạt thông lượng 340 RPS (chính xác 340.14 RPS), vượt xa ngưỡng SLA 150 RPS với tỉ lệ thành công 100%, "
+        f"Ở bài kiểm tra tải đồng thời mức C=50 với {c50_ben['total_requests']} yêu cầu song song, cổng WAF đạt thông lượng {c50_rps:.2f} RPS (~{c50_rps:.0f} RPS), vượt xa ngưỡng SLA 150 RPS với tỉ lệ thành công 100%, "
         "nhờ kiến trúc bất đồng bộ FastAPI kết hợp Leader-Follower Group Commit cho SQLite WAL. "
-        "Về độ trễ, nhóm tách bạch rõ chuẩn SLA hai tầng: xử lý nội tuyến của bộ máy Hybrid chỉ mất trung bình 0.716 mili-giây (đạt sâu dưới ngưỡng 1.5 mili-giây), "
-        "còn toàn bộ vòng khép kín 2-Hop TCP HTTP thực qua hai tiến trình Uvicorn trên 3.000 mẫu CSIC đạt trung bình 3.792 mili-giây, trung vị 3.571 và p95 là 5.329 mili-giây, đạt chuẩn dưới 5.5 mili-giây. "
+        f"Về độ trễ, nhóm tách bạch rõ chuẩn SLA hai tầng: xử lý nội tuyến của bộ máy Hybrid đạt trung bình {inline_ms:.3f} mili-giây trên Ablation (và {micro['full_inspection_pipeline_mean_ms']:.3f} ms trên vi đo thành phần 500 vòng lặp, đạt dưới ngưỡng 1.5 mili-giây), "
+        f"còn toàn bộ vòng khép kín 2-Hop TCP HTTP thực qua hai tiến trình Uvicorn trên 3.000 mẫu CSIC đạt trung bình {e2e['mean_ms']:.3f} mili-giây, trung vị {e2e['p50_ms']:.3f} và p95 là {e2e['p95_ms']:.3f} mili-giây, đạt chuẩn dưới 5.5 mili-giây. "
         "Đồng thời cơ chế biên dịch regex giới hạn biên đã kiểm soát độ trễ quét XSS-002 chỉ còn 0.89 mili-giây, triệt tiêu hoàn toàn nguy cơ treo CPU do ReDoS.",
     )
 
@@ -1979,11 +1996,12 @@ def build_slide_22_four_tiers(prs: Presentation, m: DeckMetrics) -> None:
         "Slide 22 tổng hợp bức tranh so sánh qua bốn cấu hình phòng thủ để Hội đồng dễ dàng đối chiếu ưu nhược điểm. "
         "Ở Tầng 1 không có WAF, mọi lỗ hổng đều bị khai thác hoàn toàn. Ở Tầng 2 với năm regex tĩnh truyền thống, chi phí thấp nhưng bị tác tử Dueling-DQN vượt qua tới 93.3%. "
         "Tầng 3 bổ sung bộ chuẩn hóa đệ quy, 28 luật gia cố và năm lá chắn API giúp nâng cao năng lực bảo vệ nhưng vẫn còn phụ thuộc vào chữ ký đã biết. "
-        "Chỉ đến cấu hình 4 Hybrid Defense kết hợp thêm XGBoost, Isolation Forest, cơ chế đồng thuận Dual-AI và OpenAPI Schema mới đạt được sự cân bằng tối ưu giữa khả năng chống né tránh gần tuyệt đối, tỉ lệ báo nhầm 0.00% và độ trễ nội tuyến 0.716 mili-giây.",
+        f"Chỉ đến cấu hình 4 Hybrid Defense kết hợp thêm XGBoost, Isolation Forest, cơ chế đồng thuận Dual-AI và OpenAPI Schema mới đạt được sự cân bằng tối ưu giữa khả năng chống né tránh gần tuyệt đối, tỉ lệ báo nhầm 0.00% và độ trễ nội tuyến {m.abl['modes']['hybrid']['avg_latency_ms']:.3f} mili-giây.",
     )
 
 
-def build_slide_23_demo_plan(prs: Presentation) -> None:
+def build_slide_23_demo_plan(prs: Presentation, m: DeckMetrics) -> None:
+    feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     add_content_chrome(slide, "10 / KỊCH BẢN DEMO TRỰC TIẾP 10 PHÚT", "Quy Trình Demo 5 Giai Đoạn Trên SOC (/) & Live Arena (/arena)", 23)
 
@@ -2020,7 +2038,7 @@ def build_slide_23_demo_plan(prs: Presentation) -> None:
         slide,
         "Slide 23 phác thảo kịch bản trình diễn trực tiếp 10 phút trước Hội đồng trên cụm bốn container Docker đang hoạt động khỏe mạnh. "
         "Giai đoạn 1 gửi năm yêu cầu sạch để chứng minh hệ thống trong suốt, không cản trở người dùng thật. "
-        "Giai đoạn 2 chuyển WAF sang Monitor-Only để thấy toàn bộ cảnh báo và giải trình 26 chiều hiện lên bảng điều khiển SOC nhưng vẫn giữ luồng nghiệp vụ. "
+        f"Giai đoạn 2 chuyển WAF sang Monitor-Only để thấy toàn bộ cảnh báo và giải trình {feat_dim} chiều hiện lên bảng điều khiển SOC nhưng vẫn giữ luồng nghiệp vụ. "
         "Giai đoạn 3 bật Active Blocking chặn đứng 8 trên 8 đòn tấn công gồm SQLi làm nhiễu, XSS, SOAP XXE, SSRF, NoSQLi và Mass Assignment bằng mã 403. "
         "Giai đoạn 4 trình diễn chống brute-force trả mã 429 kèm tiêu đề Retry-After. Cuối cùng Giai đoạn 5 chuyển sang AI Arena chạy trận đối kháng DQN trực tiếp, replay 100 mẫu đạt 0.000% Op FPR và xuất tệp bằng chứng D4 kèm SHA-256.",
     )
@@ -2080,8 +2098,8 @@ def build_slide_24_closing(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Kính thưa Hội đồng, phần trình bày của nhóm xin được tổng kết lại ở slide cuối cùng. "
-        "Đề tài đã xây dựng hoàn chỉnh nền tảng tường lửa Web API đa tầng Hybrid Defense đạt 98.86% F1 trên Benchmark 1000, 0.00% báo nhầm vận hành trên 1.715 mẫu sạch, "
-        "độ trễ nội tuyến 0.716 mili-giây và 3.792 mili-giây cho toàn bộ đường truyền 2-hop HTTP, đồng thời vượt qua kiểm định đối kháng với tác tử Dueling-DQN trên cả hai bộ Strange Suite và Blind Vault. "
+        f"Đề tài đã xây dựng hoàn chỉnh nền tảng tường lửa Web API đa tầng Hybrid Defense đạt {m.abl['modes']['hybrid']['f1_score_pct']:.2f}% F1 trên Benchmark 1000, {m.fp['aggregate_summary']['fp_operational_pct']:.2f}% báo nhầm vận hành trên 1.715 mẫu sạch, "
+        f"độ trễ nội tuyến {m.abl['modes']['hybrid']['avg_latency_ms']:.3f} mili-giây và {m.lat['http_e2e_latency_ms']['mean_ms']:.3f} mili-giây cho toàn bộ đường truyền 2-hop HTTP, đồng thời vượt qua kiểm định đối kháng với tác tử Dueling-DQN trên cả hai bộ Strange Suite và Blind Vault. "
         "Trong tương lai, nhóm định hướng tự động hóa việc học đặc tả OpenAPI từ lưu lượng sạch và khép kín vòng lặp đồng tiến hóa giữa Red Team và Blue Team. "
         "Chúng em xin trân trọng cảm ơn Quý thầy cô đã lắng nghe và rất mong nhận được góp ý cùng câu hỏi phản biện từ Hội đồng.",
     )
@@ -2094,19 +2112,19 @@ def build_deck() -> Path:
     prs.slide_height = Inches(SLIDE_H)
 
     build_slide_01_cover(prs)
-    build_slide_02_problem_context(prs)
+    build_slide_02_problem_context(prs, m)
     build_slide_03_objectives_rq(prs)
     build_slide_04_topology(prs)
-    build_slide_05_proxy_pipeline(prs)
+    build_slide_05_proxy_pipeline(prs, m)
     build_slide_06_raw_data(prs, m)
-    build_slide_07_preprocessing(prs)
-    build_slide_08_features_pooling(prs)
+    build_slide_07_preprocessing(prs, m)
+    build_slide_08_features_pooling(prs, m)
     build_slide_09_blue_tier1_3(prs)
     build_slide_10_blue_tier4_rules(prs)
     build_slide_11_blue_tier5_6(prs)
     build_slide_12_red_mdp(prs)
     build_slide_13_red_dqn_curriculum(prs, m)
-    build_slide_14_infra_bff(prs)
+    build_slide_14_infra_bff(prs, m)
     build_slide_15_model_comparison(prs, m)
     build_slide_16_ablation(prs, m)
     build_slide_17_csic_twotier(prs, m)
@@ -2115,7 +2133,7 @@ def build_deck() -> Path:
     build_slide_20_phase_e_suites(prs, m)
     build_slide_21_performance_sla(prs, m)
     build_slide_22_four_tiers(prs, m)
-    build_slide_23_demo_plan(prs)
+    build_slide_23_demo_plan(prs, m)
     build_slide_24_closing(prs, m)
 
     OUT_PPTX.parent.mkdir(parents=True, exist_ok=True)

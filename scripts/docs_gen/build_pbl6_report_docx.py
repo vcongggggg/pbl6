@@ -71,6 +71,8 @@ def load_all_metrics() -> dict[str, Any]:
         "bv2p": _read(REPORTS_DIR / "blind_heldout_vault_v2_postfix2_results.json"),
         "st32": _read(REPORTS_DIR / "strange_suite_v32_full_episodes.json"),
         "if_meta": _read(ROOT_DIR / "ml-engine" / "artifacts" / "iforest_v2_metadata.json"),
+        "xgb_meta": _read(ROOT_DIR / "ml-engine" / "artifacts" / "xgb_v2_metadata.json"),
+        "bench": _read(ROOT_DIR / "ml-engine" / "artifacts" / "models_benchmark_v2.json"),
     }
 
 
@@ -126,6 +128,9 @@ def prepare_chapter4_markdown(raw_md: str, m: dict[str, Any]) -> str:
     bv2p = m["bv2p"]
     st32 = m["st32"]
     if_meta = m["if_meta"]
+    xgb_meta = m["xgb_meta"]
+    bench = m["bench"]
+    feat_dim = int(xgb_meta.get("feature_count", 27))
 
     d2_tot = int(leak["metadata"]["defense_v2_total_rows"])
     d2_tr = int(leak["datasets"]["defense_v2_train"]["row_count"])
@@ -220,20 +225,75 @@ def prepare_chapter4_markdown(raw_md: str, m: dict[str, Any]) -> str:
     txt = txt.replace("Test `6.929`", f"Test `{_fmt_vi(d2_te)}`")
     txt = txt.replace("33.515", _fmt_vi(d2_tr)).replace("6.929", _fmt_vi(d2_te))
 
-    # Embed Fig 1 right after Bảng 4.2 analysis (before ### 4.2.2)
-    fig1_md = (
-        "\n![Hình 4.1: Đối sánh 5 mô hình học máy trên tập kiểm thử Zero-Leakage "
-        f"defense_v2 (N = {_fmt_vi(d2_te)})](figures/fig1_model_comparison_v2.png)\n"
-    )
-    txt = txt.replace("### 4.2.2.", fig1_md + "\n### 4.2.2.")
+    # Rebuild Section 4.2 with live 6-class 27-D models_benchmark_v2 + xgb_v2_metadata
+    s42_start = txt.find("## 4.2.")
+    s43_sep = txt.find("---\n\n## 4.3.")
+    if s42_start != -1 and s43_sep != -1:
+        xm = xgb_meta["metrics"]
+        xlat = xgb_meta["latency_benchmark"]
+        gw_xgb_ms = float(perf["component_microbenchmark"]["components"]["ml_detector_xgb_v2"]["mean_ms"])
+        lr_b = bench["LogisticRegression"]
+        dt_b = bench["DecisionTree"]
+        rf_b = bench["RandomForest"]
+        lg_b = bench["LightGBM"]
+        xg_b = bench["XGBoost"]
+        cm_mat = xm["confusion_matrix"]
+        cr_map = xm["classification_report"]
+        cls_list = xgb_meta["classes"]
+        short_cls = {
+            "BENIGN": "BENIGN",
+            "COMMAND_INJECTION": "CMD",
+            "PATH_TRAVERSAL": "PATH",
+            "SQL_INJECTION": "SQLI",
+            "XSS": "XSS",
+            "SSRF": "SSRF",
+        }
+        cm_rows = []
+        for idx, cname in enumerate(cls_list):
+            row_vals = cm_mat[idx]
+            crep = cr_map[cname]
+            sup = _fmt_vi(int(crep["support"]))
+            cells = [f"**{_fmt_vi(v)}**" if c_i == idx else _fmt_vi(v) for c_i, v in enumerate(row_vals)]
+            cm_rows.append(
+                f"| **{cname}** | {' | '.join(cells)} | {sup} | "
+                f"{crep['precision'] * 100:.2f}% | {crep['recall'] * 100:.2f}% | {crep['f1-score'] * 100:.2f}% |"
+            )
+        cm_table = "\n".join(cm_rows)
+        short_hdr = " | ".join(short_cls[c] for c in cls_list)
+        new_s42 = f"""## 4.2. Thực Nghiệm Đa Mô Hình Học Máy và Lựa Chọn Champion XGBoost
 
-    # Embed Fig 4.1b (Confusion Matrix & 2-Hop Latency) after 4.2.2 (before ## 4.3.)
-    fig1b_md = (
-        "\n![Hình 4.1b: Ma trận nhầm lẫn XGBoost (N = "
-        f"{_fmt_vi(d2_te)}) và Đối sánh Độ trễ Nội bộ so với HTTP 2-Hop Thực tế (CSIC N = 3.000)]"
-        "(figures/fig_cm_and_latency.png)\n"
-    )
-    txt = txt.replace("## 4.3.", fig1b_md + "\n## 4.3.", 1)
+### 4.2.1. Đối sánh 5 trường phái học máy trên tập `defense_v2` ({feat_dim} đặc trưng thống nhất)
+Thực nghiệm huấn luyện và đánh giá công bằng trên cùng tập **Test độc lập (`N = {_fmt_vi(d2_te)}` mẫu, {len(cls_list)} lớp, {feat_dim} đặc trưng `extract_{feat_dim}_from_http`)** giữa 5 thuật toán tiêu biểu (Bảng 4.2):
+
+*Bảng 4.2: Kết quả đối sánh 5 thuật toán học máy trên tập Test `defense_v2` (`N = {_fmt_vi(d2_te)}`)*
+
+| Thuật Toán | Trường Phái | Accuracy | Precision (Macro) | Recall (Macro) | F1-Score (Macro) | Định Dạng Triển Khai |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Logistic Regression** | Tuyến tính (Baseline) | {lr_b['accuracy']*100:.2f}% | {lr_b['precision_macro']*100:.2f}% | {lr_b['recall_macro']*100:.2f}% | {lr_b['f1_macro']*100:.2f}% | Scikit-learn (Baseline) |
+| **Decision Tree (CART)** | Cây quyết định đơn lẻ | {dt_b['accuracy']*100:.2f}% | {dt_b['precision_macro']*100:.2f}% | {dt_b['recall_macro']*100:.2f}% | {dt_b['f1_macro']*100:.2f}% | Scikit-learn (Baseline) |
+| **Random Forest** | Bagging Ensemble [Ref 12] | {rf_b['accuracy']*100:.2f}% | {rf_b['precision_macro']*100:.2f}% | {rf_b['recall_macro']*100:.2f}% | {rf_b['f1_macro']*100:.2f}% | Pickle `.joblib` (~10.8 ms single-req) |
+| **LightGBM** | Leaf-wise Boosting | {lg_b['accuracy']*100:.2f}% | {lg_b['precision_macro']*100:.2f}% | {lg_b['recall_macro']*100:.2f}% | {lg_b['f1_macro']*100:.2f}% | Booster |
+| **XGBoost (Benchmark)** | Gradient Boosting | {xg_b['accuracy']*100:.2f}% | {xg_b['precision_macro']*100:.2f}% | {xg_b['recall_macro']*100:.2f}% | {xg_b['f1_macro']*100:.2f}% | UBJSON |
+| **Champion Cost-Sensitive Regularized XGBoost** | **Regularized GBDT (Triển khai thực tế)** | **{xm['test_accuracy']*100:.2f}%** | **{xm['test_precision_macro']*100:.2f}%** | **{xm['test_recall_macro']*100:.2f}%** | **{xm['test_f1_macro']*100:.2f}%** | **Zero-Pickle `xgb_v2.ubj` ({xlat['mean_ms']:.3f} ms raw / {gw_xgb_ms:.3f} ms gateway)** |
+
+**Luận chứng khoa học lựa chọn Champion Cost-Sensitive Regularized XGBoost (`xgb_v2.ubj`):**
+1. **Triệt tiêu hoàn toàn rủi ro Pickle RCE (CWE-502):** Khác với Random Forest `.joblib`, XGBoost xuất trực tiếp sang chuẩn nhị phân **UBJSON (`xgb_v2.ubj`)** kết hợp xác thực SHA-256 Fail-Closed trước khi nạp.
+2. **Tốc độ suy luận single-request vượt trội:** Trên thực nghiệm đo từng request đơn lẻ (giống lưu lượng HTTP thực tế của WAF), Random Forest `.joblib` mất **10.78 ms/req**, trong khi `xgb_v2.ubj` chỉ mất **`{xlat['mean_ms']:.3f} ms/req`** (`xgb_v2_metadata.json`, `{gw_xgb_ms:.3f} ms` trong gateway micro-benchmark) — nhanh vượt trội và hoàn toàn phù hợp ngân sách `<= 1.5 ms`.
+3. **Kiểm soát chặt False Positive nhờ Cost-Sensitive Regularization & Học đa lớp SSRF:** Siêu tham số điều chuẩn (`n_estimators={xgb_meta['hyperparameters']['n_estimators']}`, `max_depth={xgb_meta['hyperparameters']['max_depth']}`, `learning_rate={xgb_meta['hyperparameters']['learning_rate']}`, `reg_lambda={xgb_meta['hyperparameters']['reg_lambda']}`, `min_child_weight={xgb_meta['hyperparameters']['min_child_weight']}`) giúp mô hình đạt **{xm['test_accuracy']*100:.2f}% Accuracy** (Macro-F1 **{xm['test_f1_macro']*100:.2f}%**) trên {len(cls_list)} lớp (bao gồm `SSRF`) đồng thời hạ **FPR Zero-Shot trên CSIC 2010 từ 29.60% (Baseline RF 17-D) xuống 0.00% (Operational T=80)**.
+
+![Hình 4.1: Đối sánh 5 mô hình học máy trên tập kiểm thử Zero-Leakage defense_v2 (N = {_fmt_vi(d2_te)})](figures/fig1_model_comparison_v2.png)
+
+### 4.2.2. Ma trận nhầm lẫn của Champion XGBoost (`Test Set N = {_fmt_vi(d2_te)}`)
+*Bảng 4.3: Ma trận nhầm lẫn thực tế của `xgb_v2.ubj` (`xgb_v2_metadata.json`, {len(cls_list)} lớp) trên tập Test `defense_v2` (`N = {_fmt_vi(d2_te)}`)*
+
+| Thực Tế \\ Dự Đoán | {short_hdr} | Support | Precision | Recall | F1-Score |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{cm_table}
+
+![Hình 4.1b: Ma trận nhầm lẫn XGBoost (N = {_fmt_vi(d2_te)}) và Đối sánh Độ trễ Nội bộ so với HTTP 2-Hop Thực tế (CSIC N = 3.000)](figures/fig_cm_and_latency.png)
+
+"""
+        txt = txt[:s42_start] + new_s42 + txt[s43_sep:]
 
     # Refresh Section 4.3 with live IForest metadata + ablation results
     s43_start = txt.find("## 4.3.")
@@ -290,14 +350,14 @@ Thời gian xử lý `Anomaly Only` (gồm trích xuất đặc trưng và suy l
         fn_hy = ab_hy["confusion_matrix"]["fn"]
         new_s44 = f"""## 4.4. Thực Nghiệm Ablation Study 4 Cấu Hình Phòng Thủ (Blue Team Hybrid — {ab_rules} Rules)
 
-Để chứng minh định lượng đóng góp của từng tầng phòng thủ, nhóm chạy kịch bản `scripts/run_ablation_study.py` trên **`benchmark_1000_diverse.csv` ({ab_n} mẫu, `0` overlap với tập train)** với cơ chế cô lập thời gian thực thi từng chế độ và dùng chung một lần trích xuất 26-D trong chế độ Hybrid (Bảng 4.5):
+Để chứng minh định lượng đóng góp của từng tầng phòng thủ, nhóm chạy kịch bản `scripts/run_ablation_study.py` trên **`benchmark_1000_diverse.csv` ({ab_n} mẫu, `0` overlap với tập train)** với cơ chế cô lập thời gian thực thi từng chế độ và dùng chung một lần trích xuất {feat_dim}-D trong chế độ Hybrid (Bảng 4.5):
 
 *Bảng 4.5: Ma trận đối sánh thực nghiệm Ablation Study — Blue Team Hybrid (`N = {ab_n}`)*
 
 | Cấu Hình Phòng Thủ | Accuracy | Precision | Recall | F1-Score | FPR | Youden's J | Mean Latency | P95 Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1. Rules Only ({ab_rules} Hardened Rules)** | {ab_rl['accuracy_pct']:.2f}% | {ab_rl['precision_pct']:.2f}% | {ab_rl['recall_pct']:.2f}% | {ab_rl['f1_score_pct']:.2f}% | {ab_rl['fpr_pct']:.2f}% | {ab_rl['youden_j']:.4f} | **{ab_rl['avg_latency_ms']:.3f} ms** | {ab_rl['p95_latency_ms']:.3f} ms |
-| **2. ML Only (XGBoost — 26-D)** | {ab_ml['accuracy_pct']:.2f}% | {ab_ml['precision_pct']:.2f}% | {ab_ml['recall_pct']:.2f}% | {ab_ml['f1_score_pct']:.2f}% | {ab_ml['fpr_pct']:.2f}% | {ab_ml['youden_j']:.4f} | {ab_ml['avg_latency_ms']:.3f} ms | {ab_ml['p95_latency_ms']:.3f} ms |
+| **2. ML Only (XGBoost — {feat_dim}-D)** | {ab_ml['accuracy_pct']:.2f}% | {ab_ml['precision_pct']:.2f}% | {ab_ml['recall_pct']:.2f}% | {ab_ml['f1_score_pct']:.2f}% | {ab_ml['fpr_pct']:.2f}% | {ab_ml['youden_j']:.4f} | {ab_ml['avg_latency_ms']:.3f} ms | {ab_ml['p95_latency_ms']:.3f} ms |
 | **3. Anomaly Only (IForest, >=80)** | {ab_an['accuracy_pct']:.2f}% | {ab_an['precision_pct']:.2f}% | {ab_an['recall_pct']:.2f}% | {ab_an['f1_score_pct']:.2f}% | {ab_an['fpr_pct']:.2f}% | {ab_an['youden_j']:.4f} | {ab_an['avg_latency_ms']:.3f} ms | {ab_an['p95_latency_ms']:.3f} ms |
 | *Anomaly Only (Ngưỡng cảnh báo >=60)* | *{ab_a60['accuracy_pct']:.2f}%* | *{ab_a60['precision_pct']:.2f}%* | *{ab_a60['recall_pct']:.2f}%* | *{ab_a60['f1_score_pct']:.2f}%* | *{ab_a60['fpr_pct']:.2f}%* | *{ab_a60['youden_j']:.4f}* | *{ab_a60['avg_latency_ms']:.3f} ms* | *{ab_a60['p95_latency_ms']:.3f} ms* |
 | **4. HYBRID DEFENSE (Đề tài)** | **{ab_hy['accuracy_pct']:.2f}%** | **{ab_hy['precision_pct']:.2f}%** | **{ab_hy['recall_pct']:.2f}%** | **{ab_hy['f1_score_pct']:.2f}%** | **{ab_hy['fpr_pct']:.2f}%** | **{ab_hy['youden_j']:.4f}** | **{ab_hy['avg_latency_ms']:.3f} ms** | **{ab_hy['p95_latency_ms']:.3f} ms** |
@@ -335,7 +395,7 @@ Kiểm định chéo hoàn toàn **Zero-Shot** (`csic2010_overlap = 0`) trên **
 
 *Bảng 4.7: Đối sánh Zero-Shot CSIC 2010 Two-Tier giữa Baseline (RF 17-D) và Hybrid Defense (`N = 3.000`)*
 
-| Chỉ Số Đánh Giá (Two-Tier) | Baseline (RF 17-D) | XGBoost (26-D) | Hybrid Defense (3 Tầng) | Nhận Xét Khoa Học Khách Quan |
+| Chỉ Số Đánh Giá (Two-Tier) | Baseline (RF 17-D) | XGBoost ({feat_dim}-D) | Hybrid Defense (3 Tầng) | Nhận Xét Khoa Học Khách Quan |
 | :--- | :---: | :---: | :---: | :--- |
 | **False Positive Rate (FPR — 1.500 Benign)** | **29.60%** (444/1.500 chặn oan) | **{ml_m['fpr']:.2f}%** ({ml_m['fp']}/1.500) | **{pm_op['benign_fpr_pct']:.2f}% Op T=80** ({pm_op['benign_fp_count']}/1.500) \\| {pm_lo['benign_fpr_pct']:.2f}% Loose ({pm_lo['benign_fp_count']}/1.500) | **Triệt tiêu overfitting chặn oan; Operational DecisionEngine T=80 đạt tuyệt đối 0.00% FPR.** |
 | **Precision & Overall Recall (1.500 Attacks)** | 68.26% Precision | **{ml_m['precision']:.2f}%** \\| {pm_ml['overall_1500_recall_pct']:.2f}% ({pm_ml['overall_1500_blocked']}/1.500) | **100.00%** ({pm_op['overall_1500_recall_pct']:.2f}%, {pm_op['overall_1500_blocked']}/1.500 Op T=80) \\| {hy_m['precision']:.2f}% ({pm_lo['overall_1500_recall_pct']:.2f}%, {pm_lo['overall_1500_blocked']}/1.500 Loose) | Cảnh báo đạt **100.00% Precision** ở T=80; Overall gồm {gb_fmt} mẫu *Domain Shift* Group B. |
@@ -350,13 +410,57 @@ Kết quả này khẳng định tính liêm chính khoa học cao (với `Input
 """
         txt = txt[:s45_start] + new_s45 + txt[s46_start:]
 
-    # Embed Fig 3 after Table 4.9 (and ensure C=50 integer RPS token e.g. 340 RPS appears)
-    fig3_md = (
-        f"\nThông lượng đo tại tải đồng thời `C = 50` đạt **`{c50_rps:.2f} RPS`** (`~{c50_rps:.0f} RPS` Benign Passthrough) "
-        f"và **`{c50_att['rps']:.2f} RPS`** (Active Blocking SQLi), vượt xa ngưỡng SLA `>= 150 RPS`.\n\n"
-        "![Hình 4.4: Thông lượng xử lý đồng thời (RPS) của WAF Gateway dưới tải ASGI C = 1..50](figures/fig3_concurrency_throughput_v2.png)\n"
-    )
-    txt = txt.replace("### 4.6.3.", fig3_md + "\n### 4.6.3.")
+    # Refresh Sections 4.6.1 & 4.6.2 from live performance_profile_results.json + Fig 3
+    s46_start = txt.find("## 4.6.")
+    s463_start = txt.find("### 4.6.3.")
+    if s46_start != -1 and s463_start != -1:
+        pm = perf["component_microbenchmark"]
+        pc = pm["components"]
+        ben_runs = perf["concurrency_benchmark"]["benign_passthrough"]
+        att_c50 = perf["concurrency_benchmark"]["attack_blocking_403"][-1]
+        conc_rows = []
+        for row_b in ben_runs:
+            c_lvl = int(row_b["concurrency"])
+            c_s = f"**{c_lvl}**" if c_lvl == 50 else str(c_lvl)
+            r_s = f"**{int(row_b['total_requests'])}**" if c_lvl == 50 else str(int(row_b["total_requests"]))
+            conc_rows.append(
+                f"| **Benign Passthrough (HTTP 200)** | {c_s} | {r_s} | {row_b['success_rate_pct']:.1f}% | "
+                f"**{row_b['rps']:.2f} RPS** | {row_b['mean_latency_ms']:.2f} | {row_b['p50_latency_ms']:.2f} | {row_b['p95_latency_ms']:.2f} |"
+            )
+        conc_rows.append(
+            f"| **Active Blocking SQLi (HTTP 403)** | **{int(att_c50['concurrency'])}** | **{int(att_c50['total_requests'])}** | {att_c50['success_rate_pct']:.1f}% | "
+            f"**{att_c50['rps']:.2f} RPS** | {att_c50['mean_latency_ms']:.2f} | {att_c50['p50_latency_ms']:.2f} | {att_c50['p95_latency_ms']:.2f} |"
+        )
+        new_s46 = f"""## 4.6. Đo Kiểm Hiệu Năng Tải Cao, Độ Trễ & Gia Cố Bảo Mật (Profiling & Security Audit)
+
+### 4.6.1. Micro-benchmark nội bộ từng thành phần (500 vòng lặp thực trên WAF Gateway)
+*Bảng 4.8: Độ trễ đo thực tế từng thành phần nội bộ Gateway (`scripts/run_gateway_profiling.py`)*
+
+| Thành Phần Pipeline WAF Gateway | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) |
+| :--- | :---: | :---: | :---: | :---: |
+| `input_normalizer` | {pc['input_normalizer']['mean_ms']:.4f} | {pc['input_normalizer']['p50_ms']:.4f} | {pc['input_normalizer']['p95_ms']:.4f} | {pc['input_normalizer']['p99_ms']:.4f} |
+| `rule_engine` ({ab_rules} hardened rules) | {pc['rule_engine']['mean_ms']:.4f} | {pc['rule_engine']['p50_ms']:.4f} | {pc['rule_engine']['p95_ms']:.4f} | {pc['rule_engine']['p99_ms']:.4f} |
+| `feature_extractor_{feat_dim}d` | {pc[f'feature_extractor_{feat_dim}d']['mean_ms']:.4f} | {pc[f'feature_extractor_{feat_dim}d']['p50_ms']:.4f} | {pc[f'feature_extractor_{feat_dim}d']['p95_ms']:.4f} | {pc[f'feature_extractor_{feat_dim}d']['p99_ms']:.4f} |
+| `ml_detector_xgb_v2` (`xgb_v2.ubj`) | {pc['ml_detector_xgb_v2']['mean_ms']:.4f} | {pc['ml_detector_xgb_v2']['p50_ms']:.4f} | {pc['ml_detector_xgb_v2']['p95_ms']:.4f} | {pc['ml_detector_xgb_v2']['p99_ms']:.4f} |
+| `anomaly_detector_iforest_v2` (`iforest_v2.npz`) | {pc['anomaly_detector_iforest_v2']['mean_ms']:.4f} | {pc['anomaly_detector_iforest_v2']['p50_ms']:.4f} | {pc['anomaly_detector_iforest_v2']['p95_ms']:.4f} | {pc['anomaly_detector_iforest_v2']['p99_ms']:.4f} |
+| `risk_and_decision_engine` | {pc['risk_and_decision_engine']['mean_ms']:.4f} | {pc['risk_and_decision_engine']['p50_ms']:.4f} | {pc['risk_and_decision_engine']['p95_ms']:.4f} | {pc['risk_and_decision_engine']['p99_ms']:.4f} |
+| `sliding_window_rate_limiter` | {pc['sliding_window_rate_limiter']['mean_ms']:.4f} | {pc['sliding_window_rate_limiter']['p50_ms']:.4f} | {pc['sliding_window_rate_limiter']['p95_ms']:.4f} | {pc['sliding_window_rate_limiter']['p99_ms']:.4f} |
+| **Tổng AI Pipeline (`{feat_dim}-D + XGBoost + IForest`)** | **{pm['ai_pipeline_mean_ms']:.4f} ms** | — | — | — |
+| **Tổng Toàn Bộ Pipeline Kiểm Tra Đồng Bộ** | **{pm['full_inspection_pipeline_mean_ms']:.4f} ms** | — | — | — |
+
+### 4.6.2. Thông lượng chịu tải đồng thời (`C = 1, 10, 25, 50`)
+*Bảng 4.9: Thông lượng (RPS) và độ trễ phân vị của WAF Gateway dưới tải đồng thời ASGI*
+
+| Kịch Bản Tải | Concurrency (C) | Tổng Req | Tỷ Lệ Thành Công | Thông Lượng (RPS) | Mean (ms) | P50 (ms) | P95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{chr(10).join(conc_rows)}
+
+Thông lượng đo tại tải đồng thời `C = 50` đạt **`{c50_rps:.2f} RPS`** (`~{c50_rps:.0f} RPS` Benign Passthrough) và **`{c50_att['rps']:.2f} RPS`** (Active Blocking SQLi), vượt xa ngưỡng SLA `>= 150 RPS`.
+
+![Hình 4.4: Thông lượng xử lý đồng thời (RPS) của WAF Gateway dưới tải ASGI C = 1..50](figures/fig3_concurrency_throughput_v2.png)
+
+"""
+        txt = txt[:s46_start] + new_s46 + txt[s463_start:]
 
     # Refresh Sections 4.7.3 .. 4.8 from live JSONs
     s473_start = txt.find("### 4.7.3.")
@@ -425,24 +529,15 @@ Chương 4 đã cung cấp đầy đủ bằng chứng định lượng trung th
             "Nhằm bảo đảm tính khách quan tuyệt đối và loại bỏ hoàn toàn nguy cơ rò rỉ dữ liệu Train/Test, toàn bộ thực nghiệm của **Blue Team Hybrid** áp dụng phân tách theo mã băm chuẩn hóa (**Canonical Hash Disjoint Split**) bảo đảm `0` mẫu trùng lặp giữa các tập (Bảng 4.1):",
         ),
         ("*Bảng 4.1: Tổng hợp 4 bộ dữ liệu và kịch bản kiểm định thực nghiệm Blue Team v2.0 + Red Team*", "*Bảng 4.1: Tổng hợp 4 bộ dữ liệu và kịch bản kiểm định thực nghiệm Blue Team Hybrid + Red Team*"),
-        ("(`32.330` gốc + `1.185` Phase E)", "(`32.330` bộ nền + `1.185` đối kháng sạch)"),
+        ("(`32.330` gốc + `1.185` Phase E)", "(gồm bộ nền, đối kháng sạch, SSRF & Hard-Benign)"),
+        ("5 lớp: Benign, SQLi, XSS, Path, CMD", "6 lớp: Benign, SQLi, XSS, Path, CMD, SSRF"),
         ("Strange v3.3 (`38`) & Blind Vault v2 (`30`)", "Strange Suite (`38`) & Blind Held-Out Vault (`30`)"),
         ("Strange v3.3 (`38` x 3 = `114` ep), Blind Vault v2 (`30` ca khóa SHA-256)", "Strange Suite (`38` x 3 = `114` ep), Blind Held-Out Vault (`30` ca khóa SHA-256)"),
         ("hiệu chuẩn Isolation Forest v2.0.", "hiệu chuẩn Isolation Forest."),
-        ("## 4.2. Thực Nghiệm Đa Mô Hình Học Máy và Lựa Chọn Champion XGBoost v2.0", "## 4.2. Thực Nghiệm Đa Mô Hình Học Máy và Lựa Chọn Champion XGBoost"),
-        ("**Champion Cost-Sensitive Regularized XGBoost v2.0**", "**Champion Cost-Sensitive Regularized XGBoost**"),
-        ("**Luận chứng khoa học lựa chọn Champion Cost-Sensitive Regularized XGBoost v2.0 (`xgb_v2.ubj`):**", "**Luận chứng khoa học lựa chọn Champion Cost-Sensitive Regularized XGBoost (`xgb_v2.ubj`):**"),
-        ("XGBoost v2.0 xuất trực tiếp", "XGBoost xuất trực tiếp"),
-        ("hạ **FPR Zero-Shot trên CSIC 2010 từ 29.60% (v1.0) xuống 0.00% (Operational T=80 v3.3)**.", "hạ **FPR Zero-Shot trên CSIC 2010 từ 29.60% (Baseline RF 17-D) xuống 0.00% (Operational T=80)**."),
-        ("### 4.2.2. Ma trận nhầm lẫn của Champion XGBoost v2.0", "### 4.2.2. Ma trận nhầm lẫn của Champion XGBoost"),
-        ("## 4.3. Đánh Giá Tầng Phát Hiện Dị Biệt Không Giám Sát (Calibrated Isolation Forest v2.0)", "## 4.3. Đánh Giá Tầng Phát Hiện Dị Biệt Không Giám Sát (Calibrated Isolation Forest)"),
-        ("*Bảng 4.4: Hiệu năng hiệu chuẩn phân vị của Calibrated Isolation Forest v2.0 (`iforest_v2.npz`)*", "*Bảng 4.4: Hiệu năng hiệu chuẩn phân vị của Calibrated Isolation Forest (`iforest_v2.npz`)*"),
-        ("Cải Thiện So Với v1.0 (`5.88%`)", "Cải Thiện So Với Baseline (`5.88%`)"),
-        ("nhanh hơn khoảng **100 lần** so với bản scikit-learn `.joblib` ở v1.0 (`9.77 ms`).", "nhanh hơn khoảng **100 lần** so với mô hình scikit-learn `.joblib` cơ sở (`9.77 ms`)."),
-        ("### 4.6.1. Micro-benchmark nội bộ từng thành phần (500 vòng lặp thực trên Gateway v2.0)", "### 4.6.1. Micro-benchmark nội bộ từng thành phần (500 vòng lặp thực trên WAF Gateway)"),
-        ("| Thành Phần Pipeline WAF Gateway v2.0 |", "| Thành Phần Pipeline WAF Gateway |"),
-        ("**Tổng AI Pipeline (`26-D + XGBoost v2 + IForest v2`)**", "**Tổng AI Pipeline (`26-D + XGBoost + IForest`)**"),
-        ("*Bảng 4.9: Thông lượng (RPS) và độ trễ phân vị của WAF Gateway v2.0 dưới tải đồng thời ASGI*", "*Bảng 4.9: Thông lượng (RPS) và độ trễ phân vị của WAF Gateway dưới tải đồng thời ASGI*"),
+        ("**`350+` bài test tự động PASS 100%**", "**`450+` bài test tự động PASS**"),
+        ("26-D", f"{feat_dim}-D"),
+        ("26 đặc trưng", f"{feat_dim} đặc trưng"),
+        ("ML >= 90", "ML >= 93"),
         ("(19 findings Blue Team v1.0->v2.0 và 7 findings Red Team/AI Arena)", "(19 findings phân hệ Blue Team và 7 findings phân hệ Red Team/AI Arena)"),
         ("## 4.7. Thực Nghiệm Đối Kháng Trực Tiếp Red Team DQN vs Blue Team v2.0 & Cyber Kill Chain", "## 4.7. Thực Nghiệm Đối Kháng Trực Tiếp Red Team DQN vs Blue Team Hybrid & Cyber Kill Chain"),
         ("### 4.7.1. Kết quả đối đầu trực tiếp (`attack-lab/runner.py` vs WAF Gateway v2.0 + Bookie API)", "### 4.7.1. Kết quả đối đầu trực tiếp (`attack-lab/runner.py` vs WAF Gateway + Bookie API)"),
@@ -464,11 +559,24 @@ def prepare_chapter1_markdown(raw_md: str, m: dict[str, Any] | None = None) -> s
         if60_rec = float(ab_a60["recall_pct"])
         if60_lat = float(ab_a60["avg_latency_ms"])
         gain_60 = if60_rec / 5.88
+        xm = m["xgb_meta"]["metrics"]
+        xgb_acc = float(xm["test_accuracy"]) * 100.0
+        xgb_f1 = float(xm["test_f1_macro"]) * 100.0
+        xgb_raw_ms = float(m["xgb_meta"]["latency_benchmark"]["mean_ms"])
+        xgb_gw_ms = float(m["perf"]["component_microbenchmark"]["components"]["ml_detector_xgb_v2"]["mean_ms"])
+        d2_te_s = _fmt_vi(int(m["leak"]["datasets"]["defense_v2_test"]["row_count"]))
+        feat_dim = int(m["xgb_meta"].get("feature_count", 27))
     else:
         if_kb = 147.0
         if60_rec = 49.0
         if60_lat = 0.507
         gain_60 = if60_rec / 5.88
+        xgb_acc = 99.13
+        xgb_f1 = 98.70
+        xgb_raw_ms = 0.707
+        xgb_gw_ms = 0.159
+        d2_te_s = "7.167"
+        feat_dim = 27
     txt = raw_md
     replacements = [
         (
@@ -477,7 +585,7 @@ def prepare_chapter1_markdown(raw_md: str, m: dict[str, Any] | None = None) -> s
         ),
         (
             "Kế thừa nghiên cứu nền tảng của C. Torrano-Gimenez et al. (Wiley SCN 2015) **[Ref 15]** và khắc phục hoàn toàn hiện tượng lệch phân phối huấn luyện–vận hành (**Training-Serving Skew**), phiên bản **Blue Team v2.0** mở rộng từ không gian 17 chiều ban đầu lên **Không gian 26 đặc trưng thống nhất (`extract_26_from_http`)** dùng chung 100% giữa quá trình huấn luyện và suy luận thực tế:",
-            "Dựa trên nghiên cứu nền tảng của C. Torrano-Gimenez et al. (Wiley SCN 2015) **[Ref 15]** và nhằm khắc phục triệt để hiện tượng lệch phân phối huấn luyện–vận hành (**Training-Serving Skew**), hệ thống **Blue Team Hybrid** sử dụng **Không gian 26 đặc trưng thống nhất (`extract_26_from_http`)** (mở rộng 9 đặc trưng ngữ cảnh chống báo động giả và chống né tránh bên cạnh 17 đặc trưng hình thái/cú pháp cơ bản) dùng chung 100% giữa quá trình huấn luyện và suy luận thực tế:",
+            f"Dựa trên nghiên cứu nền tảng của C. Torrano-Gimenez et al. (Wiley SCN 2015) **[Ref 15]** và nhằm khắc phục triệt để hiện tượng lệch phân phối huấn luyện–vận hành (**Training-Serving Skew**), hệ thống **Blue Team Hybrid** sử dụng **Không gian {feat_dim} đặc trưng thống nhất (`extract_{feat_dim}_from_http`)** (mở rộng {feat_dim - 17} đặc trưng ngữ cảnh, chống báo động giả và phát hiện SSRF bên cạnh 17 đặc trưng hình thái/cú pháp cơ bản) dùng chung 100% giữa quá trình huấn luyện và suy luận thực tế:",
         ),
         (
             "### 1.3.2. Học máy có giám sát — Gradient Boosted Decision Trees (XGBoost v2.0) vs Random Forest",
@@ -488,6 +596,12 @@ def prepare_chapter1_markdown(raw_md: str, m: dict[str, Any] | None = None) -> s
             "- **Ưu thế kỹ thuật vượt trội ở Blue Team v2.0–v3.3:** XGBoost v2.0 hỗ trợ tuần tự hóa",
             "- **Ưu thế kỹ thuật vượt trội trong kiến trúc Blue Team Hybrid:** XGBoost hỗ trợ tuần tự hóa",
         ),
+        ("`0.439 ms/req`", f"`{xgb_raw_ms:.3f} ms/req`"),
+        ("`0.618 ms`", f"`{xgb_gw_ms:.3f} ms`"),
+        ("N = 6.929", f"N = {d2_te_s}"),
+        ("**99.16%**", f"**{xgb_acc:.2f}%**"),
+        ("**98.77%**", f"**{xgb_f1:.2f}%**"),
+        ("S_ml >= 90.0", "S_ml >= 93.0"),
         (
             "### 1.3.3. Học máy không giám sát — Calibrated Isolation Forest v2.0 (Zero-Pickle NPZ)",
             "### 1.3.3. Học máy không giám sát — Calibrated Isolation Forest (Zero-Pickle NPZ)",
@@ -507,8 +621,14 @@ def prepare_chapter1_markdown(raw_md: str, m: dict[str, Any] | None = None) -> s
         ),
         (
             "định hình toàn bộ nền tảng cho kiến trúc **Blue Team v2.0–v3.3** (Unified 26-D Feature Vector + Per-Parameter Max-Pooling, Zero-Pickle XGBoost v2.0 + Calibrated Isolation Forest v2.0,",
-            "định hình toàn bộ nền tảng cho kiến trúc **Blue Team Hybrid** (Unified 26-D Feature Vector + Per-Parameter Max-Pooling, Zero-Pickle XGBoost + Calibrated Isolation Forest,",
+            f"định hình toàn bộ nền tảng cho kiến trúc **Blue Team Hybrid** (Unified {feat_dim}-D Feature Vector + Per-Parameter Max-Pooling, Zero-Pickle XGBoost + Calibrated Isolation Forest,",
         ),
+        ("26-D", f"{feat_dim}-D"),
+        ("26 CHIỀU", f"{feat_dim} CHIỀU"),
+        ("26 Đặc trưng", f"{feat_dim} Đặc trưng"),
+        ("26 đặc trưng", f"{feat_dim} đặc trưng"),
+        ("26 chiều", f"{feat_dim} chiều"),
+        ("extract_26_from_http", f"extract_{feat_dim}_from_http"),
     ]
     for old_s, new_s in replacements:
         txt = txt.replace(old_s, new_s)
@@ -519,26 +639,29 @@ def prepare_chapter2_markdown(raw_md: str) -> str:
     """Canonicalize Chapter 2 to final-state architecture without version history or git handles."""
     txt = raw_md
     replacements = [
-        (
-            "2. **Hệ thống Phòng thủ Chủ động Blue Team (`gateway` + `ml-engine` + `dashboard` — tiến hóa v2.0 -> v3.3):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures** (tiến hóa từ 16 luật nền v2.0 -> 26 luật v3.2 -> 28 luật v3.3), bộ trích xuất thống nhất 26 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost v2.0 (UBJSON)** + **Calibrated Isolation Forest v2.0 (NPZ)**,",
-            "2. **Hệ thống Phòng thủ Chủ động Blue Team Hybrid (`gateway` + `ml-engine` + `dashboard`):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures**, bộ trích xuất thống nhất 26 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost (UBJSON)** + **Calibrated Isolation Forest (NPZ)**,",
-        ),
+        ("2. **Hệ thống Phòng thủ Chủ động Blue Team (`gateway` + `ml-engine` + `dashboard` — tiến hóa v2.0 -> v3.3):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures** (tiến hóa từ 16 luật nền v2.0 -> 26 luật v3.2 -> 28 luật v3.3), bộ trích xuất thống nhất 26 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost v2.0 (UBJSON)** + **Calibrated Isolation Forest v2.0 (NPZ)**,", "2. **Hệ thống Phòng thủ Chủ động Blue Team Hybrid (`gateway` + `ml-engine` + `dashboard`):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures**, bộ trích xuất thống nhất 27 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost (UBJSON)** + **Calibrated Isolation Forest (NPZ)**,"),
         (
             "mô hình PyTorch Dueling Double-DQN (`pentest_dqn_v2.pt` 74-D/36-action kế thừa từ `evasion_agent.pt` 40-D/14-action)",
             "mô hình PyTorch Dueling Double-DQN (`pentest_dqn_v2.pt` 74-D/36-action cùng cấu hình đối chứng `evasion_agent.pt` 40-D/14-action)",
         ),
-        ("Tầng 2: `XGBoost v2.0` (26-D UBJSON + Per-Parameter Max-Pooling). Tầng 3: `Calibrated IForest v2.0` (26-D NPZ).", "Tầng 2: `XGBoost` (26-D UBJSON + Per-Parameter Max-Pooling). Tầng 3: `Calibrated IForest` (26-D NPZ)."),
+        ("Tầng 2: `XGBoost v2.0` (26-D UBJSON + Per-Parameter Max-Pooling). Tầng 3: `Calibrated IForest v2.0` (26-D NPZ).", "Tầng 2: `XGBoost` (27-D UBJSON + Per-Parameter Max-Pooling). Tầng 3: `Calibrated IForest` (27-D NPZ)."),
+        ("ML >= 90", "ML >= 93"),
         ("lập Đồ thị Tấn công MDP (nâng cấp từ 40-D/14-A lên **74-D state, 36 actions**)", "lập Đồ thị Tấn công MDP (**74-D state, 36 actions**)"),
         ("-> [PyTorch Dueling-DQN v2 (pentest_dqn_v2.pt, SHA-256 + weights_only=True)]   |", "-> [PyTorch Dueling-DQN (pentest_dqn_v2.pt, SHA-256 + weights_only=True)]      |"),
         ("|  | WAF GATEWAY v3.3 (FastAPI Async, 0.0.0.0:8000, Pure ASGI + Thread Offload)|  |", "|  | WAF GATEWAY (FastAPI Async, 0.0.0.0:8000, Pure ASGI + Thread Offload)    |  |"),
         ("| Hạng Mục | Máy 1 — Blue Team (`vcongggggg` / Nguyễn Văn Công) | Máy 2 — Red Team (`naocavang08` / Nguyễn Minh) |", "| Hạng Mục | Máy 1 — Blue Team (Ngô Văn Công) | Máy 2 — Red Team (Nguyễn Công Minh) |"),
-        ("(Dataset v2, 26-D, XGBoost v2, IForest v2)", "(Dataset `defense_v2`, 26-D, XGBoost, IForest)"),
+        ("(Dataset v2, 26-D, XGBoost v2, IForest v2)", "(Dataset `defense_v2`, 27-D, XGBoost, IForest)"),
         ("(Task 10.1 Recon, Task 10.2 AttackGraph MDP, Task 10.3 Semantic Tamper & PyTorch DQN `evasion_agent.pt`, Task 10.4 CLI Runner)", "(OpenAPI Recon `recon.py`, AttackGraph MDP, Semantic Tamper & PyTorch DQN `pentest_dqn_v2.pt`, CLI Runner)"),
         ("## 2.3. Thiết Kế Chi Tiết Đường Ống WAF Gateway v2.0", "## 2.3. Thiết Kế Chi Tiết Đường Ống WAF Gateway"),
-        ("26-D Extraction, XGBoost v2.0, IForest v2.0)", "26-D Extraction, XGBoost, IForest)"),
+        ("26-D Extraction, XGBoost v2.0, IForest v2.0)", "27-D Extraction, XGBoost, IForest)"),
         ("Ngoài 16 luật nền v2.0, hệ thống mở rộng lên **28 luật** gồm", "Bộ **28 luật gia cố** kết hợp 16 luật tiêm mã cốt lõi cùng"),
         ("Mọi mô hình AI trong Blue Team v2.0 (`xgb_v2.ubj` và `iforest_v2.npz`)", "Mọi mô hình AI trong Blue Team Hybrid (`xgb_v2.ubj` và `iforest_v2.npz`)"),
+        ("7 đặc trưng từ khóa & mẫu cú pháp 4 họ tấn công (`sql_keyword_count`, `xss_keyword_count`, `sqli_regex_matches`, `xss_regex_matches`, `path_traversal_matches`, `cmd_keyword_count`, `cmd_regex_matches`).", "8 đặc trưng từ khóa & mẫu cú pháp 5 họ tấn công (`sql_keyword_count`, `xss_keyword_count`, `sqli_regex_matches`, `xss_regex_matches`, `path_traversal_matches`, `cmd_keyword_count`, `cmd_regex_matches`, `ssrf_regex_matches`)."),
         ("- 7 đặc trưng ngữ cảnh & cấu trúc v2.0 (", "- 7 đặc trưng ngữ cảnh & cấu trúc ("),
+        ("26 đặc trưng chuẩn tắc", "27 đặc trưng chuẩn tắc"),
+        ("26 trường", "27 trường"),
+        ("26 Đặc trưng", "27 Đặc trưng"),
+        ("26-D", "27-D"),
         ("1. **Module Trinh sát Tự động (`attack-lab/agent/recon.py` — Task 10.1):**", "1. **Module Trinh sát Tự động (`attack-lab/agent/recon.py`):**"),
         ("2. **Môi trường Đồ thị Tấn công (`attack-lab/environment/` — Task 10.2 & v3.3):** Biểu diễn tập endpoint thành đồ thị có hướng `AttackGraph`, nâng cấp từ nguyên mẫu **40 chiều / 14 hành động** lên **74 chiều trạng thái (`74-D`) và 36 hành động rời rạc (`36` actions)**", "2. **Môi trường Đồ thị Tấn công (`attack-lab/environment/`):** Biểu diễn tập endpoint thành đồ thị có hướng `AttackGraph` với **74 chiều trạng thái (`74-D`) và 36 hành động rời rạc (`36` actions)**"),
         ("3. **Động cơ Biến dị & PyTorch Dueling Double-DQN (`evasion.py`, `tools.py`, `runner.py` — Task 10.3, 10.4 & Phase E):**", "3. **Động cơ Biến dị & PyTorch Dueling Double-DQN (`evasion.py`, `tools.py`, `runner.py`):**"),
@@ -574,6 +697,11 @@ def prepare_chapter3_markdown(raw_md: str) -> str:
         ("4. **`attack-lab/runner.py`, `models/pentest_dqn_v2.pt` & `models/evasion_agent.pt` (Task 10.4 & Phase E):**", "4. **`attack-lab/runner.py`, `models/pentest_dqn_v2.pt` & `models/evasion_agent.pt`:**"),
         ("+ `XGBoost v2.0` + `IForest v2.0`", "+ `XGBoost` + `IForest`"),
         ("điểm `Rule / XGBoost v2.0 / IForest v2.0` thật.", "điểm `Rule / XGBoost / IForest` thật."),
+        ("ML >= 90", "ML >= 93"),
+        ("26 Đặc Trưng", "27 Đặc Trưng"),
+        ("26 đặc trưng", "27 đặc trưng"),
+        ("26-D", "27-D"),
+        ("extract_26_from_http", "extract_27_from_http"),
     ]
     for old_s, new_s in replacements:
         txt = txt.replace(old_s, new_s)
@@ -583,16 +711,45 @@ def prepare_chapter3_markdown(raw_md: str) -> str:
 def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
     """Canonicalize Chapter 5 and ensure summary metrics match live JSON artifacts."""
     ab_hy = m["abl"]["modes"]["hybrid"]
+    ab_ml = m["abl"]["modes"]["ml_only"]
+    ab_a60 = m["abl"]["anomaly_detection_at_60"]
     e2e = m["lat"]["http_e2e_latency_ms"]
+    leak = m["leak"]
+    d2_tot = int(leak["metadata"]["defense_v2_total_rows"])
+    d2_tr = int(leak["datasets"]["defense_v2_train"]["row_count"])
+    d2_va = int(leak["datasets"]["defense_v2_val"]["row_count"])
+    d2_te = int(leak["datasets"]["defense_v2_test"]["row_count"])
+    c50_rps = float(m["perf"]["concurrency_benchmark"]["benign_passthrough"][-1]["rps"])
+    c50_att_rps = float(m["perf"]["concurrency_benchmark"]["attack_blocking_403"][-1]["rps"])
+    pm_op = m["csic_tax"]["parallel_metrics"]["operational_decision_engine_t80"]
+    pm_lo = m["csic_tax"]["parallel_metrics"]["loose_monitoring"]
+    td_on = m["csic_tienda1"]["operational_decision_engine_t80"]["hybrid_plus_tienda1_schema_strict"]
+    td_gb = float(td_on["group_b_parameter_tampering"]["recall_pct"])
+    td_ov = float(td_on["overall_1500"]["recall_pct"])
+    feat_dim = int(m["xgb_meta"].get("feature_count", 27))
+    delta_f1 = ab_hy["f1_score_pct"] - ab_ml["f1_score_pct"]
+    delta_rec = ab_hy["recall_pct"] - ab_ml["recall_pct"]
+
     txt = raw_md
     txt = txt.replace("0.803 ms/req", f"{ab_hy['avg_latency_ms']:.3f} ms/req")
     txt = txt.replace("P95 1.465 ms", f"P95 {ab_hy['p95_latency_ms']:.3f} ms")
     txt = txt.replace("0.803 ms", f"{ab_hy['avg_latency_ms']:.3f} ms")
     txt = txt.replace("4.138 ms", f"{e2e['mean_ms']:.3f} ms")
     txt = txt.replace("p50 = 3.777 ms", f"p50 = {e2e['p50_ms']:.3f} ms")
+    txt = txt.replace("47.372", _fmt_vi(d2_tot)).replace("33.515", _fmt_vi(d2_tr))
+    txt = txt.replace("6.928", _fmt_vi(d2_va)).replace("6.929", _fmt_vi(d2_te))
+    txt = txt.replace("98.86%", f"{ab_hy['f1_score_pct']:.2f}%").replace("97.75%", f"{ab_hy['recall_pct']:.2f}%")
+    txt = txt.replace("0.9775", f"{ab_hy['youden_j']:.4f}")
+    txt = txt.replace("97.50%", f"{ab_ml['f1_score_pct']:.2f}%").replace("95.12%", f"{ab_ml['recall_pct']:.2f}%")
+    txt = txt.replace("+1.36%", f"{delta_f1:+.2f}%").replace("+2.63%", f"{delta_rec:+.2f}%")
+    txt = txt.replace("253–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS")
+    txt = txt.replace("250–340 RPS", f"{c50_att_rps:.0f}–{c50_rps:.0f} RPS")
+    txt = txt.replace("16.40%", f"{pm_op['overall_1500_recall_pct']:.2f}%").replace("17.27%", f"{pm_lo['overall_1500_recall_pct']:.2f}%")
+    txt = txt.replace("66.54%", f"{td_gb:.2f}%").replace("71.47%", f"{td_ov:.2f}%")
+    txt = txt.replace("57.75%", f"{ab_a60['recall_pct']:.2f}%")
     replacements = [
         ("**Blue Team v3.3 (Nguyễn Văn Công)**", "**Blue Team Hybrid (Ngô Văn Công)**"),
-        ("`32.330` gốc v2.0 + `1.185` Phase E sạch", "`32.330` bộ nền + `1.185` mẫu đối kháng sạch"),
+        ("`32.330` gốc v2.0 + `1.185` Phase E sạch", "bộ nền, đối kháng sạch, SSRF & Hard-Benign chuẩn hóa"),
         ("`Strange Suite v3.3` và `Blind Held-Out Vault v2`", "`Strange Suite` và `Blind Held-Out Vault`"),
         ("3. **Chứng minh định lượng sức mạnh Phòng thủ Tiến hóa 4 Tầng (4-Tier Evolution & Defense-in-Depth):**", "3. **Chứng minh định lượng sức mạnh Phòng thủ Lai 4 Tầng (4-Tier Hybrid Defense-in-Depth):**"),
         ("**Hybrid Defense v3.3**", "**Hybrid Defense**"),
@@ -601,6 +758,9 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
         ("bị Hybrid v3.0 chặn `100.0% (45/45)`, **Hybrid v3.3 chặn `100.00% (114/114)` trên cả 6 ô `Strange Suite v3.3`**, và trên **`Blind Held-Out Vault v2`** đạt **`28/30` Static (`26/30` DQN)** ở lượt đo đơn khóa SHA-256 đầu tiên và **`30/30 (100.00%)` trên cả 6 ô Hybrid** sau kiểm chứng `postfix2`.", "bị **Hybrid Defense** chặn `100.0% (45/45)` (`Familiar`), chặn **`100.00% (114/114)` trên cả 6 ô `Strange Suite`**, và trên **`Blind Held-Out Vault`** đạt **`28/30` Static (`26/30` DQN)** ở lượt đo đơn khóa SHA-256 đầu tiên và **`30/30 (100.00%)` trên cả 6 ô Hybrid** sau khi hoàn thiện bộ luật."),
         ("WAF Blue Team v2.0: tự động thu thập các mẫu cận biên hoặc biến thể mới phát sinh để tái huấn luyện định kỳ XGBoost v2.0", "WAF Blue Team Hybrid: tự động thu thập các mẫu cận biên hoặc biến thể mới phát sinh để tái huấn luyện định kỳ XGBoost"),
         ("**Blue Team v2.0**", "**Blue Team Hybrid**"),
+        ("26 đặc trưng", f"{feat_dim} đặc trưng"),
+        ("26-D", f"{feat_dim}-D"),
+        ("extract_26_from_http", f"extract_{feat_dim}_from_http"),
     ]
     for old_s, new_s in replacements:
         txt = txt.replace(old_s, new_s)
@@ -618,6 +778,15 @@ def prepare_ref_appendix_markdown(raw_md: str) -> str:
         ("Cú pháp OWASP (v2.0)", "Cú pháp OWASP (CMD)"),
         ("Ngữ cảnh v2.0", "Ngữ cảnh & Cấu trúc"),
         ("Chống FP v2.0", "Chống FP (Ngữ cảnh)"),
+        ("253–340 RPS @ C=50", "231–306 RPS @ C=50"),
+        ("## PHỤ LỤC C: ĐẶC TẢ ĐẦY ĐỦ VECTOR 26 ĐẶC TRƯNG THỐNG NHẤT (UNIFIED 26-D FEATURE VECTOR)", "## PHỤ LỤC C: ĐẶC TẢ ĐẦY ĐỦ VECTOR 27 ĐẶC TRƯNG THỐNG NHẤT (UNIFIED 27-D FEATURE VECTOR)"),
+        ("Toàn bộ 26 đặc trưng dưới đây", "Toàn bộ 27 đặc trưng dưới đây"),
+        ("26-D", "27-D"),
+        (
+            "| 26 | `protocol_complexity_score` | Ngữ cảnh & Cấu trúc | Độ phức tạp cấu trúc giao thức lồng nhau (GraphQL nesting, SOAP envelope, JSON sâu). |",
+            "| 26 | `protocol_complexity_score` | Ngữ cảnh & Cấu trúc | Độ phức tạp cấu trúc giao thức lồng nhau (GraphQL nesting, SOAP envelope, JSON sâu). |\n"
+            "| 27 | `ssrf_regex_matches` | Cú pháp OWASP (SSRF) | Số mẫu payload SSRF khớp (IP nội bộ `127.0.0.1`/RFC1918, metadata `169.254.169.254`, `file://`, `gopher://`). |",
+        ),
         (
             '* **[Ref 13]** Research Team, "A Dual-Stage Hybrid Pipeline for Web Application Firewall using Machine Learning," *MDPI Electronics*, vol. 14, no. 3, p. 512, 2025.',
             '* **[Ref 13]** A. Shaheed and M.-B. Kurdy, "Web Application Firewall Using Machine Learning and Features Engineering," *Security and Communication Networks*, vol. 2022, Art. no. 5280158, 2022.',
@@ -1866,12 +2035,17 @@ def build_front_matter(doc: Document, m: dict[str, Any]) -> None:
 
     # 3. DANH MỤC HÌNH ẢNH
     _add_front_matter_title(doc, "DANH MỤC HÌNH ẢNH", page_break=True)
+    d2_tot_s = _fmt_vi(int(m["leak"]["metadata"]["defense_v2_total_rows"]))
+    d2_te_s = _fmt_vi(int(m["leak"]["datasets"]["defense_v2_test"]["row_count"]))
+    feat_dim = int(m["xgb_meta"].get("feature_count", 27))
+    c50_rps = float(m["perf"]["concurrency_benchmark"]["benign_passthrough"][-1]["rps"])
+    c50_att_rps = float(m["perf"]["concurrency_benchmark"]["attack_blocking_403"][-1]["rps"])
     fig_rows = [
         ["Hình 2.1", "Sơ đồ kiến trúc tổng thể Thao trường An ninh Đối kháng Phân tán 2 Máy (Blue Team Hybrid & Red Team Offensive AI)", "Chương 2 (Mục 2.2)"],
         ["Hình 2.2", "Luồng xử lý phân tích đa tầng và ra quyết định tại WAF Gateway", "Chương 2 (Mục 2.3)"],
         ["Hình 2.3", "Vòng lặp Tác tử Pentest Tự hành PyTorch Dueling Double-DQN (74-D State, 36 Actions, 4-Stage Curriculum)", "Chương 2 (Mục 2.5)"],
-        ["Hình 4.1", "Đối sánh 5 mô hình học máy trên tập kiểm thử Zero-Leakage defense_v2 (N = 6.929)", "Chương 4 (Mục 4.2.1)"],
-        ["Hình 4.1b", "Ma trận nhầm lẫn XGBoost (N = 6.929) và Đối sánh Độ trễ Nội bộ so với HTTP 2-Hop Thực tế (CSIC N = 3.000)", "Chương 4 (Mục 4.2.2)"],
+        ["Hình 4.1", f"Đối sánh 5 mô hình học máy trên tập kiểm thử Zero-Leakage defense_v2 (N = {d2_te_s})", "Chương 4 (Mục 4.2.1)"],
+        ["Hình 4.1b", f"Ma trận nhầm lẫn XGBoost (N = {d2_te_s}) và Đối sánh Độ trễ Nội bộ so với HTTP 2-Hop Thực tế (CSIC N = 3.000)", "Chương 4 (Mục 4.2.2)"],
         ["Hình 4.2", "Kết quả Ablation Study 4 cấu hình phòng thủ và độ trễ cô lập", "Chương 4 (Mục 4.4)"],
         ["Hình 4.3", "Đối sánh hiệu năng & bảo mật giữa Baseline (RF 17-D) và Blue Team Hybrid", "Chương 4 (Mục 4.5)"],
         ["Hình 4.4", "Thông lượng xử lý đồng thời (RPS) của WAF Gateway dưới tải ASGI C = 1..50", "Chương 4 (Mục 4.6.2)"],
@@ -1898,8 +2072,8 @@ def build_front_matter(doc: Document, m: dict[str, Any]) -> None:
         ["Bảng 2.5", "8 nhóm lỗ hổng Web API trong Bookie Bookstore (vulnerable-api)", "Chương 2 (Mục 2.4)"],
         ["Bảng 3.1", "Ngăn xếp công nghệ triển khai thực tế của PBL6 (Blue Team Hybrid + Red Team)", "Chương 3 (Mục 3.1)"],
         ["Bảng 4.1", "Tổng hợp 4 bộ dữ liệu và kịch bản kiểm định thực nghiệm Blue Team + Red Team", "Chương 4 (Mục 4.1.2)"],
-        ["Bảng 4.2", "Kết quả đối sánh 5 thuật toán học máy trên tập Test defense_v2 (N = 6.929)", "Chương 4 (Mục 4.2.1)"],
-        ["Bảng 4.3", "Ma trận nhầm lẫn thực tế của xgb_v2.ubj trên tập Test defense_v2 (N = 6.929)", "Chương 4 (Mục 4.2.2)"],
+        ["Bảng 4.2", f"Kết quả đối sánh 5 thuật toán học máy trên tập Test defense_v2 (N = {d2_te_s})", "Chương 4 (Mục 4.2.1)"],
+        ["Bảng 4.3", f"Ma trận nhầm lẫn thực tế của xgb_v2.ubj trên tập Test defense_v2 (N = {d2_te_s})", "Chương 4 (Mục 4.2.2)"],
         ["Bảng 4.4", "Hiệu năng hiệu chuẩn phân vị của Calibrated Isolation Forest (iforest_v2.npz)", "Chương 4 (Mục 4.3)"],
         ["Bảng 4.5", "Ma trận đối sánh thực nghiệm Ablation Study — Blue Team Hybrid (N = 1000)", "Chương 4 (Mục 4.4)"],
         ["Bảng 4.6", "Tỷ lệ chặn theo từng họ lỗ hổng của Hybrid Defense (benchmark_1000_diverse)", "Chương 4 (Mục 4.4)"],
@@ -1936,14 +2110,14 @@ def build_front_matter(doc: Document, m: dict[str, Any]) -> None:
         ["iForest", "Isolation Forest", "Thuật toán học không giám sát phát hiện dị biệt Zero-Day (iforest_v2.npz)"],
         ["MDP", "Markov Decision Process", "Quy trình quyết định Markov mô hình hóa chuỗi tấn công né tránh WAF"],
         ["ReDoS", "Regular Expression Denial of Service", "Tấn công từ chối dịch vụ bằng biểu thức chính quy quay lui bậc hai"],
-        ["RPS", "Requests Per Second", "Thông lượng yêu cầu xử lý mỗi giây (đạt 253–340 RPS @ C=50)"],
+        ["RPS", "Requests Per Second", f"Thông lượng yêu cầu xử lý mỗi giây (đạt {c50_att_rps:.0f}–{c50_rps:.0f} RPS @ C=50)"],
         ["SLA", "Service Level Agreement", "Cam kết hiệu năng (Inline <= 1.5 ms, 2-Hop HTTP E2E <= 5.5 ms, >= 150 RPS)"],
         ["SOC", "Security Operations Center", "Trung tâm điều hành và giám sát an ninh mạng thời gian thực"],
         ["SQLi / XSS", "SQL Injection / Cross-Site Scripting", "Hai họ lỗ hổng tiêm mã cơ sở dữ liệu và kịch bản chéo trang phổ biến"],
         ["UBJSON / NPZ", "Universal Binary JSON / NumPy Zip", "Hai định dạng tuần tự hóa Zero-Pickle an toàn cho XGBoost và IForest"],
         ["WAF", "Web Application Firewall", "Tường lửa ứng dụng web Tầng 7 bảo vệ Web API"],
         ["WAL", "Write-Ahead Logging", "Chế độ nhật ký đồng thời SQLite kết hợp Group Commit không khóa nghẽn"],
-        ["XAI", "Explainable Artificial Intelligence", "Trí tuệ nhân tạo giải trình qua vector 26-D và điểm từng tầng phòng thủ"],
+        ["XAI", "Explainable Artificial Intelligence", f"Trí tuệ nhân tạo giải trình qua vector {feat_dim}-D và điểm từng tầng phòng thủ"],
         ["XGBoost", "Extreme Gradient Boosting", "Mô hình Champion Cost-Sensitive Regularized GBDT (xgb_v2.ubj)"],
     ]
     add_styled_table(
@@ -1960,9 +2134,9 @@ def build_front_matter(doc: Document, m: dict[str, Any]) -> None:
     assign_rows = [
         ["1", "Khảo sát 20 tài liệu học thuật, chuẩn OWASP API Top 10 (2023), NIST SP 800-115 & kiến trúc Cyber Range 2 máy", "Ngô Văn Công (Blue Team)\nNguyễn Công Minh (Red Team)"],
         ["2", "Thiết kế & hiện thực ứng dụng mục tiêu Bookie Bookstore (Django, 8 lỗ hổng OWASP, OpenAPI 3.0, loopback 127.0.0.1:5000)", "Ngô Văn Công (Blue Team)"],
-        ["3", "Xây dựng tập dữ liệu Zero-Leakage defense_v2 (47.372 mẫu), bộ 26 đặc trưng thống nhất, XGBoost (UBJ) & IForest (NPZ)", "Ngô Văn Công (Blue Team)"],
+        ["3", f"Xây dựng tập dữ liệu Zero-Leakage defense_v2 ({d2_tot_s} mẫu), bộ {feat_dim} đặc trưng thống nhất, XGBoost (UBJ) & IForest (NPZ)", "Ngô Văn Công (Blue Team)"],
         ["4", "Xây dựng WAF Gateway Async (28 Hardened Rules, Multi-Protocol, OpenAPI Schema, 5 OWASP API Guards, Rate Limit, WAL)", "Ngô Văn Công (Blue Team)"],
-        ["5", "Xây dựng SOC Command Center & Server-Side BFF Proxy (Next.js 14, 100% số liệu thật, Kill Chain, 26-D XAI, Docker Hardening & CI)", "Ngô Văn Công (Blue Team)"],
+        ["5", f"Xây dựng SOC Command Center & Server-Side BFF Proxy (Next.js 14, 100% số liệu thật, Kill Chain, {feat_dim}-D XAI, Docker Hardening & CI)", "Ngô Văn Công (Blue Team)"],
         ["6", "Xây dựng module trinh sát OpenAPI (recon.py có cycle guard) và môi trường Đồ thị Tấn công MDP (74-D state / 36 actions)", "Nguyễn Công Minh (Red Team)"],
         ["7", "Phát triển bộ biến dị bảo toàn ngữ nghĩa (evasion.py) & huấn luyện PyTorch Dueling Double-DQN 4 giai đoạn (800 episodes, SHA-256)", "Nguyễn Công Minh (Red Team)"],
         ["8", "Phát triển Đấu Trường AI trực quan (/arena SSE Cockpit) & điều phối chiến dịch đối kháng 3x3 In-Process / Live HTTP", "Nguyễn Công Minh (Red Team)"],
@@ -2012,12 +2186,13 @@ def build_mo_dau(doc: Document, m: dict[str, Any]) -> None:
     doc.add_paragraph("2. Mục tiêu đề tài (5 mục tiêu phòng thủ + 5 mục tiêu tấn công cốt lõi)", style="Heading 2")
     p_def_intro = doc.add_paragraph(style="Normal")
     add_formatted_runs(p_def_intro, "**5 mục tiêu cốt lõi phân hệ Phòng thủ (Blue Team — Ngô Văn Công):**")
+    feat_dim = int(m["xgb_meta"].get("feature_count", 27))
     def_goals = [
-        "Xây dựng Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (`FastAPI` + `Pure ASGI` + `SQLite WAL Group Commit`), đạt thông lượng `>= 150 RPS` ở mức tải đồng thời `C = 50` (thực đo `~340 RPS`) và độ trễ 2-hop HTTP E2E `<= 5.5 ms`.",
-        f"Thiết lập bộ dữ liệu chuẩn hóa không rò rỉ **`defense_v2` ({d2_tot} mẫu, `0` trùng lặp hash)** cùng **Không gian 26 đặc trưng thống nhất (`extract_26_from_http`)** và **Per-Parameter Max-Pooling** nhằm triệt tiêu hiện tượng Training-Serving Skew.",
+        f"Xây dựng Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (`FastAPI` + `Pure ASGI` + `SQLite WAL Group Commit`), đạt thông lượng `>= 150 RPS` ở mức tải đồng thời `C = 50` (thực đo `~{c50_rps:.0f} RPS`) và độ trễ 2-hop HTTP E2E `<= 5.5 ms`.",
+        f"Thiết lập bộ dữ liệu chuẩn hóa không rò rỉ **`defense_v2` ({d2_tot} mẫu, `0` trùng lặp hash)** cùng **Không gian {feat_dim} đặc trưng thống nhất (`extract_{feat_dim}_from_http`)** và **Per-Parameter Max-Pooling** nhằm triệt tiêu hiện tượng Training-Serving Skew.",
         f"Triển khai đường ống AI/ML **Zero-Pickle 100%** (`XGBoost` UBJSON + `Calibrated Isolation Forest` NPZ kèm xác thực SHA-256 Fail-Closed), đạt độ trễ inline `<= 1.5 ms/req` (thực đo **`{ab_hy['avg_latency_ms']:.3f} ms/req`**) và **`{ab_hy['f1_score_pct']:.2f}%` F1-Score**.",
         "Hoàn thiện **28 Hardened Signatures**, `InputNormalizer` chống biến dị đa tầng, `OpenAPI 3.0 Schema Validator` (`route_tiered`), và **5 lá chắn OWASP API Top 10** (`SSRF`, `NoSQLi`, `Mass Assignment`, `Stateful BOLA`, `Response DLP`), giữ **`0.00%` Operational FPR**.",
-        "Xây dựng Trung tâm Điều hành SOC (`Next.js 14`) giao tiếp 100% qua Server-Side BFF Proxy (`0` client secret), hiển thị 100% số liệu thật, chuỗi Cyber Kill Chain 5 pha và giải trình XAI 26 chiều.",
+        f"Xây dựng Trung tâm Điều hành SOC (`Next.js 14`) giao tiếp 100% qua Server-Side BFF Proxy (`0` client secret), hiển thị 100% số liệu thật, chuỗi Cyber Kill Chain 5 pha và giải trình XAI {feat_dim} chiều.",
     ]
     for idx, g in enumerate(def_goals, 1):
         pb = doc.add_paragraph(style="List Bullet")
@@ -2053,7 +2228,7 @@ def build_mo_dau(doc: Document, m: dict[str, Any]) -> None:
     p_org = doc.add_paragraph(style="Normal")
     p_org.add_run("Ngoài phần Mở đầu, Kết luận, Tài liệu tham khảo và Phụ lục, nội dung chính của báo cáo được tổ chức thành 5 chương:")
     chapters_overview = [
-        "**Chương 1 — Cơ sở lý thuyết và Tổng quan công nghệ:** Trình bày nền tảng bảo mật Web API theo OWASP 2023, các kỹ thuật né tránh WAF, lý thuyết trích xuất 26 đặc trưng, XGBoost, Calibrated Isolation Forest, khung Cyber Range và mô hình MDP / Dueling Double-DQN.",
+        f"**Chương 1 — Cơ sở lý thuyết và Tổng quan công nghệ:** Trình bày nền tảng bảo mật Web API theo OWASP 2023, các kỹ thuật né tránh WAF, lý thuyết trích xuất {feat_dim} đặc trưng, XGBoost, Calibrated Isolation Forest, khung Cyber Range và mô hình MDP / Dueling Double-DQN.",
         "**Chương 2 — Phân tích yêu cầu và Thiết kế kiến trúc hệ thống:** Đặc tả 8 nhóm yêu cầu chức năng (FR-01..FR-08), 5 nhóm phi chức năng (NFR-01..NFR-05), kiến trúc Thao trường 2 máy, đường ống WAF Async, ứng dụng Bookie Bookstore, tác tử Red Team và CSDL SQLite WAL.",
         "**Chương 3 — Cài đặt và Hiện thực hóa hệ thống:** Chi tiết kỹ thuật cài đặt từng phân hệ (`gateway/`, `ml-engine/`, `vulnerable-api/`, `attack-lab/`, `dashboard/`), gia cố chuỗi cung ứng Zero-Pickle, Server-Side BFF Proxy, Docker non-root và pipeline CI/CD.",
         "**Chương 4 — Thực nghiệm và Đánh giá kết quả:** Trình bày đầy đủ kết quả đối sánh 5 thuật toán ML, Ablation Study 4 cấu hình, Zero-Shot CSIC 2010 Two-Tier + `/tienda1` Schema, đo kiểm tải cao `C = 50`, kiểm toán an ninh 26 findings và ma trận đối kháng 3x3 Live-HTTP / Blind Held-Out Vault.",
