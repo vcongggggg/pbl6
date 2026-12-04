@@ -204,6 +204,43 @@ def test_sec_pbl6_002_deeply_nested_json_depth_fallback():
     res = engine.inspect_request(path="/api/test", body_bytes=body_json)
     assert res.is_attack is True
     assert any(m.rule_id == "SQLI-002" for m in res.matches)
+    assert res.rule_risk_score == 85.5
+
+
+def test_sec_pbl6_002_json_depth_and_node_cap_unescapes_short_escapes(caplog):
+    """JSON >32 depth and >1000 nodes decode \\t/\\/ escapes on fallback and emit warnings."""
+    import logging
+
+    engine = RuleEngine()
+    curr: dict = {"leaf": "1' UNION\tSELECT 1,2--"}
+    for _ in range(35):
+        curr = {"nested": curr}
+    body_depth = json.dumps(curr).encode("utf-8")
+    with caplog.at_level(logging.WARNING, logger="waf.gateway.security.engine"):
+        res_depth = engine.inspect_request(path="/api/test", body_bytes=body_depth)
+    assert res_depth.is_attack is True
+    assert any(m.rule_id == "SQLI-002" for m in res_depth.matches)
+    assert any("JSON traversal cap triggered" in rec.message for rec in caplog.records)
+
+    wide = {f"k{i}": f"v{i}" for i in range(1050)}
+    wide["tail"] = "../../../etc/passwd"
+    body_wide = json.dumps(wide).replace("/", r"\/").encode("utf-8")
+    res_wide = engine.inspect_request(path="/api/test", body_bytes=body_wide)
+    assert res_wide.is_attack is True
+    assert any(m.attack_type.value == "PATH_TRAVERSAL" for m in res_wide.matches)
+
+
+def test_sec_pbl6_003_unexpected_rule_error_in_json_not_swallowed():
+    """Unexpected internal errors during JSON traversal propagate for fail-closed handling."""
+    import pytest
+
+    class _BoomRule:
+        def evaluate(self, **_kwargs):
+            raise RuntimeError("unexpected rule failure")
+
+    engine = RuleEngine(rules=[_BoomRule()])  # type: ignore[list-item]
+    with pytest.raises(RuntimeError, match="unexpected rule failure"):
+        engine.inspect_request(path="/api/test", body_bytes=b'{"a": "b"}')
 
 
 def test_sec_pbl6_006_multiline_sql_inline_comment():
