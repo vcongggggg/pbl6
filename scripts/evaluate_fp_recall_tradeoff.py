@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -251,7 +252,7 @@ def run_tradeoff_sweep():
     final_payload = {
         "metadata": {
             "task_id": "pbl6-v3-2-phase-d-001 / D2",
-            "evaluated_at": "2026-11-24T19:15:00+0700",
+            "evaluated_at": datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"),
             "total_benign_samples": total_benign,
             "total_csic_attacks": total_csic_attack,
             "csic_group_a_payload_attacks": csic_group_a_total,

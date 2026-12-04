@@ -1,7 +1,7 @@
 {
   "metadata": {
     "task_id": "pbl6-v3-4-phase-f-001 / A1.1",
-    "measured_at": "2026-12-04T00:16:14+0700",
+    "measured_at": "2026-12-04T14:00:29+0700",
     "active_rules_total": 28,
     "v3_added_rule_ids": [
       "CMD-005",
@@ -24,9 +24,9 @@
       "fp_strict_schema_on": "Same as fp_strict_schema_off PLUS any OpenAPI SchemaValidator violation (missing param, extra field, undocumented sub-route) with schema_validation_enabled=True."
     },
     "history_snapshot": null,
-    "git_base_sha": "c75e67affaf2c4075908c3137e48284e053ae7a8",
-    "cpu_load_pct": 9.1,
-    "last_pointer_update": "2026-12-04T00:16:14.362563"
+    "git_base_sha": "b0dcb7249c737c8670c9003c95ed3f41d5a4b1e9",
+    "cpu_load_pct": 36.0,
+    "last_pointer_update": "2026-12-04T14:00:29.767739"
   },
   "corpora": {
     "benchmark_1000_diverse_benign": {
@@ -49,8 +49,8 @@
     "csic2010_benign": {
       "corpus": "csic2010_benign",
       "benign_samples": 1500,
-      "fp_operational_count": 9,
-      "fp_operational_pct": 0.6,
+      "fp_operational_count": 0,
+      "fp_operational_pct": 0.0,
       "fp_strict_schema_off_count": 24,
       "fp_strict_schema_off_pct": 1.6,
       "fp_strict_schema_on_count": 24,
@@ -88,8 +88,8 @@
   },
   "aggregate_summary": {
     "total_benign_evaluated": 1715,
-    "fp_operational_count": 9,
-    "fp_operational_pct": 0.525,
+    "fp_operational_count": 0,
+    "fp_operational_pct": 0.0,
     "fp_strict_schema_off_count": 24,
     "fp_strict_schema_off_pct": 1.399,
     "fp_strict_schema_on_count": 26,

@@ -82,7 +82,7 @@ def test_iforest_v2_npz_export_zero_pickle_and_sklearn_parity(tmp_path: Path):
     scaler = RobustScaler()
     X_scaled_train = scaler.fit_transform(X_train)
     sklearn_if = IsolationForest(
-        n_estimators=100,
+        n_estimators=meta["hyperparameters"]["n_estimators"],
         max_samples=512,
         contamination=0.04,
         random_state=42,

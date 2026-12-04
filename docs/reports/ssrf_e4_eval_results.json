@@ -1,5 +1,5 @@
 {
-  "task_id": "pbl6-retrain-ssrf-27d-fix2-001",
+  "task_id": "pbl6-retrain-ssrf-fix3-001",
   "artifacts": {
     "xgb_v2_sha256": "5fea0a6981c94d6b2d67001af221a9c608e3eb9a4484f1db03454a379d170780",
     "iforest_v2_sha256": "ed617e666dc9131536ed6eeb9ad52ee304ef16270c717ecb1d874ebaa53f279b",
@@ -281,6 +281,105 @@
         "anomaly_score": 57.67,
         "dist_from_p10": 0.002695
       }
+    ],
+    "raw_eval_fp_at_60_bare_root_rows": [
+      {
+        "row_index": 51,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 133,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 414,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 605,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 634,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 637,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 792,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      },
+      {
+        "row_index": 997,
+        "attack_type": "BENIGN",
+        "method": "GET",
+        "path": "/",
+        "query_params": "",
+        "body": "",
+        "is_bare_root": true,
+        "raw_score": -0.007371,
+        "anomaly_score": 0.0,
+        "dist_from_p10": -0.064481
+      }
     ]
-  }
+  },
+  "critical_ml_threshold": 93.0
 }

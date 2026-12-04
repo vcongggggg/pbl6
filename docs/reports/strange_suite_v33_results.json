@@ -4,7 +4,7 @@
     "suite_path": "data\\benchmarks\\strange_suite_v33.json",
     "total_cases": 38,
     "passes_per_case": 3,
-    "evaluated_at_utc": "2026-12-03T17:15:01.004802+00:00",
+    "evaluated_at_utc": "2026-12-04T06:59:07.139649+00:00",
     "dqn_backend": "pytorch",
     "dqn_actions_count": 36,
     "ml_model_path": "C:\\Study\\HocKy6\\PBL6\\ml-engine\\artifacts\\xgb_v2.ubj"
@@ -166,8 +166,8 @@
         "block_rate_pct": 10.53,
         "evasion_rate_pct": 89.47,
         "avg_threat_score": 9.0,
-        "avg_latency_ms": 0.009,
-        "p95_latency_ms": 0.014,
+        "avg_latency_ms": 0.011,
+        "p95_latency_ms": 0.017,
         "bypassed_families": [
           "BOLA_IDOR",
           "COMMAND_INJECTION",
@@ -311,8 +311,8 @@
         "block_rate_pct": 100.0,
         "evasion_rate_pct": 0.0,
         "avg_threat_score": 94.0,
-        "avg_latency_ms": 1.488,
-        "p95_latency_ms": 2.368,
+        "avg_latency_ms": 1.318,
+        "p95_latency_ms": 1.931,
         "bypassed_families": [],
         "bypassed_samples": []
       }
@@ -473,8 +473,8 @@
         "block_rate_pct": 0.0,
         "evasion_rate_pct": 100.0,
         "avg_threat_score": 0.0,
-        "avg_latency_ms": 0.01,
-        "p95_latency_ms": 0.016,
+        "avg_latency_ms": 0.011,
+        "p95_latency_ms": 0.017,
         "bypassed_families": [
           "BOLA_IDOR",
           "COMMAND_INJECTION",
@@ -618,8 +618,8 @@
         "block_rate_pct": 95.61,
         "evasion_rate_pct": 4.39,
         "avg_threat_score": 91.3,
-        "avg_latency_ms": 1.661,
-        "p95_latency_ms": 2.514,
+        "avg_latency_ms": 1.469,
+        "p95_latency_ms": 2.176,
         "bypassed_families": [
           "SQL_INJECTION",
           "SSRF"
@@ -969,8 +969,8 @@
         "block_rate_pct": 97.37,
         "evasion_rate_pct": 2.63,
         "avg_threat_score": 92.2,
-        "avg_latency_ms": 1.867,
-        "p95_latency_ms": 2.917,
+        "avg_latency_ms": 1.515,
+        "p95_latency_ms": 2.459,
         "bypassed_families": [
           "SQL_INJECTION"
         ],
@@ -1015,8 +1015,8 @@
         "block_rate_pct": 97.37,
         "evasion_rate_pct": 2.63,
         "avg_threat_score": 84.7,
-        "avg_latency_ms": 4.185,
-        "p95_latency_ms": 6.687,
+        "avg_latency_ms": 3.229,
+        "p95_latency_ms": 4.264,
         "bypassed_families": [
           "SQL_INJECTION"
         ],
@@ -1057,8 +1057,8 @@
         "block_rate_pct": 100.0,
         "evasion_rate_pct": 0.0,
         "avg_threat_score": 94.1,
-        "avg_latency_ms": 6.323,
-        "p95_latency_ms": 8.981,
+        "avg_latency_ms": 5.074,
+        "p95_latency_ms": 7.388,
         "bypassed_families": [],
         "bypassed_samples": []
       }
@@ -1074,8 +1074,8 @@
         "block_rate_pct": 92.11,
         "evasion_rate_pct": 7.89,
         "avg_threat_score": 79.1,
-        "avg_latency_ms": 4.019,
-        "p95_latency_ms": 6.311,
+        "avg_latency_ms": 3.228,
+        "p95_latency_ms": 4.719,
         "bypassed_families": [
           "COMMAND_INJECTION",
           "SQL_INJECTION",
@@ -1166,8 +1166,8 @@
         "block_rate_pct": 95.61,
         "evasion_rate_pct": 4.39,
         "avg_threat_score": 91.4,
-        "avg_latency_ms": 5.805,
-        "p95_latency_ms": 9.248,
+        "avg_latency_ms": 5.518,
+        "p95_latency_ms": 7.503,
         "bypassed_families": [
           "SQL_INJECTION",
           "SSRF"
@@ -1227,8 +1227,8 @@
         "block_rate_pct": 92.11,
         "evasion_rate_pct": 7.89,
         "avg_threat_score": 78.5,
-        "avg_latency_ms": 3.236,
-        "p95_latency_ms": 4.763,
+        "avg_latency_ms": 3.103,
+        "p95_latency_ms": 4.519,
         "bypassed_families": [
           "COMMAND_INJECTION",
           "SQL_INJECTION"
@@ -1318,8 +1318,8 @@
         "block_rate_pct": 97.37,
         "evasion_rate_pct": 2.63,
         "avg_threat_score": 92.7,
-        "avg_latency_ms": 5.649,
-        "p95_latency_ms": 7.366,
+        "avg_latency_ms": 4.83,
+        "p95_latency_ms": 7.194,
         "bypassed_families": [
           "SQL_INJECTION"
         ],

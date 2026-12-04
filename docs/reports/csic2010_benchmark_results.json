@@ -5,8 +5,8 @@
     "model_path": "C:\\Study\\HocKy6\\PBL6\\ml-engine\\artifacts\\xgb_v2.ubj",
     "anomaly_path": "C:\\Study\\HocKy6\\PBL6\\ml-engine\\artifacts\\iforest_v2.npz",
     "total_samples": 3000,
-    "duration_seconds": 5.37,
-    "throughput_samples_per_sec": 558.7
+    "duration_seconds": 4.32,
+    "throughput_samples_per_sec": 694.3
   },
   "standalone_xgboost_v2": {
     "tp": 336,
@@ -31,24 +31,24 @@
     "accuracy": 60.43
   },
   "hybrid_operational_t80": {
-    "tp": 275,
-    "fn": 1225,
-    "tn": 1491,
-    "fp": 9,
-    "recall": 18.33,
-    "precision": 96.83,
-    "f1_score": 30.83,
-    "fpr": 0.6,
-    "accuracy": 58.87
+    "tp": 256,
+    "fn": 1244,
+    "tn": 1500,
+    "fp": 0,
+    "recall": 17.07,
+    "precision": 100.0,
+    "f1_score": 29.16,
+    "fpr": 0.0,
+    "accuracy": 58.53
   },
   "two_tier_parallel_metrics": {
     "overall_1500": {
       "standalone_ml_recall_pct": 22.4,
       "hybrid_loose_recall_pct": 22.47,
-      "hybrid_operational_t80_recall_pct": 18.33,
+      "hybrid_operational_t80_recall_pct": 17.07,
       "benign_fpr_ml_pct": 1.6,
       "benign_fpr_hybrid_loose_pct": 1.6,
-      "benign_fpr_hybrid_operational_t80_pct": 0.6
+      "benign_fpr_hybrid_operational_t80_pct": 0.0
     },
     "group_a_true_payload": {
       "total": 221,
@@ -81,9 +81,9 @@
         "recall_pct": 9.07
       },
       "hybrid_operational_t80": {
-        "tp": 54,
+        "tp": 35,
         "total": 1279,
-        "recall_pct": 4.22
+        "recall_pct": 2.74
       }
     },
     "detailed_subcategories": {
@@ -194,17 +194,17 @@
         },
         "PARAMETER_TAMPERING": {
           "total": 1279,
-          "blocked": 54,
-          "recall_pct": 4.22
+          "blocked": 35,
+          "recall_pct": 2.74
         }
       }
     }
   },
   "latency": {
-    "mean_ms": 1.6,
-    "p50_ms": 1.228,
-    "p95_ms": 3.558,
-    "p99_ms": 4.994
+    "mean_ms": 1.301,
+    "p50_ms": 0.898,
+    "p95_ms": 2.893,
+    "p99_ms": 3.87
   },
   "categories_ml": {
     "ANOMALY_TAMPER": {
@@ -292,8 +292,8 @@
     {
       "metric": "Avg Inference Latency",
       "in_domain": "0.707 ms",
-      "csic_ml": "1.600 ms",
-      "csic_hybrid": "1.600 ms"
+      "csic_ml": "1.301 ms",
+      "csic_hybrid": "1.301 ms"
     }
   ]
 }

@@ -50,7 +50,7 @@ class DecisionEngine:
     DEFAULT_MONITOR_THRESHOLD: float = 60.0
     DEFAULT_RATE_LIMIT_THRESHOLD: float = 80.0
     DEFAULT_CRITICAL_RULE_THRESHOLD: float = 85.0
-    DEFAULT_CRITICAL_ML_THRESHOLD: float = 90.0
+    DEFAULT_CRITICAL_ML_THRESHOLD: float = 93.0
     DEFAULT_CRITICAL_RF_THRESHOLD: float = 90.0  # Backward-compatible alias
     DEFAULT_DUAL_AI_ML_THRESHOLD: float = 75.0
     DEFAULT_DUAL_AI_ANOMALY_THRESHOLD: float = 70.0
@@ -95,7 +95,7 @@ class DecisionEngine:
             - score >= 80.0: BLOCK (HTTP 403 Forbidden)
 
         High-Confidence Override (Torrano-Gimenez 2015):
-            Deterministic signatures (Rule >= 85.0) or Supervised ML (Score >= 90.0)
+            Deterministic signatures (Rule >= 85.0) or Supervised ML (Score >= 93.0)
             trigger BLOCK immediately to prevent statistical dilution from unsupervised models.
         """
         score = risk_breakdown.weighted_score
