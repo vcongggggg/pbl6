@@ -139,7 +139,7 @@ def run_ablation_benchmark() -> dict[str, Any]:
                 f"Blue Team v3.3 URL-normalized per-parameter max-pooling (normalize_http_for_ml + MLDetector.predict_http) "
                 f"with unified 27-D feature extraction (extract_27_from_http) shared once per request in Hybrid mode with {n_rules} hardened rules; "
                 "each mode measures ONLY its active detector(s) single-pass latency (never summed across separate modes). "
-                "Blocking decision follows DecisionEngine ACTIVE_BLOCKING (>=80 block, Rule>=85/ML>=90 override, or Dual-AI Consensus). "
+                f"Blocking decision follows DecisionEngine ACTIVE_BLOCKING (>=80 block, Rule>=85/ML>={DecisionEngine.DEFAULT_CRITICAL_ML_THRESHOLD:g} override, or Dual-AI Consensus). "
                 "Anomaly Only also reports detection @60.0."
             ),
             "history_snapshot": None,

@@ -257,6 +257,13 @@ def run_tradeoff_sweep():
             "total_csic_attacks": total_csic_attack,
             "csic_group_a_payload_attacks": csic_group_a_total,
             "total_b1000_attacks": total_b1000_attack,
+            "measurement_note": (
+                "Sweep harness counts a block as is_blocked only, uses raw (non-canonical) payloads + a fake BOLA IP, "
+                "and its Baseline-80 config runs with dual-ai OFF. Its chosen-point CSIC totals therefore differ BY DESIGN "
+                "from the CSIC 2010 benchmark Op tier in csic2010_benchmark_results.json, which counts is_blocked OR "
+                "is_rate_limited with DecisionEngine defaults (dual-ai ON) on canonical HTTP payloads. Do NOT compare the "
+                "two files' CSIC totals / Group A recall cross-wise; B1000 recall and operational FP agree across both harnesses."
+            ),
         },
         "chosen_operating_point": {
             "config_name": chosen["config_name"],

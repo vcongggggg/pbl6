@@ -446,11 +446,72 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
         if dec_a.is_blocked:
             atk_tp_hyb += 1
 
+    c3_path = REPORTS_DIR / "fp_v3_tuning_c3.json"
+    existing_c3: dict[str, Any] = {}
+    if c3_path.exists():
+        try:
+            existing_c3 = json.loads(c3_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_c3 = {}
+    existing_rounds_by_id: dict[int, dict[str, Any]] = {
+        int(r["round"]): r for r in existing_c3.get("rounds", []) if isinstance(r, dict) and "round" in r
+    }
+
+    round_0 = existing_rounds_by_id.get(
+        0,
+        {
+            "round": 0,
+            "label": "Baseline (Phase A1.1 pre-tuning)",
+            "b1000_strict_schema_off_pct": 4.0,
+            "b1000_strict_schema_on_pct": 8.5,
+            "aggregate_strict_schema_off_pct": 0.466,
+            "aggregate_strict_schema_on_pct": 1.224,
+            "b1000_anomaly_recall_pct": 57.75,
+            "b1000_hybrid_recall_pct": 97.75,
+        },
+    )
+    # Preserve historical Round 1 telemetry if already recorded so later threshold rounds
+    # (e.g. ML 90 -> 93) do not retroactively overwrite Round 1's 98.38% B1000 recall.
+    round_1 = existing_rounds_by_id.get(
+        1,
+        {
+            "round": 1,
+            "label": "AnomalyDetector bare-root '/' degeneracy guard (special_char_ratio=1.0 on 1-byte '/')",
+            "b1000_strict_schema_off_pct": res_b1000["fp_strict_schema_off_pct"],
+            "aggregate_strict_schema_off_pct": out["aggregate_summary"]["fp_strict_schema_off_pct"],
+            "b1000_anomaly_recall_pct": round((atk_tp_anom / len(df_b1000_atk)) * 100.0, 2),
+            "b1000_hybrid_recall_pct": round((atk_tp_hyb / len(df_b1000_atk)) * 100.0, 2),
+        },
+    )
+    round_2 = {
+        "round": 2,
+        "label": "Sync BUILTIN_TARGET_SPEC with Bookie /openapi.json, /docs/, and /reviews/ fields (Route-Tiered Policy)",
+        "b1000_strict_schema_on_pct": res_b1000["fp_strict_schema_on_pct"],
+        "aggregate_strict_schema_on_pct": out["aggregate_summary"]["fp_strict_schema_on_pct"],
+        "api_evolving_client_strict_schema_on_pct": res_api["fp_strict_schema_on_pct"],
+        "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
+        "policy_conclusion": (
+            f"Strict FPR on B1000 dropped from 4.0% -> {res_b1000['fp_strict_schema_off_pct']:.1f}% (Schema OFF) "
+            f"and 8.5% -> {res_b1000['fp_strict_schema_on_pct']:.1f}% (Schema ON) with 0.00% Recall loss; "
+            f"under default route_tiered policy (SCHEMA_VALIDATION_ENABLED=True, SCHEMA_ENFORCEMENT_POLICY='{schema_validator.enforcement_policy}'), "
+            f"Operational FPR remains {res_api['fp_operational_pct']:.1f}% ({res_api['fp_operational_count']}/{res_api['benign_samples']}) "
+            f"while strict schema-on flags on the evolving REST corpus stand at {res_api['fp_strict_schema_on_pct']:.2f}% "
+            f"({res_api['fp_strict_schema_on_count']}/{res_api['benign_samples']}: missing required query param / sensitive additionalProperties lock; "
+            f"undocumented routes emit telemetry-only X-WAF-Schema-Notice without penalty)."
+        ),
+    }
+    later_rounds = [
+        existing_rounds_by_id[rid]
+        for rid in sorted(existing_rounds_by_id)
+        if rid >= 3
+    ]
+    all_rounds = [round_0, round_1, round_2, *later_rounds]
+
     c3_tuning = {
         "metadata": {
             "task_id": "pbl6-v3-4-phase-f-001 / C3 Controlled FP Tuning",
             "measured_at": out["metadata"]["measured_at"],
-            "tuning_rounds_executed": 2,
+            "tuning_rounds_executed": max(2, max(r["round"] for r in all_rounds)),
             "recall_preservation_verified": True,
             "schema_validation_enabled_default": True,
             "schema_enforcement_policy_default": schema_validator.enforcement_policy,
@@ -460,45 +521,9 @@ def run_a1_1_fp_measurement() -> dict[str, Any]:
             "last_pointer_update": now_iso,
         },
         "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
-        "rounds": [
-            {
-                "round": 0,
-                "label": "Baseline (Phase A1.1 pre-tuning)",
-                "b1000_strict_schema_off_pct": 4.0,
-                "b1000_strict_schema_on_pct": 8.5,
-                "aggregate_strict_schema_off_pct": 0.466,
-                "aggregate_strict_schema_on_pct": 1.224,
-                "b1000_anomaly_recall_pct": 57.75,
-                "b1000_hybrid_recall_pct": 97.75,
-            },
-            {
-                "round": 1,
-                "label": "AnomalyDetector bare-root '/' degeneracy guard (special_char_ratio=1.0 on 1-byte '/')",
-                "b1000_strict_schema_off_pct": res_b1000["fp_strict_schema_off_pct"],
-                "aggregate_strict_schema_off_pct": out["aggregate_summary"]["fp_strict_schema_off_pct"],
-                "b1000_anomaly_recall_pct": round((atk_tp_anom / len(df_b1000_atk)) * 100.0, 2),
-                "b1000_hybrid_recall_pct": round((atk_tp_hyb / len(df_b1000_atk)) * 100.0, 2),
-            },
-            {
-                "round": 2,
-                "label": "Sync BUILTIN_TARGET_SPEC with Bookie /openapi.json, /docs/, and /reviews/ fields (Route-Tiered Policy)",
-                "b1000_strict_schema_on_pct": res_b1000["fp_strict_schema_on_pct"],
-                "aggregate_strict_schema_on_pct": out["aggregate_summary"]["fp_strict_schema_on_pct"],
-                "api_evolving_client_strict_schema_on_pct": res_api["fp_strict_schema_on_pct"],
-                "rest_corpus_strict_fp_breakdown": rest_corpus_strict_fp_breakdown,
-                "policy_conclusion": (
-                    f"Strict FPR on B1000 dropped from 4.0% -> {res_b1000['fp_strict_schema_off_pct']:.1f}% (Schema OFF) "
-                    f"and 8.5% -> {res_b1000['fp_strict_schema_on_pct']:.1f}% (Schema ON) with 0.00% Recall loss; "
-                    f"under default route_tiered policy (SCHEMA_VALIDATION_ENABLED=True, SCHEMA_ENFORCEMENT_POLICY='{schema_validator.enforcement_policy}'), "
-                    f"Operational FPR remains {res_api['fp_operational_pct']:.1f}% ({res_api['fp_operational_count']}/{res_api['benign_samples']}) "
-                    f"while strict schema-on flags on the evolving REST corpus stand at {res_api['fp_strict_schema_on_pct']:.2f}% "
-                    f"({res_api['fp_strict_schema_on_count']}/{res_api['benign_samples']}: missing required query param / sensitive additionalProperties lock; "
-                    f"undocumented routes emit telemetry-only X-WAF-Schema-Notice without penalty)."
-                ),
-            },
-        ],
+        "rounds": all_rounds,
     }
-    (REPORTS_DIR / "fp_v3_tuning_c3.json").write_text(json.dumps(c3_tuning, indent=2, ensure_ascii=False), encoding="utf-8")
+    c3_path.write_text(json.dumps(c3_tuning, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(out["aggregate_summary"], indent=2))
     print("  API Benign Schema OFF vs ON:", res_api["fp_strict_schema_off_pct"], "% vs", res_api["fp_strict_schema_on_pct"], "%")
     return out

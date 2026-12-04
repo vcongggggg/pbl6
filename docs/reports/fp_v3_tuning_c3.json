@@ -82,7 +82,7 @@
       "b1000_strict_schema_off_pct": 0.0,
       "aggregate_strict_schema_off_pct": 1.399,
       "b1000_anomaly_recall_pct": 49.0,
-      "b1000_hybrid_recall_pct": 98.12
+      "b1000_hybrid_recall_pct": 98.38
     },
     {
       "round": 2,
@@ -173,7 +173,7 @@
       "aggregate_strict_schema_on_pct": 1.516,
       "e4_val_ssrf_pct": 100.0,
       "residual_risk": "14 benign Jamón lines remain at ml_risk 84-89.8 (below the new 93.0 threshold); 24 loose warnings (1.60%) unchanged; threshold is a deployment operating point tuned on the CSIC benchmark, not a model improvement.",
-      "policy_conclusion": "Gate 3 CSIC Operational FPR 0.525% (9/1715, all /tienda1/publico/anadir.jsp, ml_risk 90.64-92.68) -> 0.000% (0/1715) by raising the ML-critical block threshold 90.0 -> 93.0. Cost: CSIC Op recall 18.33% -> 17.07% (-19 attacks, all Group B parameter tampering, inseparable from benign with current 27-D features); Group A recall stays 100.00% (221/221); Loose FPR stays 1.60%; B1000 Hybrid recall 98.38% -> 98.12% (787 -> 785/800); E4 val SSRF stays 80/80 (100%). No XGBoost retrain, no IForest retrain (300-tree model frozen at 49.00% recall, 0/200 AnomalyDetector FP). Numbers are agent-simulated on b0dcb72 and MUST be confirmed by the full benchmark re-run before regen."
+      "policy_conclusion": "Gate 3 CSIC Operational FPR 0.525% (9/1715, all /tienda1/publico/anadir.jsp, ml_risk 90.64-92.68) -> 0.000% (0/1715) by raising the ML-critical block threshold 90.0 -> 93.0. Cost: CSIC Op recall 18.33% -> 17.07% (-19 attacks, all Group B parameter tampering, inseparable from benign with current 27-D features); Group A recall stays 100.00% (221/221); Loose FPR stays 1.60%; B1000 Hybrid recall 98.38% -> 98.12% (787 -> 785/800); E4 val SSRF stays 80/80 (100%). No XGBoost retrain, no IForest retrain (300-tree model frozen at 49.00% recall, 0/200 AnomalyDetector FP). Numbers confirmed by the full benchmark re-run @ e83788f (Gate 3 0.000%, CSIC Op 17.07%, B1000 98.12%)."
     }
   ]
 }

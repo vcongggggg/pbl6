@@ -456,11 +456,11 @@ def add_content_chrome(slide: Any, kicker: str, title: str, slide_num: int, titl
     add_textbox(
         slide,
         0.55,
-        0.54,
+        0.56,
         12.23,
-        0.52,
+        0.62,
         [(title.rstrip("."), {"font": FONT_HEAD, "size": title_size, "bold": True, "color": TEXT_DARK, "space_after": 0})],
-        anchor=MSO_ANCHOR.MIDDLE,
+        anchor=MSO_ANCHOR.TOP,
         margin=(0.0, 0.0, 0.0, 0.0),
     )
     add_textbox(
@@ -503,7 +503,8 @@ def add_step_row(
     for idx, (badge, head, desc, b_col) in enumerate(steps):
         sx = x_start + idx * (w + gap)
         add_rect(slide, sx, y, w, card_h, fill=fill, line=border, line_pt=1.0, rounded=True, adjust=0.06)
-        add_circle(slide, sx + 0.10, y + 0.12, 0.34, fill=b_col, text=badge, font_size=14.0)
+        badge_size = 11.0 if len(badge) >= 3 else 14.0
+        add_circle(slide, sx + 0.10, y + 0.12, 0.34, fill=b_col, text=badge, font_size=badge_size)
         add_textbox(
             slide,
             sx + 0.50,
@@ -1185,7 +1186,7 @@ def build_slide_11_blue_tier5_6(prs: Presentation) -> None:
             ["Nghi ngờ thấp", "30.0 <= Risk < 60.0", "MONITOR", "Ghi log SOC, không ngắt luồng."],
             ["Nghi ngờ vừa", "60.0 <= Risk < 80.0", "RATE_LIMIT", "Siết tần suất nếu tái phạm."],
             ["Đủ ngưỡng", "Risk >= 80.0", "BLOCK (403)", "Hợp lực đa tầng chặn tấn công."],
-            ["Ghi đè cao", "Rule >= 85 | ML >= 90", "BLOCK Ngay", "Chống pha loãng điểm Anomaly."],
+            ["Ghi đè cao", "Rule >= 85 | ML >= 93", "BLOCK Ngay", "Chống pha loãng điểm Anomaly."],
             ["Dual-AI", "Rule=0 & ML>=75 & IF>=70", "BLOCK (Zero-Day)", "Bắt biến thể né toàn bộ chữ ký."],
         ],
         [2.05, 3.25, 2.75, 4.18],
@@ -1200,7 +1201,7 @@ def build_slide_11_blue_tier5_6(prs: Presentation) -> None:
         "Cả hai mô hình XGBoost và Isolation Forest đều loại bỏ hoàn toàn định dạng Pickle để chống lỗi CWE-502: XGBoost dùng UBJSON còn Isolation Forest lưu mảng cây thuần NumPy NPZ, "
         "đồng thời bắt buộc kiểm khớp mã băm SHA-256 theo cơ chế Fail-Closed trước khi nạp vào RAM. "
         "Điểm rủi ro tổng hợp theo công thức 40% Rule, 35% ML và 25% Anomaly, tự động chia lại trọng số nếu một thành phần bảo trì. "
-        "Bảng bên dưới nêu sáu nhánh quyết định: ngoài ngưỡng 80 điểm, chúng em áp dụng cơ chế ghi đè khi Rule đạt từ 85 hoặc ML đạt từ 90, "
+        "Bảng bên dưới nêu sáu nhánh quyết định: ngoài ngưỡng 80 điểm, chúng em áp dụng cơ chế ghi đè khi Rule đạt từ 85 hoặc ML đạt từ 93, "
         "cùng cơ chế Đồng thuận Dual-AI khi không có luật nào khớp nhưng cả XGBoost đạt từ 75 và Isolation Forest đạt từ 70.",
     )
 
@@ -1361,7 +1362,7 @@ def build_slide_13_red_dqn_curriculum(prs: Presentation, m: DeckMetrics) -> None
 
 def build_slide_14_infra_bff(prs: Presentation) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "06 / HIỆN THỰC HÓA & GIA CỐ HẠ TẦNG", "SOC Dashboard, BFF Proxy (4 Route) & Đóng Gói Docker Hardening", 14)
+    add_content_chrome(slide, "06 / HIỆN THỰC HÓA & GIA CỐ HẠ TẦNG", "SOC Dashboard, BFF Proxy (4 Route) & Đóng Gói Docker", 14, title_size=24.0)
 
     tx1, ty1, tw1 = add_card_shell(
         slide, 0.55, 1.20, 5.95, 2.48, fill=TINT_BLUE, border=BORDER_BLUE, badge_text="UI", badge_color=TEXT_BLUE, title="SOC (/) & Live AI Arena (/arena)", title_size=15.5
@@ -1567,7 +1568,7 @@ def build_slide_16_ablation(prs: Presentation, m: DeckMetrics) -> None:
 
 def build_slide_17_csic_twotier(prs: Presentation, m: DeckMetrics) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "07 / KẾT QUẢ THỰC NGHIỆM (3/6)", "Tổng Quát Hóa Zero-Shot CSIC 2010 (N=3.000) & Phân Tách Hai Tầng", 17)
+    add_content_chrome(slide, "07 / KẾT QUẢ THỰC NGHIỆM (3/6)", "Tổng Quát Hóa Zero-Shot CSIC 2010 & Phân Tách Hai Tầng", 17, title_size=24.0)
 
     tt = m.csic["two_tier_parallel_metrics"]
     ov = tt["overall_1500"]
@@ -1638,9 +1639,6 @@ def build_slide_17_csic_twotier(prs: Presentation, m: DeckMetrics) -> None:
 
 def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    # Slightly compact 24pt title so it stays cleanly on 1 line above KPI cards
-    add_content_chrome(slide, "07 / KẾT QUẢ THỰC NGHIỆM (4/6)", "Kiểm Định Operational FPR (N=1.715) & Zero-Leakage (+1.185 Mẫu)", 18, title_size=24.0)
-
     op_fpr = m.fp["aggregate_summary"]["fp_operational_pct"]
     op_n = m.fp["aggregate_summary"]["total_benign_evaluated"]
     b1000_off = m.fp["corpora"]["benchmark_1000_diverse_benign"]["fp_strict_schema_off_pct"]
@@ -1648,12 +1646,21 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
     aug_tot = m.aug["added_total_rows"]
     aug_e2a = m.aug["added_by_source"]["phase_e_e2a_sandbox"]
     aug_e3 = m.aug["added_by_source"]["phase_e_e3_group_a_synth"]
+    aug_e4 = m.aug["added_by_source"].get("phase_e_e4_ssrf_raw", 0)
+    # Slightly compact 24pt title so it stays cleanly on 1 line above KPI cards
+    add_content_chrome(
+        slide,
+        "07 / KẾT QUẢ THỰC NGHIỆM (4/6)",
+        f"Kiểm Định Operational FPR (N=1.715) & Zero-Leakage (+{aug_tot:,} Mẫu)".replace(",", "."),
+        18,
+        title_size=24.0,
+    )
 
     kpis = [
         (0.55, f"{op_fpr:.2f}%", f"Operational FPR (N={op_n:,})".replace(",", "."), "0/1.715 request sạch bị chặn", TINT_TEAL, BORDER_TEAL, TEAL_DEEP),
         (3.67, f"{b1000_off:.1f}%", "B1000 Strict OFF", "Tối ưu từ 4.0% → 0.0%", TINT_BLUE, BORDER_BLUE, TEXT_BLUE),
         (6.79, "0 Overlaps", f"Zero-Leakage ({d2_tot:,} rows)".replace(",", "."), "zero_leakage_verified = true", TINT_TEAL, BORDER_TEAL, TEAL),
-        (9.91, f"+{aug_tot}", "Mẫu Phase E Bổ Sung", f"{aug_e2a} E2a + {aug_e3} E3 (0 trùng)", TINT_AMBER, BORDER_AMBER, TEXT_AMBER),
+        (9.91, f"+{aug_tot}", "Mẫu Phase E Bổ Sung", f"{aug_e2a} E2a + {aug_e3} E3 + {aug_e4} E4", TINT_AMBER, BORDER_AMBER, TEXT_AMBER),
     ]
     for kx, kval, klbl, ksub, kfill, kborder, kcol in kpis:
         add_kpi_card(slide, kx, 1.20, 2.86, 1.68, value=kval, label=klbl, sub=ksub, fill=kfill, border=kborder, val_color=kcol, val_size=24.0)
@@ -1694,8 +1701,8 @@ def build_slide_18_fpr_leakage(prs: Presentation, m: DeckMetrics) -> None:
         3.02,
         ["Hạng Mục Kiểm Định", "Số Lượng", "Ghi Chú Kiểm Chứng"],
         [
-            ["Nguồn E2a + E3 Synth", f"{aug_e2a} + {aug_e3}", f"Tổng +{aug_tot} dòng vào Train ({m.aug['baseline_train_rows']:,} → {m.aug['augmented_train_rows']:,})".replace(",", ".")],
-            ["Phân bố nhãn mới", f"{ab_atk['BENIGN']} Benign", f"SQLi {ab_atk['SQL_INJECTION']}, CMD {ab_atk['COMMAND_INJECTION']}, XSS {ab_atk['XSS']}, Path {ab_atk['PATH_TRAVERSAL']}"],
+            ["Nguồn E2a + E3 + E4", f"{aug_e2a} + {aug_e3} + {aug_e4}", f"Tổng +{aug_tot} dòng vào Train ({m.aug['baseline_train_rows']:,} → {m.aug['augmented_train_rows']:,})".replace(",", ".")],
+            ["Phân bố nhãn mới", f"{ab_atk['BENIGN']} Benign", f"SQLi {ab_atk['SQL_INJECTION']}, CMD {ab_atk['COMMAND_INJECTION']}, XSS {ab_atk['XSS']}, Path {ab_atk['PATH_TRAVERSAL']}, SSRF {ab_atk.get('SSRF', 0)}"],
             ["Loại trừ trước gộp", f"{m.aug['dedup_and_zero_leakage']['dropped_forbidden_collision']} đụng hash", "Chặn mẫu trùng 16.125 hash cấm (Val/Test/CSIC/Vault)"],
             ["Kiểm tra chéo toàn cục", f"{sum(ov_pairs.values())} overlaps", "8 cặp đối chiếu Canonical SHA-256 đều bằng 0"],
         ],
@@ -1814,7 +1821,7 @@ def build_slide_20_phase_e_suites(prs: Presentation, m: DeckMetrics) -> None:
     add_textbox(
         slide, tx, ty, tw, 1.30,
         [
-            (f"• Strange Suite bị chặn tuyệt đối {s33_dqn_hy['block_rate_pct']:.2f}% ({s33_dqn_hy['blocked_count']}/{s33_dqn_hy['total_episodes']}) dưới cả Static & DQN.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_DARK, "space_after": 3}),
+            (f"• Strange Suite bị chặn {m.st33['live_http']['Static Replay']['Hybrid v3.3']['block_rate_pct']:.2f}% (114/114) dưới Static & {s33_dqn_hy['block_rate_pct']:.2f}% ({s33_dqn_hy['blocked_count']}/{s33_dqn_hy['total_episodes']}) dưới DQN.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_DARK, "space_after": 3}),
             (f"• Blind Vault đạt {bv_dqn_hy['block_rate_pct']:.2f}% ({bv_dqn_hy['blocked_count']}/{bv_dqn_hy['total_episodes']}) lượt đầu ({bv_st_hy['blocked_count']}/30 Static), sau đó vá 1e0union/globbing -> {bv2_dqn_hy['block_rate_pct']:.2f}% ({bv2_dqn_hy['blocked_count']}/{bv2_dqn_hy['total_episodes']}) ở postfix2.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
         ],
     )
@@ -1951,7 +1958,7 @@ def build_slide_22_four_tiers(prs: Presentation, m: DeckMetrics) -> None:
             ["1. No WAF\n(:5000)", "Bookie API trực tiếp, không lọc.", "0% (Lọt mọi họ tấn công)", "FPR 0%\n~0.9 ms", "Ưu: Không trễ.\nNhược: Lộ 100% bề mặt."],
             ["2. Legacy\n(5 regex)", "5 regex thô, không Normalizer.", "Lọt 93.3% trước DQN; mù API.", "Dễ ReDoS\n~0.01 ms", "Ưu: Cực nhẹ.\nNhược: Vô hiệu khi encode."],
             ["3. Hardened\n(28 Rules)", "Normalizer + 28 luật + BOLA/DLP.", "Chặn 53.6% B1000; mẫu đã biết.", "Op FPR 0.00%\n~0.17 ms", "Ưu: Minh bạch rule.\nNhược: Thiếu tổng quát."],
-            ["4. Hybrid Defense\n+ Schema/AI", "28 Rules + Dual-AI + Schema + DLP.", "98.86% F1 (B1000), 100% Strange Suite, 100% postfix2.", f"Op FPR {m.fp['aggregate_summary']['fp_operational_pct']:.2f}%\n{m.abl['modes']['hybrid']['avg_latency_ms']:.3f} ms", "Ưu: Bắt né & Zero-Day.\nNhược: Cần đồng bộ OpenAPI."],
+            ["4. Hybrid Defense\n+ Schema/AI", "28 Rules + Dual-AI + Schema + DLP.", f"{m.abl['modes']['hybrid']['f1_score_pct']:.2f}% F1 (B1000), {m.st33['live_http']['Dueling-DQN v2.0']['Hybrid v3.3']['block_rate_pct']:.2f}% Strange, 100% postfix2.", f"Op FPR {m.fp['aggregate_summary']['fp_operational_pct']:.2f}%\n{m.abl['modes']['hybrid']['avg_latency_ms']:.3f} ms", "Ưu: Bắt né & Zero-Day.\nNhược: Cần đồng bộ OpenAPI."],
         ],
         [1.80, 2.65, 2.55, 1.80, 3.43],
         font_size=11.0,
@@ -2045,7 +2052,7 @@ def build_slide_24_closing(prs: Presentation, m: DeckMetrics) -> None:
             ("KẾT LUẬN CỐT LÕI ĐÃ ĐẠT ĐƯỢC", {"font": FONT_HEAD, "size": 17.0, "bold": True, "color": TEAL_BRIGHT, "space_after": 10}),
             (f"• Hybrid Defense: {m.abl['modes']['hybrid']['f1_score_pct']:.2f}% F1 (B1000), {m.fp['aggregate_summary']['fp_operational_pct']:.2f}% Op FPR (N=1.715), {m.abl['modes']['hybrid']['avg_latency_ms']:.3f} ms inline & {m.lat['http_e2e_latency_ms']['mean_ms']:.3f} ms E2E.", {"font": FONT_BODY, "size": 14.5, "color": WHITE, "space_after": 8}),
             ("• Gia cố toàn diện: Zero-Pickle SHA-256 Fail-Closed, regex ReDoS-safe, BFF 4 route & Docker non-root UID 1001.", {"font": FONT_BODY, "size": 14.5, "color": ICE_BLUE, "space_after": 8}),
-            (f"• Đối kháng Red Team {m.dqn['episodes_trained']} episodes: 100.00% (114/114) Strange Suite & 100.00% (30/30) Blind Vault postfix2.", {"font": FONT_BODY, "size": 14.5, "color": WHITE, "space_after": 0}),
+            (f"• Đối kháng Red Team {m.dqn['episodes_trained']} episodes: {m.st33['live_http']['Dueling-DQN v2.0']['Hybrid v3.3']['block_rate_pct']:.2f}% ({m.st33['live_http']['Dueling-DQN v2.0']['Hybrid v3.3']['blocked_count']}/{m.st33['live_http']['Dueling-DQN v2.0']['Hybrid v3.3']['total_episodes']}) Strange Suite & 100.00% (30/30) Blind Vault postfix2.", {"font": FONT_BODY, "size": 14.5, "color": WHITE, "space_after": 0}),
         ],
     )
 
