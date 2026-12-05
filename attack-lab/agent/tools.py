@@ -15,6 +15,40 @@ import httpx
 
 logger = logging.getLogger("attack_lab.agent.tools")
 
+# Gateway block markers (gateway/app/api/proxy_responses.py): the gateway's own
+# 403 body is JSON {"blocked": true, "error": "WAF_ACCESS_DENIED", ...} or the
+# HTML "Forbidden by Web Application Firewall" page; its 429 bodies carry
+# "blocked": true + "error": "RATE_LIMIT_EXCEEDED" / "RISK_RATE_LIMIT_EXCEEDED"
+# (or the "[SHIELD] WAF" HTML page titled "Too Many Requests"). A bare 403/429
+# with none of these markers is the target app's own decision, not a WAF block.
+_GATEWAY_BLOCK_ERRORS = frozenset({"WAF_ACCESS_DENIED", "RATE_LIMIT_EXCEEDED", "RISK_RATE_LIMIT_EXCEEDED"})
+
+
+def is_gateway_block_response(status_code: int, body_text: str) -> bool:
+    """True when a 403/429 response is the WAF Gateway's own block/rate-limit.
+
+    Fix4 #14: any 403/429 used to count as "WAF-blocked", so a target app's
+    own permission-denied / throttled response inflated the blocked count and
+    wasted mutation rounds. Only the gateway's distinguishable markers count.
+    """
+    if status_code not in (403, 429):
+        return False
+    body = body_text or ""
+    if "Forbidden by Web Application Firewall" in body:
+        return True
+    if "Too Many Requests" in body and "[SHIELD]" in body:
+        return True
+    try:
+        data = json.loads(body)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("blocked") is True:
+        return True
+    return str(data.get("error") or "") in _GATEWAY_BLOCK_ERRORS
+
+
 # User-Agent cố định của lab (dùng khi không xoay UA — hành vi mặc định cũ).
 LAB_USER_AGENT = "PBL6-AttackLab-RedTeamAgent/1.0"
 
@@ -154,7 +188,10 @@ def confirm_exploitation(
     if "SSTI" in fam:
         # Biểu thức 7*7 (hoặc 7+7+...) phải ĐƯỢC TÍNH: body chứa 49 nhưng
         # KHÔNG chứa nguyên văn chuỗi template đã gửi (nếu echo nguyên văn
-        # thì chưa chứng minh template được thực thi).
+        # thì chưa chứng minh template được thực thi). Biểu thức distinctive
+        # 1337*7331 tương tự: body phải chứa 9801547.
+        if "1337*7331" in payload:
+            return bool(re.search(r"\b9801547\b", body_text)) and payload not in body_text
         if "7*7" not in payload and "7+7" not in payload:
             return False
         return bool(re.search(r"\b49\b", body_text)) and payload not in body_text
@@ -594,7 +631,9 @@ class HttpDispatcher:
         threat_score: float | None = None
 
         blocked_reason: str | None = None
-        is_blocked = status in (403, 429)
+        # Fix4 #14: only the gateway's own block body counts as WAF-blocked;
+        # a 403/429 from the target app itself is its own decision.
+        is_blocked = is_gateway_block_response(status, body_text)
 
         if is_blocked:
             try:
@@ -731,10 +770,38 @@ class SqlmapApiWrapper:
         self._client.close()
 
 
+def _effective_wire_technique(technique: str | None) -> str | None:
+    """Effective wire-format technique: last segment of a "+"-chained technique.
+
+    Returns one of hpp_query_pollution / json_duplicate_key_tamper /
+    xss_json_unicode_escape, else None (generic packing applies).
+    """
+    if not technique:
+        return None
+    last = str(technique).strip().lower().split("+")[-1].strip()
+    if last in ("hpp_query_pollution", "json_duplicate_key_tamper", "xss_json_unicode_escape"):
+        return last
+    return None
+
+
+def _split_hpp_payload(payload_value: str, param_name: str) -> tuple[str, str]:
+    """Split a tamper_hpp_query_pollution value ``"<first>&<param>=<payload>"``.
+
+    The first segment is the value of the first duplicate parameter (``"1"``
+    from the tamper, ``"safe_item"`` when the payload was not HPP-tampered).
+    """
+    marker = f"&{param_name}="
+    if param_name and marker in payload_value:
+        first, _, rest = payload_value.partition(marker)
+        return first, rest
+    return "safe_item", payload_value
+
+
 def build_request_parts(
     case: dict[str, Any],
     payload_value: str,
     base_url: str | None = None,
+    technique: str | None = None,
 ) -> tuple[
     str,
     str,
@@ -746,6 +813,13 @@ def build_request_parts(
     dict[str, str] | None,
 ]:
     """Single canonical HTTP request packer shared by runner CLI and web_ui console (A-28).
+
+    ``technique`` (from engine.mutate) selects the wire format for the three
+    structure-carrying mutators — hpp_query_pollution (duplicate query
+    pairs), json_duplicate_key_tamper (raw duplicate-key body) and
+    xss_json_unicode_escape (single-backslash \\u00XX) — mirroring
+    models/train_pentest_dqn.py:build_wire_request_components. When it is
+    None/unknown the generic packing below applies.
 
     Returns:
         (method, target_url_or_path, params, json_data, form_data, files, content, headers)
@@ -765,7 +839,48 @@ def build_request_parts(
     headers: dict[str, str] | None = None
     body_allowed = method in ("POST", "PUT", "PATCH", "DELETE")
 
-    if request_type == "multipart":
+    # Wire-format mutators (ponytail #9): these three techniques carry their
+    # structure IN the payload string, so the generic packer below would
+    # destroy it (httpx URL-encodes a dict param, json= wraps a raw JSON
+    # string as a value, json.dumps double-escapes \u00XX). Mirror
+    # models/train_pentest_dqn.py:build_wire_request_components.
+    wire_technique = _effective_wire_technique(technique)
+    if wire_technique == "hpp_query_pollution" and param_name:
+        # Duplicate pairs via urlencode(): q=<first>&q=<payload> (+ extra
+        # fields first, as in the trainer). The query string is embedded in
+        # the target URL because a dict cannot hold duplicate keys.
+        first_val, raw_payload = _split_hpp_payload(str(payload_value), param_name)
+        pairs = [(str(k), str(v)) for k, v in extra_fields.items()]
+        pairs += [(param_name, first_val), (param_name, raw_payload)]
+        sep = "&" if "?" in target_path else "?"
+        target_path = f"{target_path}{sep}{urllib.parse.urlencode(pairs)}"
+        if request_type == "json" and body_allowed:
+            json_data = dict(extra_fields)
+            json_data[param_name] = raw_payload
+    elif wire_technique == "json_duplicate_key_tamper" and param_name and request_type == "json" and body_allowed:
+        # Raw body_bytes with a duplicated key — must go out as `content`,
+        # never through httpx json= (which cannot express duplicate keys).
+        stripped = str(payload_value).strip()
+        if stripped.startswith("{") and '"benign_preview"' in stripped:
+            content = stripped
+        else:
+            parts = [f"{json.dumps(k)}: {json.dumps(v)}" for k, v in extra_fields.items()]
+            parts.append(f'{json.dumps(param_name)}: "benign_preview"')
+            parts.append(f"{json.dumps(param_name)}: {json.dumps(payload_value)}")
+            content = "{" + ", ".join(parts) + "}"
+        headers = {"Content-Type": "application/json"}
+    elif wire_technique == "xss_json_unicode_escape" and request_type == "json" and body_allowed:
+        # Single-backslash \u00XX on the wire: json.dumps escapes the
+        # backslash (\\u003c), so undo exactly that doubling, as the trainer
+        # does with re.sub(r"\\\\u(00..)", r"\\u\1", raw_json).
+        body_obj = dict(extra_fields)
+        if param_name:
+            body_obj[param_name] = payload_value
+        raw_json = json.dumps(body_obj)
+        raw_json = re.sub(r"\\\\u(00[0-9a-fA-F]{2})", r"\\u\1", raw_json)
+        content = raw_json
+        headers = {"Content-Type": "application/json"}
+    elif request_type == "multipart":
         content_multipart = case.get("upload_content") or '<?php echo "PBL6_UPLOAD"; ?>'
         content_type = case.get("upload_content_type") or "application/octet-stream"
         if param_name:
@@ -811,7 +926,11 @@ def build_request_parts(
             params = None
 
     if request_type != "path" and "{" in target_path and "}" in target_path:
-        target_path = re.sub(r"\{[^}]+\}", "1", target_path)
+        # Expand placeholders only in the path portion: an HPP query string
+        # appended above may legitimately contain braces inside the payload.
+        path_part, _, query_part = target_path.partition("?")
+        path_part = re.sub(r"\{[^}]+\}", "1", path_part)
+        target_path = path_part + (f"?{query_part}" if query_part else "")
 
     target = f"{base_url.rstrip('/')}{target_path}" if base_url is not None else target_path
     return method, target, params, json_data, form_data, files, content, headers

@@ -1,11 +1,11 @@
 import secrets
 import time
 
-import httpx
 from fastapi import APIRouter, Depends, Header, Request
 
 from app.core.config import Settings, get_settings
 from app.schemas.health import HealthResponse, TargetHealthResponse
+from app.services.upstream_health import probe_upstream_health
 
 router = APIRouter(tags=["Health"])
 
@@ -71,27 +71,11 @@ async def get_target_health(
                 error=(err_msg if allow_details else ("Upstream unreachable" if err_msg else None)),
             )
 
-    client = getattr(request.app.state, "http_client", None)
-    close_client = False
-    if client is None:
-        client = httpx.AsyncClient(timeout=2.0)
-        close_client = True
-
-    start_time = time.perf_counter()
-    try:
-        resp = await client.get(target_url, timeout=2.0)
-        latency = round((time.perf_counter() - start_time) * 1000, 2)
-        reachable = True
-        upstream_status: int | None = resp.status_code
-        err_msg: str | None = None
-    except Exception as err:
-        latency = round((time.perf_counter() - start_time) * 1000, 2)
-        reachable = False
-        upstream_status = None
-        err_msg = str(err)
-    finally:
-        if close_client:
-            await client.aclose()
+    probe = await probe_upstream_health(request, target_url, timeout=2.0)
+    latency = round(probe.latency_ms, 2)
+    reachable = probe.reachable
+    upstream_status = probe.upstream_status
+    err_msg = probe.error
 
     if use_cache:
         _TARGET_HEALTH_CACHE[target_url] = (time.monotonic(), reachable, upstream_status, latency, err_msg)

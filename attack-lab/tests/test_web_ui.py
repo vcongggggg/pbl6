@@ -51,8 +51,13 @@ def test_zero_gateway_or_ml_engine_imports() -> None:
 
 
 def test_blackbox_verdict_classification() -> None:
-    assert web_ui.classify_blackbox_verdict(403, "") == "BLOCKED"
-    assert web_ui.classify_blackbox_verdict(429, "") == "RATE_LIMITED"
+    # Fix4 #14: a bare 403/429 is the target's own decision (FORBIDDEN /
+    # THROTTLED); only the gateway's block markers count as BLOCKED /
+    # RATE_LIMITED.
+    assert web_ui.classify_blackbox_verdict(403, "") == "FORBIDDEN"
+    assert web_ui.classify_blackbox_verdict(403, '{"blocked": true, "error": "WAF_ACCESS_DENIED"}') == "BLOCKED"
+    assert web_ui.classify_blackbox_verdict(429, "") == "THROTTLED"
+    assert web_ui.classify_blackbox_verdict(429, '{"blocked": true, "error": "RATE_LIMIT_EXCEEDED"}') == "RATE_LIMITED"
     assert web_ui.classify_blackbox_verdict(400, "") == "REJECTED"
     assert web_ui.classify_blackbox_verdict(200, '{"books": []}') == "PASSED_WAF"
     assert web_ui.classify_blackbox_verdict(200, '{"access_token": "abc"}', ["access_token"]) == "EXPLOITED"
@@ -88,7 +93,7 @@ def test_console_routes_and_zero_blueteam_leakage() -> None:
     ]
     responses = [
         httpx.Response(200, text='{"results":[]}', headers={"content-type": "application/json"}),  # baseline check
-        httpx.Response(403, text='{"detail":"Blocked by WAF"}', headers={"content-type": "application/json"}),
+        httpx.Response(403, text='{"blocked": true, "error": "WAF_ACCESS_DENIED", "detail": "Blocked by WAF"}', headers={"content-type": "application/json"}),
         httpx.Response(200, text='{"results":[]}', headers={"content-type": "application/json"}),
     ]
 
@@ -284,6 +289,21 @@ def test_intercepting_proxy_capture_har_and_replay() -> None:
 
     sent_requests: list[dict] = []
 
+    class _FakeProxyStreamResponse:
+        def __init__(self, response):
+            self._response = response
+            self.status_code = response.status_code
+            self.headers = response.headers
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_bytes(self):
+            yield self._response.content
+
     class _FakeProxyAsyncClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -299,6 +319,16 @@ def test_intercepting_proxy_capture_har_and_replay() -> None:
             if "/login" in url:
                 return httpx.Response(200, text='{"welcome": "ok"}', headers={"content-type": "application/json"})
             return httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"})
+
+        def stream(self, method, url, **kwargs):
+            sent_requests.append({"method": method, "url": url, "headers": kwargs.get("headers") or {}})
+            if "/login" in url:
+                return _FakeProxyStreamResponse(
+                    httpx.Response(200, text='{"welcome": "ok"}', headers={"content-type": "application/json"})
+                )
+            return _FakeProxyStreamResponse(
+                httpx.Response(200, text="<html>ok</html>", headers={"content-type": "text/html"})
+            )
 
     with patch.object(web_ui.httpx, "AsyncClient", _FakeProxyAsyncClient):
         r1 = proxy_client.get("/books/?q=clean")

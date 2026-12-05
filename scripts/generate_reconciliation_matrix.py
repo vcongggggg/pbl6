@@ -15,6 +15,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from docx import Document
 from pptx import Presentation
@@ -85,8 +86,8 @@ def main(argv: list[str] | None = None) -> None:
     csic_h = csic["hybrid_defense_in_depth"]
     c50_rps = perf["concurrency_benchmark"]["benign_passthrough"][-1]["rps"]
 
-    # Each check: (Category, Metric Name, Artifact File, JSON Path, Ground Truth Str, Search Token, Targets)
-    checks: list[tuple[str, str, str, str, str, str, list[tuple[str, str]]]] = [
+    # Each check: (Category, Metric Name, Artifact File, JSON Path, Ground Truth Str, Search Token(s), Targets)
+    checks: list[tuple[str, str, str, str, str, str | tuple[str, ...], list[tuple[Any, ...]]]] = [
         (
             "1. In-Process 3x3 (Familiar)",
             "Static Replay vs Legacy Rules Block",
@@ -210,7 +211,11 @@ def main(argv: list[str] | None = None) -> None:
             "pentest_dqn_v2_metadata.json",
             "curriculum_metrics.stage{1,2,3}_avg_reward",
             f"{cm['stage1_avg_reward']:.2f} / {cm['stage2_avg_reward']:.2f} / {cm['stage3_avg_reward']:.2f}",
-            f"{cm['stage3_avg_reward']:.2f}",
+            (
+                f"{cm['stage1_avg_reward']:.2f}",
+                f"{cm['stage2_avg_reward']:.2f}",
+                f"{cm['stage3_avg_reward']:.2f}",
+            ),
             [("DOCX", docx_txt), ("PPTX", pptx_txt)],
         ),
         (
@@ -264,7 +269,7 @@ def main(argv: list[str] | None = None) -> None:
             "latency_e2e_v3_csic.json",
             "http_e2e_latency_ms.{p50_ms,p95_ms,p99_ms}",
             f"{e2e['p50_ms']:.3f} / {e2e['p95_ms']:.3f} / {e2e['p99_ms']:.3f} ms",
-            f"{e2e['p50_ms']:.3f} ms",
+            (f"{e2e['p50_ms']:.3f} ms", f"{e2e['p95_ms']:.3f}", f"{e2e['p99_ms']:.3f}"),
             [("DOCX", docx_txt)],
         ),
         (
@@ -291,7 +296,7 @@ def main(argv: list[str] | None = None) -> None:
             "ablation_results.json",
             "modes.hybrid.{f1_score_pct,fpr_pct}",
             f"{ab_m['hybrid']['f1_score_pct']:.2f}% / {ab_m['hybrid']['fpr_pct']:.2f}%",
-            f"{ab_m['hybrid']['f1_score_pct']:.2f}%",
+            (f"{ab_m['hybrid']['f1_score_pct']:.2f}%", f"{ab_m['hybrid']['fpr_pct']:.2f}%"),
             [("DOCX", docx_txt), ("PPTX", pptx_txt)],
         ),
         (
@@ -301,7 +306,10 @@ def main(argv: list[str] | None = None) -> None:
             "hybrid_defense_in_depth.{fpr,precision}",
             f"{csic_h['fpr']:.2f}% / {csic_h['precision']:.2f}%",
             f"{csic_h['fpr']:.2f}%",
-            [("DOCX", docx_txt), ("PPTX", pptx_txt)],
+            [
+                ("DOCX", docx_txt, (f"{csic_h['fpr']:.2f}%", f"{csic_h['precision']:.2f}%")),
+                ("PPTX", pptx_txt),
+            ],
         ),
         (
             "7. Ablation, CSIC & C=50",
@@ -309,7 +317,11 @@ def main(argv: list[str] | None = None) -> None:
             "csic2010_benchmark_results.json",
             "two_tier_parallel_metrics.{overall_1500,group_b_parameter_tampering}",
             f"{csic['two_tier_parallel_metrics']['overall_1500']['hybrid_operational_t80_recall_pct']:.2f}% Op / {csic['two_tier_parallel_metrics']['overall_1500']['hybrid_loose_recall_pct']:.2f}% Loose / {csic['two_tier_parallel_metrics']['group_b_parameter_tampering']['hybrid_operational_t80']['recall_pct']:.2f}% Group B",
-            f"{csic['two_tier_parallel_metrics']['overall_1500']['hybrid_operational_t80_recall_pct']:.2f}%",
+            (
+                f"{csic['two_tier_parallel_metrics']['overall_1500']['hybrid_operational_t80_recall_pct']:.2f}%",
+                f"{csic['two_tier_parallel_metrics']['overall_1500']['hybrid_loose_recall_pct']:.2f}%",
+                f"{csic['two_tier_parallel_metrics']['group_b_parameter_tampering']['hybrid_operational_t80']['recall_pct']:.2f}%",
+            ),
             [("DOCX", docx_txt), ("PPTX", pptx_txt)],
         ),
         (
@@ -318,7 +330,7 @@ def main(argv: list[str] | None = None) -> None:
             "zero_leakage_v3_verification.json",
             "zero_leakage_verified",
             f"{leak['zero_leakage_verified']} (0 overlaps / {leak['metadata']['defense_v2_total_rows']:,} rows)",
-            "zero_leakage_verified = true",
+            f"zero_leakage_verified = {str(bool(leak['zero_leakage_verified'])).lower()}",
             [("DOCX", docx_txt)],
         ),
         (
@@ -327,7 +339,7 @@ def main(argv: list[str] | None = None) -> None:
             "performance_profile_results.json",
             "concurrency_benchmark.benign_passthrough[-1].rps",
             f"{c50_rps:.2f} RPS",
-            f"{c50_rps:.0f} RPS",
+            f"{c50_rps:.2f} RPS",
             [("PPTX", pptx_txt)],
         ),
         (
@@ -346,7 +358,19 @@ def main(argv: list[str] | None = None) -> None:
             "added_total_rows",
             f"+{aug['added_total_rows']} ({aug['added_by_source']['phase_e_e2a_sandbox']} E2a + {aug['added_by_source']['phase_e_e3_group_a_synth']} E3 + {aug['added_by_source']['phase_e_e4_ssrf_raw']} E4)",
             f"{aug['added_total_rows']}",
-            [("DOCX", docx_txt), ("PPTX", pptx_txt)],
+            [
+                ("DOCX", docx_txt),
+                (
+                    "PPTX",
+                    pptx_txt,
+                    (
+                        f"{aug['added_total_rows']}",
+                        str(aug["added_by_source"]["phase_e_e2a_sandbox"]),
+                        str(aug["added_by_source"]["phase_e_e3_group_a_synth"]),
+                        str(aug["added_by_source"]["phase_e_e4_ssrf_raw"]),
+                    ),
+                ),
+            ],
         ),
         (
             "8. Phase E",
@@ -363,7 +387,10 @@ def main(argv: list[str] | None = None) -> None:
             "csic2010_tienda1_schema_proof.json",
             "operational_decision_engine_t80.hybrid_plus_tienda1_schema_strict.{group_b,overall}",
             f"{csic_tienda1['operational_decision_engine_t80']['hybrid_plus_tienda1_schema_strict']['group_b_parameter_tampering']['recall_pct']:.2f}% / {csic_tienda1['operational_decision_engine_t80']['hybrid_plus_tienda1_schema_strict']['overall_1500']['recall_pct']:.2f}%",
-            f"{csic_tienda1['operational_decision_engine_t80']['hybrid_plus_tienda1_schema_strict']['group_b_parameter_tampering']['recall_pct']:.2f}%",
+            (
+                f"{csic_tienda1['operational_decision_engine_t80']['hybrid_plus_tienda1_schema_strict']['group_b_parameter_tampering']['recall_pct']:.2f}%",
+                f"{csic_tienda1['operational_decision_engine_t80']['hybrid_plus_tienda1_schema_strict']['overall_1500']['recall_pct']:.2f}%",
+            ),
             [("DOCX", docx_txt), ("PPTX", pptx_txt)],
         ),
         (
@@ -388,11 +415,18 @@ def main(argv: list[str] | None = None) -> None:
 
     failures: list[str] = []
     md_rows: list[str] = []
+    if leak.get("zero_leakage_verified") is not True:
+        failures.append("Disjoint Canonical Hash Overlap: zero_leakage_verified is not True")
+
     for idx, (cat, name, art_f, jpath, gt_str, token, targets) in enumerate(checks, start=1):
+        default_tokens = (token,) if isinstance(token, str) else tuple(token)
         verified_targets: list[str] = []
-        for t_label, t_content in targets:
-            if token not in t_content:
-                failures.append(f"Row #{idx} ({name}): token {token!r} NOT FOUND in {t_label}")
+        for target in targets:
+            t_label, t_content = target[0], target[1]
+            req_tokens = target[2] if len(target) > 2 else default_tokens
+            missing = [tok for tok in req_tokens if tok not in t_content]
+            if missing:
+                failures.append(f"Row #{idx} ({name}): token(s) {missing!r} NOT FOUND in {t_label}")
             else:
                 verified_targets.append(t_label)
         status = f"VERIFIED ({', '.join(verified_targets)})"

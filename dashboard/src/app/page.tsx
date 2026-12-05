@@ -379,10 +379,10 @@ export default function SOCDashboard() {
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 min-h-0 p-3 overflow-hidden">
+      <main className="flex-1 min-h-0 p-3 overflow-y-auto">
         {activeView === "live" && (
           <div className="h-full grid grid-cols-12 gap-3 min-h-0">
-            <div className="col-span-12 lg:col-span-8 h-full min-h-0 flex flex-col">
+            <div className="col-span-12 lg:col-span-8 lg:h-full min-h-0 flex flex-col">
               <LiveEventsTable
                 events={events}
                 totalEvents={totalEvents}
@@ -401,7 +401,7 @@ export default function SOCDashboard() {
               />
             </div>
 
-            <div className="col-span-12 lg:col-span-4 h-full min-h-0 flex flex-col gap-3 overflow-hidden">
+            <div className="col-span-12 lg:col-span-4 lg:h-full min-h-0 flex flex-col gap-3 overflow-hidden">
               <div className="flex-1 min-h-0 bg-slate-900/70 border border-slate-800/80 rounded-xl p-3 shadow flex flex-col overflow-hidden">
                 <ThreatTimelineChart data={timeline} />
               </div>
@@ -540,7 +540,7 @@ export default function SOCDashboard() {
       <PayloadEvidenceDrawer event={selectedEvent} onClose={() => setSelectedEvent(null)} />
 
       <footer className="w-full h-7 shrink-0 border-t border-slate-900 bg-slate-950/90 px-4 text-[11px] font-mono text-slate-500 flex items-center justify-between whitespace-nowrap">
-        <span>PBL6 — Blue Team Web API Security SOC (Rule Engine + XGBoost 26-D + Isolation Forest + OWASP API Guards)</span>
+        <span>PBL6 — Blue Team Web API Security SOC (Rule Engine + XGBoost 27-D + Isolation Forest + OWASP API Guards)</span>
         <span>
           WAF Gateway:{" "}
           <span className={`font-bold ${gatewayOnline ? "text-emerald-400" : "text-rose-400"}`}>

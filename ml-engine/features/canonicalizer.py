@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import unicodedata
 import urllib.parse
@@ -19,6 +20,19 @@ from typing import Any, Mapping
 
 MAX_CANONICAL_DEPTH = 3
 MAX_PAYLOAD_LENGTH = 16384
+
+
+def _sanitize_jsonable(value: Any) -> Any:
+    """Recursively replaces non-finite floats (NaN/inf) with None so that
+    json.dumps never emits the non-standard NaN/Infinity tokens (Ponytail
+    #12: pandas CSV rows carry NaN; live requests never do)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_jsonable(v) for v in value]
+    return value
 
 
 def canonicalize_payload(text: str | None, max_depth: int = MAX_CANONICAL_DEPTH) -> str:
@@ -122,9 +136,17 @@ def canonicalize_http_request(
 
     if query_params:
         if isinstance(query_params, str):
-            tokens.append(urllib.parse.unquote(query_params))
+            # Ponytail #13: no pre-decode here — canonicalize_payload below
+            # already unquotes up to MAX_CANONICAL_DEPTH=3, so query values
+            # used to get 4 decode rounds while path/body got 3.
+            tokens.append(query_params)
         elif isinstance(query_params, Mapping):
-            formatted_params = "&".join(f"{k}={v}" for k, v in query_params.items())
+            # Ponytail #12: NaN/inf values collapse to "" instead of the
+            # literal "nan"/"inf" tokens f"{k}={v}" used to produce.
+            formatted_params = "&".join(
+                f"{k}={'' if isinstance(v, float) and not math.isfinite(v) else v}"
+                for k, v in query_params.items()
+            )
             tokens.append(formatted_params)
 
     if body:
@@ -135,7 +157,9 @@ def canonicalize_http_request(
             tokens.append(body)
         elif isinstance(body, (dict, list)):
             try:
-                tokens.append(json.dumps(body))
+                # Ponytail #12: same NaN fix as the extractor — never emit
+                # the literal NaN/Infinity tokens into canonical text.
+                tokens.append(json.dumps(_sanitize_jsonable(body), allow_nan=False))
             except Exception:
                 tokens.append(str(body))
         else:
@@ -144,8 +168,12 @@ def canonicalize_http_request(
     # Safe inspectable headers if provided (Wave 7A #2: guard against str/NaN
     # headers as produced by pd.read_csv(); only a Mapping is inspected).
     if headers and isinstance(headers, Mapping):
+        # Ponytail #13: lowercase the keys once (like extractor.py does)
+        # instead of the get(hk)/get(hk.title()) fallback, which missed
+        # every other casing ("USER-AGENT", "user-Agent", ...).
+        lower_headers = {str(k).lower(): v for k, v in headers.items()}
         for hk in ("cookie", "user-agent", "referer"):
-            val = headers.get(hk) or headers.get(hk.title())
+            val = lower_headers.get(hk)
             if val:
                 tokens.append(f"{hk}:{val}")
 

@@ -655,13 +655,18 @@ class SchemaValidator:
             )
             return violations
 
-        media_spec = content_spec.get(selected_ct, {})
+        if selected_ct == "multipart/form-data":
+            media_spec = content_spec.get("multipart/form-data") or content_spec.get("application/x-www-form-urlencoded") or content_spec.get("application/json") or {}
+        else:
+            media_spec = content_spec.get(selected_ct, {})
         schema = media_spec.get("schema")
         if not schema:
             return violations
 
         if selected_ct == "application/x-www-form-urlencoded":
             return self._validate_form_body(schema, body_bytes, template_path, policy)
+        if selected_ct == "multipart/form-data":
+            return self._validate_multipart_body(schema, body_bytes, content_type, template_path, policy)
 
         try:
             body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))  # type: ignore
@@ -812,8 +817,12 @@ class SchemaValidator:
         if content_type:
             ct_base = content_type.split(";")[0].strip().lower()
             for declared_ct in content_spec:
-                if declared_ct.lower() == ct_base or declared_ct.lower() in ct_base:
+                if declared_ct.lower() == ct_base:
                     return declared_ct
+            if ct_base == "multipart/form-data" and (
+                "application/json" in content_spec or "application/x-www-form-urlencoded" in content_spec
+            ):
+                return "multipart/form-data"
             return None
 
         has_json = "application/json" in content_spec
@@ -830,17 +839,14 @@ class SchemaValidator:
             return "application/json"
         return next(iter(content_spec), None)
 
-    def _validate_form_body(
+    def _validate_parsed_fields(
         self,
+        parsed_form: dict[str, list[str]],
         schema: dict[str, Any],
-        body_bytes: bytes | None,
         template_path: str,
         policy: str,
     ) -> list[SchemaViolation]:
         violations: list[SchemaViolation] = []
-        body_str = (body_bytes or b"").decode("utf-8", errors="replace")
-        parsed_form = parse_qs(body_str, keep_blank_values=True)
-
         for req_field in schema.get("required", []):
             if req_field not in parsed_form or not parsed_form[req_field]:
                 violations.append(
@@ -874,3 +880,38 @@ class SchemaValidator:
                 )
 
         return violations
+
+    def _validate_multipart_body(
+        self,
+        schema: dict[str, Any],
+        body_bytes: bytes | None,
+        content_type: str | None,
+        template_path: str,
+        policy: str,
+    ) -> list[SchemaViolation]:
+        from app.security.engine import _parse_multipart_fields
+
+        raw_bytes = body_bytes or b""
+        body_str = raw_bytes.decode("utf-8", errors="replace")
+        parsed_list = _parse_multipart_fields(raw_bytes, content_type, body_str)
+        if parsed_list is None:
+            return [
+                SchemaViolation(
+                    field="body",
+                    reason="Malformed multipart/form-data request body.",
+                    violation_type="INVALID_MULTIPART",
+                    is_penalty=True,
+                )
+            ]
+        return self._validate_parsed_fields(dict(parsed_list), schema, template_path, policy)
+
+    def _validate_form_body(
+        self,
+        schema: dict[str, Any],
+        body_bytes: bytes | None,
+        template_path: str,
+        policy: str,
+    ) -> list[SchemaViolation]:
+        body_str = (body_bytes or b"").decode("utf-8", errors="replace")
+        parsed_form = parse_qs(body_str, keep_blank_values=True)
+        return self._validate_parsed_fields(parsed_form, schema, template_path, policy)

@@ -113,7 +113,6 @@ class DecisionEngine:
         )
         is_dual_ai_consensus = (
             self.enable_dual_ai_consensus
-            and rule_score == 0.0
             and ml_score is not None
             and ml_score >= self.dual_ai_ml_threshold
             and anom_score >= self.dual_ai_anomaly_threshold
@@ -183,7 +182,7 @@ class DecisionEngine:
                 effective_score = max(score, (ml_score or 0.0) * 0.6 + anom_score * 0.4)
                 reason = (
                     f"Dual-AI Consensus confirmed (ML: {ml_score:.1f} >= {self.dual_ai_ml_threshold:.1f}, "
-                    f"Anomaly: {anom_score:.1f} >= {self.dual_ai_anomaly_threshold:.1f}, Rule: 0.0) "
+                    f"Anomaly: {anom_score:.1f} >= {self.dual_ai_anomaly_threshold:.1f}, Rule: {rule_score:.1f}) "
                     "- immediate block override preventing score dilution."
                 )
             else:

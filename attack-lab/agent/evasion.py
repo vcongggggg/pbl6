@@ -296,11 +296,18 @@ def tamper_ssti_delimiter_swap(payload: str) -> str:
 
 
 def tamper_ssti_expression_rewrite(payload: str) -> str:
-    """Viết lại biểu thức 7*7 thành phép cộng tương đương (vẫn = 49)."""
+    """Viết lại biểu thức 7*7 thành 1337*7331 (= 9801547, distinctive).
+
+    Ponytail (minor): một đáp án 49 trần có thể xuất hiện tình cờ trong
+    response (số trang, số lượng...), còn 9801547 thì không — chỉ template
+    được tính thật mới trả về đúng tích này.
+    """
+    if "1337*7331" in payload:
+        return payload.replace("1337*7331", "7*7")
     if "7*7" in payload:
-        return payload.replace("7*7", "7+7+7+7+7+7+7")
+        return payload.replace("7*7", "1337*7331")
     if "7+7+7+7+7+7+7" in payload:
-        return payload.replace("7+7+7+7+7+7+7", "7*7")
+        return payload.replace("7+7+7+7+7+7+7", "1337*7331")
     return payload
 
 

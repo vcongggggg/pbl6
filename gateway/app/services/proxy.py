@@ -28,6 +28,12 @@ SENSITIVE_GATEWAY_HEADERS = {
     "x-api-key",
 }
 
+# Gateway-managed headers a client must not spoof: the gateway sets its own
+# X-Request-ID on forward, so a client-sent one (any casing) is stripped here.
+GATEWAY_MANAGED_HEADERS = {
+    "x-request-id",
+}
+
 # Response headers stripped before returning upstream responses to clients
 # (httpx already decompresses gzip/brotli bodies into upstream_response.content)
 RESPONSE_STRIP_HEADERS = HOP_BY_HOP_HEADERS | {"content-encoding"}
@@ -38,7 +44,7 @@ def filter_request_headers(
 ) -> dict[str, str]:
     """Strip hop-by-hop and sensitive Gateway-only headers (e.g. X-API-Key) before upstream forward."""
     header_dict = dict(request_headers) if isinstance(request_headers, list) else request_headers
-    blocked = HOP_BY_HOP_HEADERS | SENSITIVE_GATEWAY_HEADERS
+    blocked = HOP_BY_HOP_HEADERS | SENSITIVE_GATEWAY_HEADERS | GATEWAY_MANAGED_HEADERS
     filtered: dict[str, str] = {}
     for key, value in header_dict.items():
         if key.lower() not in blocked:
@@ -99,6 +105,21 @@ class ProxyService:
 
         forward_headers = filter_request_headers(dict(request.headers))
         forward_headers["X-Request-ID"] = request_id
+
+        # Fix4 #1: strip any client-sent X-Forwarded-For and stamp ONLY
+        # the TCP peer IP. Appending preserved a spoofed leftmost entry,
+        # and the bookstore takes the leftmost entry as the actor IP for
+        # its per-IP login lockout — a rotating spoofed value defeated
+        # the lockout that fix #5 was meant to provide. The upstream only
+        # trusts this header when the gateway IP is in its
+        # TRUSTED_PROXY_IPS, so per-client rate-limit/lockout buckets work.
+        client_ip = request.client.host if request.client else None
+        if client_ip:
+            for _hdr_key in list(forward_headers):
+                if _hdr_key.lower() == "x-forwarded-for":
+                    forward_headers.pop(_hdr_key)
+                    break
+            forward_headers["X-Forwarded-For"] = client_ip
 
         close_client = self._client is None
         client = self.get_client()

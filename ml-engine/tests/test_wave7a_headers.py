@@ -51,7 +51,10 @@ def test_csv_style_nan_headers_do_not_crash():
     np.testing.assert_array_equal(vec, vec_no_headers)
 
 
-def test_explicit_mapping_headers_still_affect_vector_a13_compat():
+def test_explicit_mapping_headers_do_not_affect_vector_fix4_18():
+    # Fix4 #18: explicit headers are never part of the 27-D vector —
+    # the old A-13 compat assertion (length grows with the header) pinned
+    # the bug this fix removes.
     vec_no_hdr = extract_27_from_http(path="/api/v1/books", query_params="q=test", body=None)
     vec_with_hdr = extract_27_from_http(
         path="/api/v1/books",
@@ -59,7 +62,7 @@ def test_explicit_mapping_headers_still_affect_vector_a13_compat():
         body=None,
         headers={"User-Agent": "sqlmap/1.7"},
     )
-    assert vec_with_hdr[0] > vec_no_hdr[0]  # length increases with User-Agent header
+    np.testing.assert_array_equal(vec_with_hdr, vec_no_hdr)
 
 
 def test_explicit_non_mapping_headers_are_ignored_not_crash():

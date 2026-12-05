@@ -55,7 +55,7 @@ for _p in (str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine"), str(ROOT_DIR 
 
 from agent.evasion import TAMPER_CATALOG, EvasionEngine  # noqa: E402
 from agent.synthesizer import OpenAPIPayloadSynthesizer  # noqa: E402
-from features.canonicalizer import canonicalize_http_request, canonicalize_payload  # noqa: E402
+from features.canonicalizer import canonicalize_http_request  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("build_phase_e_augmentation")
@@ -90,16 +90,13 @@ TRAIN_COLUMNS = [
     "source",
 ]
 
-# Matches existing defense_v2/train.csv integer mapping and train_defense_v2.py CANONICAL_CLASSES
+# Fix5 #10: matches train_defense_v2.py CANONICAL_CLASSES & xgb_v2_metadata.json alphabetical order
 ATTACK_TYPE_TO_LABEL: dict[str, int] = {
     "BENIGN": 0,
-    "SQL_INJECTION": 1,
-    "XSS": 2,
-    "PATH_TRAVERSAL": 3,
-    "COMMAND_INJECTION": 4,
-    # Finding #1: SSRF is the 6th defense_v2 class (id 5). _make_row indexes
-    # this dict directly, so the entry must exist before any SSRF row is
-    # ever augmented, or it raises KeyError.
+    "COMMAND_INJECTION": 1,
+    "PATH_TRAVERSAL": 2,
+    "SQL_INJECTION": 3,
+    "XSS": 4,
     "SSRF": 5,
 }
 
@@ -122,7 +119,11 @@ def _canon_hash(path: Any, query: Any, body: Any) -> str:
     q_s = str(query) if pd.notna(query) else ""
     b_s = str(body) if pd.notna(body) else ""
     req = canonicalize_http_request(path=p_s, query_params=q_s, body=b_s, headers=None)
-    return hashlib.sha256(canonicalize_payload(req).encode("utf-8", errors="replace")).hexdigest()
+    # Ponytail fix4 #12: hash the single-canonicalized request directly.
+    # canonicalize_http_request already applies canonicalize_payload (up to
+    # 3 decode rounds, matching serving); a second call decoded up to 6
+    # rounds and collapsed distinct serving inputs into one dedup hash.
+    return hashlib.sha256(req.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _case_to_http_tuple(case: dict[str, Any]) -> tuple[str, str, str]:

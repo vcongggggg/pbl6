@@ -196,13 +196,14 @@ def test_bola_enumeration_and_response_dlp_live_proxy(client: TestClient):
         assert r0.status_code == 403
         assert r0.json()["attack_type"] == "BOLA_IDOR"
 
-        # Outbound Response DLP redacts leaked password_hash while keeping access_token intact
+        # Outbound Response DLP redacts leaked password_hash and token
+        # fields (fix4 #15: access_token is a credential like the hash).
         r_dlp = client.get("/api/proxy/api/v1/vulnerable/users/list/")
         assert r_dlp.status_code == 200
         assert r_dlp.headers.get("X-WAF-DLP-Redacted") == "true"
         payload = r_dlp.json()
         assert payload["users"][0]["password_hash"] == REDACTED_PLACEHOLDER
-        assert payload["access_token"] == "jwt-token-must-stay-intact"
+        assert payload["access_token"] == REDACTED_PLACEHOLDER
 
         with SessionLocal() as db:
             dlp_ev = (

@@ -260,7 +260,16 @@ class UniversalPayloadExtractor:
                 body_decoded = body_bytes.decode("utf-8", errors="replace").strip()
                 if body_decoded.startswith("{") and body_decoded.endswith("}"):
                     data = json.loads(body_decoded)
-                    query_str = data.get("query", "") or data.get("mutation", "")
+                    raw_query = data.get("query", "") or data.get("mutation", "")
+                    # Non-string query (e.g. {"query": 123} / {"query": {...}})
+                    # must be coerced inside the try: downstream depth/literal
+                    # scans call .lower()/re.findall() and would raise TypeError.
+                    if raw_query is None:
+                        query_str = ""
+                    elif isinstance(raw_query, str):
+                        query_str = raw_query
+                    else:
+                        query_str = json.dumps(raw_query)
                     variables = data.get("variables")
                     if variables and isinstance(variables, (dict, list)):
                         variables_str = " ".join(cls._flatten_json_leaves(variables))
@@ -453,16 +462,46 @@ class UniversalPayloadExtractor:
 
     @staticmethod
     def _calculate_graphql_depth(query: str) -> int:
-        """Calculates nesting depth of a GraphQL query using curly braces tracking."""
+        """Calculates nesting depth of a GraphQL query while ignoring braces inside strings/comments."""
         max_depth = 0
         current_depth = 0
-        for char in query:
-            if char == "{":
+        i = 0
+        n = len(query)
+        while i < n:
+            ch = query[i]
+            if ch == "#":
+                newline = query.find("\n", i + 1)
+                i = n if newline == -1 else newline + 1
+                continue
+            if ch == '"':
+                if query[i : i + 3] == '"""':
+                    i += 3
+                    while i < n:
+                        if query[i] == "\\" and i + 3 < n and query[i : i + 4] == '\\"""':
+                            i += 4
+                            continue
+                        if query[i : i + 3] == '"""':
+                            i += 3
+                            break
+                        i += 1
+                else:
+                    i += 1
+                    while i < n:
+                        if query[i] == "\\":
+                            i += 2
+                            continue
+                        if query[i] == '"':
+                            i += 1
+                            break
+                        i += 1
+                continue
+            if ch == "{":
                 current_depth += 1
                 if current_depth > max_depth:
                     max_depth = current_depth
-            elif char == "}":
+            elif ch == "}":
                 if current_depth > 0:
                     current_depth -= 1
+            i += 1
         return max_depth
 

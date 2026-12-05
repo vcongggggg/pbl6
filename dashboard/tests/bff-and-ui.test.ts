@@ -612,3 +612,44 @@ test("Frontend api.ts omits ALL filters, encodes query params, and throws on HTT
     globalThis.fetch = originalFetch;
   }
 });
+
+test("BFF aborts oversized chunked POST stream at 16KB limit with 413 before reading trailing chunks", async () => {
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+      BACKEND_URL: "http://127.0.0.1:8000",
+    },
+    async () => {
+      let chunksPulled = 0;
+      const chunk = new Uint8Array(9_000).fill(65);
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          if (chunksPulled <= 10) {
+            controller.enqueue(chunk);
+          } else {
+            controller.close();
+          }
+        },
+      });
+      const req = new NextRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/toggle-waf-mode", {
+        method: "POST",
+        headers: {
+          Authorization: BASIC_HEADER,
+          Host: "127.0.0.1:3000",
+          Origin: "http://127.0.0.1:3000",
+        },
+        body: stream,
+        duplex: "half",
+      } as unknown as ConstructorParameters<typeof NextRequest>[1]);
+
+      const res = await bffRoute.POST(req, {
+        params: { path: ["api", "dashboard", "toggle-waf-mode"] },
+      });
+      assert.equal(res.status, 413);
+      assert.ok(chunksPulled <= 3, `Expected early abort, pulled ${chunksPulled} chunks`);
+    }
+  );
+});

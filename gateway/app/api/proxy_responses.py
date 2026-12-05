@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from typing import Any
 
 from fastapi import Request, Response
@@ -373,7 +374,7 @@ def build_risk_rate_limit_response(
         "Retry-After": str(retry_after_sec),
         "X-RateLimit-Limit": str(quota_limit),
         "X-RateLimit-Remaining": "0",
-        "X-RateLimit-Reset": str(retry_after_sec),
+        "X-RateLimit-Reset": str(int(time.time()) + int(retry_after_sec)),
         "X-Request-ID": request_id,
     }
     if debug_exposed:

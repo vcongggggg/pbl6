@@ -17,8 +17,8 @@ install:
 	cd dashboard && npm install
 
 test:
-	NO_PROXY=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
-	NO_PROXY=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
+	NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
+	NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
 	cd vulnerable-api && python manage.py test
 
 lint:

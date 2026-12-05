@@ -295,14 +295,17 @@ def _mock_sync_client(responses):
 
 
 def test_jwt_protected_and_bypass_variants() -> None:
-    # Server chặn mọi token giả -> protected.
-    def protected_resp(method, url, headers, payload):
-        return (401, {"detail": "unauthorized"}) if "Authorization" in headers else (401, {"detail": "unauthorized"})
+    # Ponytail #17(a): server chặn mọi request bằng 401 đồng nhất, KHÔNG có
+    # valid_token để đối chiếu -> không thể kết luận "protected" (401 chỉ
+    # chứng tỏ *cái gì đó* chặn request, chưa chứng tỏ JWT validation chạy
+    # đúng) -> "inconclusive".
+    def uniform_401_resp(method, url, headers, payload):
+        return (401, {"detail": "unauthorized"})
 
     engine = LogicExploitEngine(base_url="http://127.0.0.1:8000")
-    with patch("agent.exploits.httpx.Client", return_value=_mock_sync_client(protected_resp)):
+    with patch("agent.exploits.httpx.Client", return_value=_mock_sync_client(uniform_401_resp)):
         result = engine.test_jwt("/api/v1/vulnerable/users/list/")
-    assert result["finding"] == "protected"
+    assert result["finding"] == "inconclusive"
     assert result["exploited"] is False
     assert {v["variant"] for v in result["variants"]} >= {"no_token", "wrong_secret", "alg_none", "expired"}
 
@@ -339,10 +342,16 @@ def test_csrf_no_token_accepted_is_finding() -> None:
     assert result["exploited"] is True
 
     def blocked_resp(method, url, headers, payload):
-        return (403, {"detail": "csrf failed"}) if "X-CSRFToken" not in headers else (200, {"created": True})
+        # Fix4 #6: the mock must reject the bogus token — accepting any
+        # X-CSRFToken header would now mean no_csrf_protection.
+        return (200, {"created": True}) if headers.get("X-CSRFToken") == "real-csrf-token" else (403, {"detail": "csrf failed"})
 
     with patch("agent.exploits.httpx.Client", return_value=_mock_sync_client(blocked_resp)):
-        result = engine.test_csrf("/api/v1/vulnerable/reviews/", json_data={"book_id": 1, "comment": "x"})
+        result = engine.test_csrf(
+            "/api/v1/vulnerable/reviews/",
+            json_data={"book_id": 1, "comment": "x"},
+            csrf_token="real-csrf-token",
+        )
     assert result["finding"] == "protected"
     assert result["exploited"] is False
 
@@ -484,7 +493,7 @@ def test_web_ui_logic_endpoint_accepts_any_host() -> None:
         def __init__(self, base_url, timeout=6.0, proxy_prefix=""):
             seen["base_url"] = base_url
 
-        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10):
+        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10, csrf_token=None):
             return {"target_url": "https://example.com", "tests_requested": [],
                     "results": [], "findings": []}
 

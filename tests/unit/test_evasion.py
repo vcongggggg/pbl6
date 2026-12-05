@@ -243,13 +243,20 @@ class TestHttpDispatcher:
             "x-waf-ml-type": "SQLI",
             "x-request-id": "req-test-123",
         }
+        # Fix4 #14: the mock body must carry the gateway's real block markers
+        # ("blocked": true + WAF_ACCESS_DENIED) — a bare 403 body is the
+        # target app's own decision, not a WAF block.
         mock_resp.text = json.dumps({
+            "blocked": True,
             "status": 403,
+            "error": "WAF_ACCESS_DENIED",
             "reason": "SQL Injection Pattern Detected",
             "threat_score": 88.5,
         })
         mock_resp.json.return_value = {
+            "blocked": True,
             "status": 403,
+            "error": "WAF_ACCESS_DENIED",
             "reason": "SQL Injection Pattern Detected",
             "threat_score": 88.5,
         }

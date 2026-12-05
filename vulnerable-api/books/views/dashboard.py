@@ -1,39 +1,65 @@
+from django.db.models import Q
+from django.db.models.functions import Coalesce
+
 from .helpers import *
 
 @staff_member_required
 def dashboard(request):
     now = timezone.now()
 
-    # Overall stats
-    total_revenue = OrderItem.objects.aggregate(
+    # Overall stats — cancelled orders are not revenue, and discounts reduce
+    # collectable revenue (fix4 #9, fix5 #12).
+    gross_revenue = OrderItem.objects.exclude(order__status="cancelled").aggregate(
         total=Sum(F("price") * F("quantity"))
     )["total"] or 0
+    discount_total = Order.objects.exclude(status="cancelled").aggregate(
+        total=Sum("discount_amount")
+    )["total"] or 0
+    total_revenue = max(gross_revenue - discount_total, 0)
     total_orders = Order.objects.count()
     total_users = User.objects.count()
     total_books = Book.objects.count()
 
-    # Revenue by month (last 12 months)
+    # Revenue by month (last 12 months). Calendar arithmetic on
+    # (year, month) — the old timedelta(days=i * 30) step skipped February
+    # entirely (e.g. from March, i=1 landed on Jan 30 -> Jan 1).
     months_data = []
     for i in range(11, -1, -1):
-        month_start = (now.replace(day=1) - timedelta(days=i * 30)).replace(day=1, hour=0, minute=0, second=0)
+        total_months = now.year * 12 + (now.month - 1) - i
+        year, month0 = divmod(total_months, 12)
+        month_start = now.replace(year=year, month=month0 + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
         if i > 0:
-            month_end = (month_start + timedelta(days=32)).replace(day=1)
+            next_year, next_month0 = divmod(total_months + 1, 12)
+            month_end = now.replace(year=next_year, month=next_month0 + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
         else:
             month_end = now
-        revenue = OrderItem.objects.filter(
+        month_gross = OrderItem.objects.filter(
             order__created_at__gte=month_start,
             order__created_at__lt=month_end,
-        ).aggregate(total=Sum(F("price") * F("quantity")))["total"] or 0
+        ).exclude(order__status="cancelled").aggregate(total=Sum(F("price") * F("quantity")))["total"] or 0
+        month_discount = Order.objects.filter(
+            created_at__gte=month_start,
+            created_at__lt=month_end,
+        ).exclude(status="cancelled").aggregate(total=Sum("discount_amount"))["total"] or 0
+        revenue = max(month_gross - month_discount, 0)
         months_data.append({
             "label": month_start.strftime("%m/%Y"),
             "revenue": float(revenue),
         })
 
-    # Top selling books
+    # Top selling books — sum units sold, excluding cancelled orders (fix4 #9, fix5 #23).
     top_books = (
-        Book.objects.annotate(total_sold=Count("order_items"))
+        Book.objects.annotate(
+            total_sold=Coalesce(
+                Sum(
+                    "order_items__quantity",
+                    filter=~Q(order_items__order__status="cancelled"),
+                ),
+                0,
+            )
+        )
         .filter(total_sold__gt=0)
-        .order_by("-total_sold")[:10]
+        .order_by("-total_sold", "title")[:10]
     )
 
     # Category distribution
@@ -277,6 +303,19 @@ def dashboard_book_delete(request: HttpRequest, pk: int) -> HttpResponse:
     if not _require_perm(request, "books.delete_book", "dashboard_books"):
         return redirect("dashboard_books")
     book = Book.objects.filter(pk=pk).first()
+    if book is None:
+        messages.error(request, "Khong tim thay sach.")
+        return redirect("dashboard_books")
+    # Fix4 #8: OrderItem.book is CASCADE, so deleting a book that was ever
+    # ordered would silently erase order history (subtotals recompute
+    # lower, old invoices regenerate with missing lines). Refuse instead.
+    if OrderItem.objects.filter(book=book).exists():
+        messages.error(
+            request,
+            "Khong the xoa sach nay vi da co don hang chua no. "
+            "Lich su don hang phai duoc giu nguyen.",
+        )
+        return redirect("dashboard_books")
     Book.objects.filter(pk=pk).delete()
     _log_admin_action(request, "book_delete", "book", pk, {"title": book.title if book else ""})
     messages.success(request, "Da xoa sach.")
@@ -357,6 +396,23 @@ def dashboard_orders(request: HttpRequest) -> HttpResponse:
 # Export CSV
 # ═══════════════════════════════════════════════════════════════════
 
+# Fix4 #16: cells starting with =, +, -, @, | or % (optionally after
+# whitespace) execute as formulas when the CSV is opened in Excel, and
+# the payload comes from user-controlled fields (username, address) or
+# staff-entered book fields. Prefixing a single quote forces Excel to
+# treat the cell as plain text.
+_CSV_FORMULA_LEADERS = ("=", "+", "-", "@", "|", "%")
+
+
+def _csv_safe_cell(value):
+    """Neutralise CSV formula injection for one cell (fix4 #16)."""
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip()
+    if stripped and stripped[0] in _CSV_FORMULA_LEADERS:
+        return "'" + value
+    return value
+
 
 @staff_member_required
 def export_orders_csv(request):
@@ -370,13 +426,13 @@ def export_orders_csv(request):
     for order in Order.objects.select_related("user").order_by("-created_at"):
         writer.writerow([
             order.pk,
-            order.user.username,
-            order.status_display_vi,
+            _csv_safe_cell(order.user.username),
+            _csv_safe_cell(order.status_display_vi),
             float(order.subtotal),
             float(order.discount_amount),
             float(order.total),
             order.created_at.strftime("%Y-%m-%d %H:%M"),
-            order.shipping_address or "",
+            _csv_safe_cell(order.shipping_address or ""),
         ])
     _log_admin_action(
         request,
@@ -400,13 +456,13 @@ def export_books_csv(request):
     for book in Book.objects.select_related("category").order_by("title"):
         writer.writerow([
             book.pk,
-            book.title,
-            book.author,
-            book.category.name if book.category else "",
+            _csv_safe_cell(book.title),
+            _csv_safe_cell(book.author),
+            _csv_safe_cell(book.category.name if book.category else ""),
             float(book.price),
             book.stock,
             book.published_year or "",
-            (book.description or "")[:200],
+            _csv_safe_cell((book.description or "")[:200]),
         ])
     _log_admin_action(
         request,
@@ -423,12 +479,42 @@ def export_books_csv(request):
 def api_update_order_status(request, pk: int):
     if not request.user.has_perm("books.change_order"):
         return JsonResponse({"status": "error", "message": "Khong du quyen."}, status=403)
-    order = get_object_or_404(Order, pk=pk)
     new_status = request.POST.get("status")
     if new_status in dict(Order.STATUS_CHOICES):
-        old_status = order.status
-        order.status = new_status
-        order.save(update_fields=["status"])
+        with transaction.atomic():
+            order = get_object_or_404(Order.objects.select_for_update(), pk=pk)
+            old_status = order.status
+            if old_status == "cancelled" and new_status != "cancelled":
+                # Cancelled is terminal: the stock and coupon use were
+                # already given back on cancel, so moving back out would
+                # leave the order live while its stock stays restored.
+                return JsonResponse(
+                    {"status": "error", "message": "Đơn hàng đã hủy không thể chuyển sang trạng thái khác."},
+                    status=400,
+                )
+            if new_status == "cancelled" and old_status != "cancelled":
+                if old_status not in ("pending", "confirmed"):
+                    return JsonResponse(
+                        {"status": "error", "message": "Chỉ có thể hủy đơn hàng ở trạng thái chờ xác nhận hoặc đã xác nhận."},
+                        status=400,
+                    )
+                # Mirror services.cancel_order_by_user: give the stock and
+                # the coupon use back, exactly once (repeated cancels of an
+                # already-cancelled order must not restore twice).
+                for item in order.items.select_related("book"):
+                    Book.objects.filter(pk=item.book_id).update(stock=F("stock") + item.quantity)
+                if order.coupon_id:
+                    Coupon.objects.filter(pk=order.coupon_id, used_count__gt=0).update(
+                        used_count=F("used_count") - 1
+                    )
+                # Fix4 #17: a paid order that is cancelled must not stay
+                # "paid" — the money goes back, so the payment state is
+                # explicitly "refunded" (a valid PAYMENT_STATUS_CHOICES
+                # value); unpaid orders keep their payment_status.
+                if order.payment_status == "paid":
+                    order.payment_status = "refunded"
+            order.status = new_status
+            order.save(update_fields=["status", "payment_status"])
         try:
             from ..tasks import send_order_status_update_email_task
             send_order_status_update_email_task(order.pk, old_status)

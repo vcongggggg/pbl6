@@ -4,7 +4,6 @@ import time
 from typing import Any
 
 import anyio
-import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func
@@ -14,6 +13,7 @@ from app.api.deps import require_admin
 from app.core.config import Settings, get_settings
 from app.db.models import RequestLog, SecurityEvent, WafConfigModel
 from app.db.session import get_db
+from app.services.upstream_health import probe_upstream_health
 
 router = APIRouter(
     prefix="/dashboard",
@@ -42,23 +42,14 @@ async def check_target_upstream(request: Request, target_url: str) -> tuple[str,
         if cached is not None and (time.monotonic() - cached[0]) < _UPSTREAM_HEALTH_TTL_SEC:
             return (cached[1], cached[2])
 
-    client = getattr(request.app.state, "http_client", None)
-    close_client = False
-    if client is None:
-        client = httpx.AsyncClient(timeout=2.0)
-        close_client = True
-
-    start_time = time.perf_counter()
-    try:
-        resp = await client.get(target_url, timeout=2.0)
-        latency = round((time.perf_counter() - start_time) * 1000, 1)
-        status_label = "ok" if resp.status_code < 500 else "degraded"
-    except Exception:
-        latency = round((time.perf_counter() - start_time) * 1000, 1)
+    probe = await probe_upstream_health(request, target_url, timeout=2.0)
+    latency = round(probe.latency_ms, 1)
+    if not probe.reachable:
         status_label = "unreachable"
-    finally:
-        if close_client:
-            await client.aclose()
+    elif probe.upstream_status is not None and probe.upstream_status < 500:
+        status_label = "ok"
+    else:
+        status_label = "degraded"
 
     if not is_test:
         _UPSTREAM_HEALTH_CACHE[target_url] = (time.monotonic(), status_label, latency)
@@ -362,8 +353,13 @@ def get_dashboard_distribution(
 @router.post("/reset-demo", summary="Reset lab demonstration records")
 def reset_demo_data(db: Session = Depends(get_db)) -> dict[str, str]:
     """Cleans test records from SQLite database to prepare for a fresh presentation."""
-    from app.api.proxy import invalidate_waf_mode_cache
+    from app.api.proxy import flush_background_logs, invalidate_waf_mode_cache
     from app.db.models import AuditLog
+
+    # Flush the background SQLite writer FIRST: queued-but-unwritten
+    # SecurityEvent/RequestLog rows landing after the DELETE below would
+    # otherwise resurrect rows in the supposedly clean demo.
+    flush_background_logs(timeout=2.0)
 
     prev_events = db.query(func.count(SecurityEvent.id)).scalar() or 0
     prev_requests = db.query(func.count(RequestLog.id)).scalar() or 0

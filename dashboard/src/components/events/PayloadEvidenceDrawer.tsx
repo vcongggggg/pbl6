@@ -80,7 +80,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
 
   const featureVector: number[] | null = Array.isArray(mlInf?.feature_vector) ? mlInf.feature_vector : null;
   const featureNames: string[] | null = Array.isArray(mlInf?.feature_names) ? mlInf.feature_names : null;
-  const vectorDim = featureVector?.length || 26;
+  const vectorDim = featureVector?.length || 27;
 
   const isBlocked = event.action === "BLOCK" || event.action === "BLOCKED";
   const isRateLimited = event.action === "RATE_LIMIT" || event.action === "RATE_LIMITED";

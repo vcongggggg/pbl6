@@ -1,3 +1,4 @@
+import csv
 import json
 import io
 from datetime import timedelta
@@ -35,11 +36,39 @@ class FakeChatbot:
     def build_prompt(self, user_message, history, found_books):
         return "prompt"
 
+    def _handle_action(self, parsed_action):
+        return {}
+
     @property
     def _client(self):
         class Client:
             def stream_generate(self, prompt):
                 yield "ok"
+
+        return Client()
+
+
+class FakeProseBraceStreamChatbot(FakeChatbot):
+    """Streams prose containing a bare '{' with no action object."""
+
+    @property
+    def _client(self):
+        class Client:
+            def stream_generate(self, prompt):
+                yield "Hello {world} "
+                yield "still streaming."
+
+        return Client()
+
+
+class FakeActionStreamChatbot(FakeChatbot):
+    """Streams an intro followed by a parsed {"action": ...} object."""
+
+    @property
+    def _client(self):
+        class Client:
+            def stream_generate(self, prompt):
+                yield 'Intro text {"action": "search_books", "query": "python"} trailing'
 
         return Client()
 
@@ -1198,7 +1227,7 @@ class EnterpriseCVUpgradeTests(TestCase):
 
         # POST add on top of an existing cart quantity beyond stock
         session = self.client.session
-        session["cart"] = {str(self.book.pk): self.book.stock}
+        session["cart"] = {f"{self.book.pk}_physical": self.book.stock}
         session.save()
         response = self.client.post(
             reverse("api_cart"),
@@ -1256,6 +1285,60 @@ class StorefrontSecurityHardeningTests(TestCase):
         with override_settings(TRUSTED_PROXY_IPS=("10.10.10.10",)):
             self.assertEqual(_client_actor(req), "ip:1.2.3.4")
 
+    def test_client_actor_uses_leftmost_xff_entry_from_trusted_proxy(self):
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from books.views.helpers import _client_actor
+
+        rf = RequestFactory()
+        # Gateway appends "client, proxy1, ..." — leftmost is the original client.
+        req = rf.get(
+            "/",
+            HTTP_X_FORWARDED_FOR="1.2.3.4, 5.6.7.8",
+            REMOTE_ADDR="10.10.10.10",
+        )
+        req.user = AnonymousUser()
+        with override_settings(TRUSTED_PROXY_IPS=("10.10.10.10",)):
+            self.assertEqual(_client_actor(req), "ip:1.2.3.4")
+
+    def test_trusted_proxy_ips_defaults_to_trusting_nothing(self):
+        from django.conf import settings
+
+        self.assertEqual(settings.TRUSTED_PROXY_IPS, ())
+
+    def test_client_actor_trusted_proxy_cidr_range(self):
+        """Fix3 R3: a gateway IP inside a trusted CIDR range is trusted,
+        so the compose bridge subnet covers the gateway container without
+        hardcoding its dynamic IP."""
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from books.views.helpers import _client_actor
+
+        rf = RequestFactory()
+        req = rf.get("/", HTTP_X_FORWARDED_FOR="1.2.3.4", REMOTE_ADDR="172.18.0.5")
+        req.user = AnonymousUser()
+        with override_settings(TRUSTED_PROXY_IPS=("172.18.0.0/16",)):
+            self.assertEqual(_client_actor(req), "ip:1.2.3.4")
+        # An IP outside the range is not trusted.
+        with override_settings(TRUSTED_PROXY_IPS=("172.19.0.0/16",)):
+            self.assertEqual(_client_actor(req), "ip:172.18.0.5")
+        # Exact-string entries keep working (single IP, no CIDR).
+        with override_settings(TRUSTED_PROXY_IPS=("172.18.0.5",)):
+            self.assertEqual(_client_actor(req), "ip:1.2.3.4")
+
+    def test_is_trusted_proxy_edge_cases(self):
+        """Fix3 R3: helper edge cases — hostnames via exact match,
+        unparseable entries never trusted, empty address never trusted."""
+        from books.views.helpers import _is_trusted_proxy
+
+        self.assertTrue(_is_trusted_proxy("10.10.10.10", ("10.10.10.10",)))
+        self.assertTrue(_is_trusted_proxy("172.18.0.5", ("172.18.0.0/16",)))
+        self.assertFalse(_is_trusted_proxy("172.19.0.5", ("172.18.0.0/16",)))
+        self.assertTrue(_is_trusted_proxy("gateway", ("gateway",)))
+        self.assertFalse(_is_trusted_proxy("gateway", ("other",)))
+        self.assertFalse(_is_trusted_proxy("10.0.0.1", ("not-an-ip",)))
+        self.assertFalse(_is_trusted_proxy("", ("10.0.0.0/8",)))
+
     def test_coupon_cannot_exceed_max_uses_and_popular_cache_invalidates(self):
         from decimal import Decimal
         from books.services import ServiceError, create_order_from_cart
@@ -1304,3 +1387,712 @@ class StorefrontSecurityHardeningTests(TestCase):
         res = self.client.post(reverse("update_cart"), {f"qty_{key}": str(self.book.stock + 50)})
         self.assertEqual(res.status_code, 302)
         self.assertEqual(self.client.session["cart"][key], self.book.stock)
+
+
+class PonytailSeedPasswordsTests(TestCase):
+    """Ponytail #6: seed_fake_data must not set known static passwords by default."""
+
+    def test_seed_without_flag_creates_users_with_unusable_passwords(self):
+        call_command("seed_fake_data")
+        for username, known_password in [
+            ("admin", "admin123"),
+            ("staff", "staff123"),
+            ("manager", "manager123"),
+            ("support", "support123"),
+            ("demo", "demo123"),
+        ]:
+            user = User.objects.get(username=username)
+            self.assertFalse(user.has_usable_password())
+            self.assertFalse(user.check_password(known_password))
+
+    def test_seed_with_flag_sets_default_passwords(self):
+        call_command("seed_fake_data", with_default_passwords=True)
+        self.assertTrue(User.objects.get(username="admin").check_password("admin123"))
+        self.assertTrue(User.objects.get(username="demo").check_password("demo123"))
+
+    def test_seed_without_flag_never_resets_an_existing_password(self):
+        call_command("seed_fake_data", with_default_passwords=True)
+        self.assertTrue(User.objects.get(username="admin").check_password("admin123"))
+        # A later unflagged re-seed must not touch the existing password.
+        call_command("seed_fake_data", reset_demo=True)
+        self.assertTrue(User.objects.get(username="admin").check_password("admin123"))
+
+
+class PonytailInvoicePdfTests(TestCase):
+    """Ponytail #7: invoice PDF must not crash on < / & in user strings."""
+
+    def setUp(self):
+        self.category = Category.objects.create(name="TestCat")
+        self.book = Book.objects.create(
+            title="Test <Book> & Co",
+            author="Auth",
+            category=self.category,
+            price=100,
+            stock=5,
+        )
+
+    def _order_with_hostile_strings(self):
+        user = User.objects.create_user(username="evil<b>&user", password="<redacted>")
+        order = Order.objects.create(
+            user=user,
+            shipping_address="12 <b>Bold</b> Street & Sons",
+        )
+        OrderItem.objects.create(order=order, book=self.book, quantity=1, price=100)
+        return user, order
+
+    def test_invoice_pdf_renders_with_angle_brackets_and_ampersand(self):
+        from books.pdf_utils import build_invoice_pdf
+
+        _, order = self._order_with_hostile_strings()
+        pdf_bytes = build_invoice_pdf(order, list(order.items.select_related("book")))
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_invoice_download_renders_with_hostile_username_and_address(self):
+        user, order = self._order_with_hostile_strings()
+        self.client.force_login(user)
+        response = self.client.get(reverse("order_invoice_pdf", args=[order.pk]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertTrue(response.content.startswith(b"%PDF"))
+
+
+class PonytailCartStockTests(TestCase):
+    """Ponytail #8: API and web carts must share one key per book, and
+    checkout must aggregate quantities per book before the stock check."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="cartuser", password="<redacted>")
+        self.category = Category.objects.create(name="CartCat")
+        self.book = Book.objects.create(
+            title="Cart Book", author="Auth", category=self.category,
+            price=100, stock=4,
+        )
+
+    def test_api_and_web_cart_share_one_line_item(self):
+        self.client.force_login(self.user)
+        response = self.client.post(
+            reverse("api_cart"),
+            data=json.dumps({"action": "add", "book_id": self.book.pk, "quantity": 3}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        # Web add of 2 more: same book, same key — clamped to stock, not a
+        # second line item.
+        response = self.client.post(
+            reverse("add_to_cart", args=[self.book.pk]),
+            {"quantity": 2},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+        self.assertEqual(response.status_code, 200)
+        cart = self.client.session["cart"]
+        self.assertEqual(cart, {f"{self.book.pk}_physical": 4})
+        items = self.client.get(reverse("api_cart")).json()["cart_items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["quantity"], 4)
+
+    def test_mixed_legacy_keys_cannot_oversell_at_checkout(self):
+        from books.services import ServiceError, create_order_from_cart
+
+        # A pre-fix session can hold both the bare "5" key and "5_physical".
+        items = [
+            {"book": self.book, "quantity": 3},
+            {"book": self.book, "quantity": 2},
+        ]
+        with self.assertRaises(ServiceError):
+            create_order_from_cart(
+                self.user, "Addr", "", "", "cod", items,
+                idempotency_key="ponytail-8",
+            )
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.stock, 4)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_checkout_with_mixed_cart_keys_refuses_and_keeps_stock(self):
+        self.client.force_login(self.user)
+        session = self.client.session
+        session["cart"] = {
+            str(self.book.pk): 3,
+            f"{self.book.pk}_physical": 2,
+        }
+        session.save()
+        response = self.client.post(reverse("checkout"), {
+            "shipping_address": "Addr",
+            "payment_method": "cod",
+            "idempotency_key": "ponytail-8-checkout",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("cart"))
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.stock, 4)
+        self.assertEqual(Order.objects.count(), 0)
+
+
+class PonytailDashboardTests(TestCase):
+    """Ponytail #18: revenue months must include February; admin cancel
+    must restore stock and coupon use."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="dashadmin", password="<redacted>", is_staff=True, is_superuser=True,
+        )
+        self.user = User.objects.create_user(username="dashuser", password="<redacted>")
+        self.category = Category.objects.create(name="DashCat")
+        self.book = Book.objects.create(
+            title="Dash Book", author="Auth", category=self.category,
+            price=100, stock=10,
+        )
+
+    def test_revenue_months_include_february(self):
+        from datetime import datetime, timezone as dt_timezone
+
+        order = Order.objects.create(user=self.user, shipping_address="Addr")
+        OrderItem.objects.create(order=order, book=self.book, quantity=2, price=100)
+        Order.objects.filter(pk=order.pk).update(
+            created_at=datetime(2026, 2, 10, 12, 0, tzinfo=dt_timezone.utc)
+        )
+        fake_now = datetime(2026, 3, 15, 12, 0, tzinfo=dt_timezone.utc)
+        self.client.force_login(self.staff)
+        with patch("django.utils.timezone.now", return_value=fake_now):
+            response = self.client.get(reverse("dashboard"))
+        self.assertEqual(response.status_code, 200)
+        months = json.loads(response.context["months_data_json"])
+        labels = [m["label"] for m in months]
+        self.assertEqual(len(labels), 12)
+        self.assertIn("02/2026", labels)
+        self.assertIn("03/2026", labels)
+        feb = next(m for m in months if m["label"] == "02/2026")
+        self.assertEqual(feb["revenue"], 200.0)
+
+    def test_admin_cancel_restores_stock_and_coupon_once(self):
+        from decimal import Decimal
+        from books.services import create_order_from_cart
+
+        coupon = Coupon.objects.create(
+            code="DASH10",
+            discount_type="fixed",
+            discount_value=Decimal("10"),
+            max_uses=5,
+            used_count=0,
+            valid_to=timezone.now() + timedelta(days=1),
+        )
+        order = create_order_from_cart(
+            self.user, "Addr", "", "DASH10", "cod",
+            [{"book": self.book, "quantity": 2}],
+            idempotency_key="ponytail-18",
+        )
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(self.book.stock, 8)
+        self.assertEqual(coupon.used_count, 1)
+
+        self.client.force_login(self.staff)
+        url = reverse("api_update_order_status", args=[order.pk])
+        response = self.client.post(url, {"status": "cancelled"})
+        self.assertEqual(response.status_code, 200)
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+        # Cancelling an already-cancelled order must not restore twice.
+        response = self.client.post(url, {"status": "cancelled"})
+        self.assertEqual(response.status_code, 200)
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+    def test_admin_cancelled_order_is_terminal(self):
+        from decimal import Decimal
+        from books.services import create_order_from_cart
+
+        coupon = Coupon.objects.create(
+            code="DASH10T",
+            discount_type="fixed",
+            discount_value=Decimal("10"),
+            max_uses=5,
+            used_count=0,
+            valid_to=timezone.now() + timedelta(days=1),
+        )
+        order = create_order_from_cart(
+            self.user, "Addr", "", "DASH10T", "cod",
+            [{"book": self.book, "quantity": 2}],
+            idempotency_key="ponytail-18-terminal",
+        )
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(self.book.stock, 8)
+        self.assertEqual(coupon.used_count, 1)
+
+        self.client.force_login(self.staff)
+        url = reverse("api_update_order_status", args=[order.pk])
+        response = self.client.post(url, {"status": "cancelled"})
+        self.assertEqual(response.status_code, 200)
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+        # Moving back out of cancelled must be rejected: stock and coupon
+        # were already given back on cancel and must not be re-taken.
+        response = self.client.post(url, {"status": "confirmed"})
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+
+class PonytailChatbotStreamTests(TestCase):
+    """Ponytail #20: streaming must stop only at a parsed {"action": ...}
+    object, and a guest session must exist before the stream starts."""
+
+    def setUp(self):
+        cache.clear()
+
+    def _stream_body(self, bot):
+        with patch("books.views._build_chatbot", return_value=bot):
+            response = self.client.post(
+                reverse("api_chatbot_stream"),
+                data=json.dumps({"message": "hello"}),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 200)
+        return b"".join(response.streaming_content).decode("utf-8")
+
+    def test_stream_does_not_stop_on_brace_in_prose(self):
+        body = self._stream_body(FakeProseBraceStreamChatbot())
+        deltas = [
+            json.loads(line)["content"]
+            for line in body.splitlines()
+            if '"type": "delta"' in line
+        ]
+        self.assertEqual("".join(deltas), "Hello {world} still streaming.")
+
+    def test_stream_stops_at_parsed_action_object(self):
+        body = self._stream_body(FakeActionStreamChatbot())
+        deltas = [
+            json.loads(line)["content"]
+            for line in body.splitlines()
+            if '"type": "delta"' in line
+        ]
+        self.assertEqual("".join(deltas), "Intro text ")
+        self.assertNotIn("trailing", "".join(deltas))
+        self.assertIn('"type": "final"', body)
+
+    def test_guest_session_is_saved_before_streaming_response(self):
+        from django.contrib.sessions.models import Session
+
+        with patch("books.views._build_chatbot", return_value=FakeChatbot()):
+            response = self.client.post(
+                reverse("api_chatbot_stream"),
+                data=json.dumps({"message": "hello"}),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 200)
+        # The session must already exist before any streamed chunk is
+        # consumed — otherwise a brand-new guest never gets a session
+        # cookie and the history is orphaned.
+        self.assertTrue(Session.objects.exists())
+        body = b"".join(response.streaming_content).decode("utf-8")
+        self.assertIn('"type": "final"', body)
+
+class PonytailFix4VulnApiTests(TestCase):
+    """Ponytail fix4 (worker D): #8 book-delete guard, #9 cancelled
+    revenue, #11 BOLA ledger, #16 CSV formula injection, #17 paid-cancel
+    refunds."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="fix4admin", password="<redacted>", is_staff=True, is_superuser=True,
+        )
+        self.user = User.objects.create_user(username="fix4user", password="<redacted>")
+        self.category = Category.objects.create(name="Fix4Cat")
+        self.book = Book.objects.create(
+            title="Fix4 Book", author="Auth", category=self.category,
+            price=100, stock=10,
+        )
+
+    def _order_with_coupon(self, coupon_code=None, key="fix4-1", qty=2):
+        from decimal import Decimal
+        from books.services import create_order_from_cart
+
+        coupon = None
+        if coupon_code:
+            coupon = Coupon.objects.create(
+                code=coupon_code,
+                discount_type="fixed",
+                discount_value=Decimal("10"),
+                max_uses=5,
+                used_count=0,
+                valid_to=timezone.now() + timedelta(days=1),
+            )
+        order = create_order_from_cart(
+            self.user, "Addr", "", coupon_code or "", "cod",
+            [{"book": self.book, "quantity": qty}],
+            idempotency_key=key,
+        )
+        return order, coupon
+
+    # #8 ─────────────────────────────────────────────────────────────
+    def test_book_delete_refused_when_order_history_exists(self):
+        order, _ = self._order_with_coupon(key="fix4-8")
+        self.assertEqual(order.subtotal, 200)
+
+        self.client.force_login(self.staff)
+        response = self.client.post(
+            reverse("dashboard_book_delete", args=[self.book.pk])
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(Book.objects.filter(pk=self.book.pk).exists())
+        order.refresh_from_db()
+        self.assertEqual(order.items.count(), 1)
+        self.assertEqual(order.subtotal, 200)
+
+    def test_book_delete_succeeds_with_no_orders(self):
+        spare = Book.objects.create(
+            title="Spare", author="Auth", category=self.category,
+            price=50, stock=5,
+        )
+        self.client.force_login(self.staff)
+        response = self.client.post(
+            reverse("dashboard_book_delete", args=[spare.pk])
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Book.objects.filter(pk=spare.pk).exists())
+
+    # #9 ─────────────────────────────────────────────────────────────
+    def test_cancelled_order_counts_no_revenue(self):
+        order, _ = self._order_with_coupon(key="fix4-9")
+        self.client.force_login(self.staff)
+        response = self.client.get(reverse("dashboard"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["total_revenue"], 200)
+        self.assertIn(self.book.pk, [b.pk for b in response.context["top_books"]])
+
+        response = self.client.post(
+            reverse("api_update_order_status", args=[order.pk]),
+            {"status": "cancelled"},
+        )
+        self.assertEqual(response.status_code, 200)
+
+        response = self.client.get(reverse("dashboard"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["total_revenue"], 0)
+        months = json.loads(response.context["months_data_json"])
+        label = timezone.now().strftime("%m/%Y")
+        bucket = next(m for m in months if m["label"] == label)
+        self.assertEqual(bucket["revenue"], 0.0)
+        self.assertNotIn(self.book.pk, [b.pk for b in response.context["top_books"]])
+
+    # #11 ────────────────────────────────────────────────────────────
+    def test_bola_cancel_restores_stock_and_coupon(self):
+        order, coupon = self._order_with_coupon("FIX4BOLA", key="fix4-11")
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(self.book.stock, 8)
+        self.assertEqual(coupon.used_count, 1)
+
+        # Unauthenticated on purpose: the endpoint stays BOLA-vulnerable;
+        # only the ledger corruption is fixed.
+        response = self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "cancelled"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+    def test_bola_uncancel_deducts_stock_again(self):
+        from books.services import cancel_order_by_user
+
+        order, coupon = self._order_with_coupon("FIX4BOLA2", key="fix4-11b")
+        cancel_order_by_user(user=self.user, order_pk=order.pk)
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(self.book.stock, 10)
+        self.assertEqual(coupon.used_count, 0)
+
+        response = self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "confirmed"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.book.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(self.book.stock, 8)
+        self.assertEqual(coupon.used_count, 1)
+
+    def test_bola_rejects_invalid_status(self):
+        order, _ = self._order_with_coupon(key="fix4-11c")
+        response = self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "shipped_by_pigeon"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.book.refresh_from_db()
+        self.assertEqual(self.book.stock, 8)
+
+    # #16 ────────────────────────────────────────────────────────────
+    def test_csv_exports_quote_formula_cells(self):
+        hostile = "=2+5+cmd|' /C calc'!A0"
+        order, _ = self._order_with_coupon(key="fix4-16")
+        Order.objects.filter(pk=order.pk).update(shipping_address=hostile)
+        Book.objects.create(
+            title="=CMD", author="@evil", category=self.category,
+            price=10, stock=1, description="+cmd",
+        )
+        self.client.force_login(self.staff)
+
+        response = self.client.get(reverse("export_orders_csv"))
+        self.assertEqual(response.status_code, 200)
+        rows = list(io.StringIO(response.content.decode("utf-8-sig").replace("\ufeff", "")))
+        parsed = list(csv.reader(rows))
+        order_row = next(r for r in parsed if r and r[0] == str(order.pk))
+        self.assertEqual(order_row[7], "'" + hostile)
+
+        response = self.client.get(reverse("export_books_csv"))
+        self.assertEqual(response.status_code, 200)
+        rows = list(io.StringIO(response.content.decode("utf-8-sig").replace("\ufeff", "")))
+        parsed = list(csv.reader(rows))
+        hostile_row = next(r for r in parsed if r and r[1] == "'=CMD")
+        self.assertEqual(hostile_row[2], "'@evil")
+        self.assertEqual(hostile_row[7], "'+cmd")
+
+    # #17 ────────────────────────────────────────────────────────────
+    def test_paid_cancel_refunds_user_path_and_unpaid_keeps_status(self):
+        from books.services import cancel_order_by_user, mark_order_paid
+
+        paid, _ = self._order_with_coupon(key="fix4-17a")
+        mark_order_paid(paid, transaction_id="txn-fix4-17a")
+        paid.refresh_from_db()
+        self.assertEqual(paid.payment_status, "paid")
+
+        cancel_order_by_user(user=self.user, order_pk=paid.pk)
+        paid.refresh_from_db()
+        self.assertEqual(paid.status, "cancelled")
+        self.assertEqual(paid.payment_status, "refunded")
+
+        unpaid, _ = self._order_with_coupon(key="fix4-17b")
+        self.assertEqual(unpaid.payment_status, "pending")
+        cancel_order_by_user(user=self.user, order_pk=unpaid.pk)
+        unpaid.refresh_from_db()
+        self.assertEqual(unpaid.status, "cancelled")
+        self.assertEqual(unpaid.payment_status, "pending")
+
+    def test_paid_cancel_refunds_admin_path_and_surfaces_in_order_record(self):
+        from books.services import mark_order_paid
+
+        paid, _ = self._order_with_coupon(key="fix4-17c")
+        mark_order_paid(paid, transaction_id="txn-fix4-17c")
+
+        self.client.force_login(self.staff)
+        response = self.client.post(
+            reverse("api_update_order_status", args=[paid.pk]),
+            {"status": "cancelled"},
+        )
+        self.assertEqual(response.status_code, 200)
+        paid.refresh_from_db()
+        self.assertEqual(paid.status, "cancelled")
+        self.assertEqual(paid.payment_status, "refunded")
+
+        # The refund state is visible on the order record itself.
+        response = self.client.get(
+            reverse("vulnerable_order_detail", args=[paid.pk])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["payment_status"], "refunded")
+
+
+class Fix5Tests(TestCase):
+    """Regression tests for fix5 audit findings #1, #4, #11, #12, #18, #19, #23."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="fix5admin", password="pw123456", is_staff=True, is_superuser=True,
+        )
+        self.user = User.objects.create_user(username="fix5user", password="pw123456")
+        self.category = Category.objects.create(name="Fix5Cat")
+        self.book = Book.objects.create(
+            title="Fix5 Book", author="Auth", category=self.category,
+            price=100, stock=10,
+        )
+
+    def _create_order(self, key="fix5-1", qty=2, coupon_code=None):
+        from decimal import Decimal
+        from books.services import create_order_from_cart
+
+        if coupon_code:
+            Coupon.objects.create(
+                code=coupon_code,
+                discount_type="fixed",
+                discount_value=Decimal("10"),
+                max_uses=5,
+                used_count=0,
+                valid_to=timezone.now() + timedelta(days=1),
+            )
+        return create_order_from_cart(
+            self.user, "Addr", "", coupon_code or "", "cod",
+            [{"book": self.book, "quantity": qty}],
+            idempotency_key=key,
+        )
+
+    def test_admin_order_immutable_and_book_delete_refused_when_ordered(self):
+        from books.services import mark_order_paid
+
+        order = self._create_order(key="fix5-admin-1")
+        mark_order_paid(order, transaction_id="txn-fix5-1")
+        order.status = "delivered"
+        order.save(update_fields=["status"])
+
+        self.client.force_login(self.staff)
+        changelist = self.client.post(
+            reverse("admin:books_order_changelist"),
+            {
+                "form-TOTAL_FORMS": "1",
+                "form-INITIAL_FORMS": "1",
+                "form-0-id": str(order.pk),
+                "form-0-status": "cancelled",
+                "_save": "Save",
+            },
+        )
+        self.assertIn(changelist.status_code, (200, 302))
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+
+        del_resp = self.client.post(
+            reverse("admin:books_book_delete", args=[self.book.pk]),
+            {"post": "yes"},
+        )
+        self.assertEqual(del_resp.status_code, 302)
+        self.assertTrue(Book.objects.filter(pk=self.book.pk).exists())
+
+    def test_bola_and_staff_cancel_rejected_on_delivered_or_shipping(self):
+        from books.services import mark_order_paid
+
+        order = self._create_order(key="fix5-cancel-4")
+        mark_order_paid(order, transaction_id="txn-fix5-4")
+        order.status = "delivered"
+        order.save(update_fields=["status"])
+
+        bola = self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "cancelled"}),
+            content_type="application/json",
+        )
+        self.assertEqual(bola.status_code, 400)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(order.payment_status, "paid")
+
+        self.client.force_login(self.staff)
+        staff_resp = self.client.post(
+            reverse("api_update_order_status", args=[order.pk]),
+            {"status": "cancelled"},
+        )
+        self.assertEqual(staff_resp.status_code, 400)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+
+    def test_bola_uncancel_restores_paid_from_refunded(self):
+        from books.services import mark_order_paid
+
+        order = self._create_order(key="fix5-uncancel-11", qty=2)
+        mark_order_paid(order, transaction_id="txn-fix5-11")
+
+        self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "cancelled"}),
+            content_type="application/json",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+        res = self.client.patch(
+            reverse("vulnerable_order_detail", args=[order.pk]),
+            data=json.dumps({"status": "confirmed"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "paid")
+
+    def test_dashboard_revenue_subtracts_discount_amount(self):
+        self._create_order(key="fix5-rev-full", qty=2)  # 200
+        self._create_order(key="fix5-rev-disc", qty=1, coupon_code="SAVE10FIX5")  # 100 - 10 = 90
+        self.client.force_login(self.staff)
+        resp = self.client.get(reverse("dashboard"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(float(resp.context["total_revenue"]), 290.0)
+
+    def test_vulnerable_fetch_cover_caps_response_at_1mb(self):
+        from unittest.mock import patch
+
+        payload = b"A" * (1_048_576 + 1024)
+
+        class _FakeResp:
+            status = 200
+            headers = {"content-type": "text/plain"}
+
+            def read(self, n=-1):
+                return payload[:n] if n >= 0 else payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            resp = self.client.get(reverse("vulnerable_fetch_cover"), {"url": "http://example.com/big"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["content_length"], 1_048_576)
+        self.assertTrue(data["truncated"])
+
+    def test_vulnerable_login_accepts_valid_pbkdf2_user(self):
+        resp = self.client.post(
+            reverse("vulnerable_login"),
+            data=json.dumps({"username": "fix5user", "password": "pw123456"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["user"]["username"], "fix5user")
+
+    def test_popularity_and_top_books_rank_by_summed_quantity(self):
+        b_multi = Book.objects.create(title="MultiOrder2", author="A", category=self.category, price=50, stock=50)
+        b_bulk = Book.objects.create(title="Bulk10", author="B", category=self.category, price=50, stock=50)
+        from books.services import create_order_from_cart
+
+        create_order_from_cart(self.user, "Addr", "", "", "cod", [{"book": b_multi, "quantity": 1}], idempotency_key="fix5-m1")
+        create_order_from_cart(self.user, "Addr", "", "", "cod", [{"book": b_multi, "quantity": 1}], idempotency_key="fix5-m2")
+        create_order_from_cart(self.user, "Addr", "", "", "cod", [{"book": b_bulk, "quantity": 10}], idempotency_key="fix5-b10")
+
+        self.client.force_login(self.staff)
+        dash = self.client.get(reverse("dashboard"))
+        top_titles = [b.title for b in dash.context["top_books"]]
+        self.assertLess(top_titles.index("Bulk10"), top_titles.index("MultiOrder2"))
+
+        pop = self.client.get(reverse("book_list"), {"sort": "popular"})
+        page_titles = [b.title for b in pop.context["books"]]
+        self.assertLess(page_titles.index("Bulk10"), page_titles.index("MultiOrder2"))

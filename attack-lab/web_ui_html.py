@@ -160,6 +160,7 @@ CONSOLES_HTML = """<!doctype html>
           <option value="PATCH">PATCH</option>
         </select>
         <input id="logic_proxy_prefix" value="/api/proxy" title="Tiền tố proxy của Gateway — để trống nếu bắn thẳng API gốc (:5000), vì khi đó không có route /api/proxy" style="width:110px" />
+        <input id="logic_csrf_token" type="password" placeholder="CSRF token (optional)" title="CSRF token hợp lệ lấy từ cookie/session của target — để test_csrf xác nhận dương tính 'protected'; để trống = hành vi cũ (chỉ loại trừ)" style="width:130px" />
         <button id="btn-logic" class="btn-recon btn-sm" style="white-space:nowrap">Run Logic</button>
       </div>
     </div>
@@ -180,7 +181,7 @@ CONSOLES_HTML = """<!doctype html>
     </div>
     <div>
       <label>Auth token (tĩnh)</label>
-      <input id="auth_token" placeholder="Bearer token có sẵn (nếu có)" />
+      <input id="auth_token" type="password" placeholder="Bearer token có sẵn (nếu có)" />
     </div>
     <div>
       <label>Proxy prefix</label>
@@ -352,12 +353,17 @@ CONSOLES_HTML = """<!doctype html>
 
     document.getElementById("btn-open-proxy").onclick = async () => {
       const target_url = document.getElementById("target_url").value.trim();
-      await apiFetch("/api/capture/target", {
+      const res = await apiFetch("/api/capture/target", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({ target_url })
       });
-      const proxyUrl = `${window.location.protocol}//${window.location.hostname}:__PROXY_PORT__/`;
+      let data = {};
+      try { data = await res.json(); } catch {}
+      const proxyBase = `${window.location.protocol}//${window.location.hostname}:__PROXY_PORT__`;
+      const proxyUrl = data.proxy_auth_code
+        ? `${proxyBase}/__capture__/auth?code=${encodeURIComponent(data.proxy_auth_code)}`
+        : `${proxyBase}/`;
       window.open(proxyUrl, "_blank");
     };
 
@@ -684,13 +690,20 @@ CONSOLES_HTML = """<!doctype html>
       const endpoint = document.getElementById("logic_endpoint").value.trim() || "/api/v1/vulnerable/users/list/";
       const method = document.getElementById("logic_method").value || "GET";
       const proxy_prefix = document.getElementById("logic_proxy_prefix").value.trim();
+      // Ponytail #17(b): pass the static Bearer token from #auth_token (the
+      // recon/login flow already uses it) — without it, test_jwt/test_csrf
+      // cannot distinguish "JWT validation works" from "everything is 401".
+      const token = document.getElementById("auth_token").value.trim() || null;
+      // Fix4 #20: valid CSRF token (from the target's cookie/session) so
+      // test_csrf can positively confirm "protected"; empty = old behaviour.
+      const csrf_token = document.getElementById("logic_csrf_token").value.trim() || null;
       const runState = document.getElementById("run-state");
       runState.textContent = "Running logic tests...";
       try {
         const res = await apiFetch("/api/logic/run", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({target_url, endpoint, method, proxy_prefix, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10})
+          body: JSON.stringify({target_url, endpoint, method, proxy_prefix, tests: ["jwt", "csrf", "race", "price", "mass_assignment"], concurrency: 10, token, csrf_token})
         });
         const rawText = await res.text();
         let d = {};

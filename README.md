@@ -15,12 +15,12 @@
   * **Positive Security Model (`SchemaValidator`):** Kiểm chứng hợp đồng OpenAPI 3.0 (HTTP method, path parameter types, query params, `Content-Type`, JSON body schema & `additionalProperties`).
   * **Deterministic Rule Engine:** 28 hardened signatures chuẩn hóa bằng `InputNormalizer` với sliding-window chống bypass tràn bộ đệm (SQLi, XSS, Path Traversal, Command Injection).
   * **Machine Learning Engine (Zero-Pickle + Fail-Closed SHA-256):**
-    * Unified 26-D Feature Extractor dùng chung 100% giữa Training và Serving (Zero Training-Serving Skew).
+    * Unified 27-D Feature Extractor dùng chung 100% giữa Training và Serving (Zero Training-Serving Skew).
     * **Champion Cost-Sensitive XGBoost (`xgb_v2.ubj`):** Phân loại đa lớp siêu nhanh (< 2.5ms tổng pipeline AI).
     * **Calibrated Isolation Forest (`iforest_v2.npz`):** Phát hiện bất thường Zero-Day đã hiệu chuẩn phân vị thực nghiệm.
   * **Hybrid Risk & Multi-Tier Decision Engine:** Hợp nhất 3 tầng trọng số (`Rule 40% + Supervised ML 35% + Anomaly 25%`) ra quyết định `ALLOW` / `MONITOR` / `RATE_LIMIT 429` / `BLOCK 403`, kết hợp Sliding Window Rate Limiter và bảng `AuditLog` kiểm toán quản trị.
   * **Bookie Bookstore Target API (`vulnerable-api`):** Ứng dụng Web API mục tiêu tự xây dựng (Django, Port 5000), tích hợp 8 kịch bản lỗ hổng chuẩn OWASP Web & API Top 10 (SQLi, XSS, Path Traversal, Command Injection, BOLA/IDOR, SSRF, Mass Assignment, Excessive Data Exposure) kèm đặc tả OpenAPI 3.0 phục vụ AI trinh sát.
-  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Attack Session Kill-Chain Correlation, 26-Feature Payload Evidence Drawer).
+  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Attack Session Kill-Chain Correlation, 27-Feature Payload Evidence Drawer).
 * **MÁY 2: RED TEAM (ATTACKER — Phụ trách: Nguyễn Công Minh — Red Team):**
   * **AI Attack Planner Agent (`attack-lab/agent/`):** Tác nhân AI tự động trinh sát OpenAPI (`recon.py`), lập kế hoạch chuỗi tấn công (`planner.py`) và mô phỏng môi trường học tăng cường (`environment/`) qua mạng LAN sang Máy 1.
 
@@ -36,7 +36,7 @@
 │ Vai trò: Tech Lead / Blue Team (Phòng) │ Vai trò: Red Team Lead (Tấn) & AI Eng     │
 │ Vị trí: MÁY 1 (Target API, WAF, SOC UI)│ Vị trí: MÁY 2 (AI Attack Planner Agent)   │
 ├────────────────────────────────────────┼───────────────────────────────────────────┤
-│ • Bookie Bookstore Target API (Port 5k)│ • Feature Engineering (26-D Unified)      │
+│ • Bookie Bookstore Target API (Port 5k)│ • Feature Engineering (27-D Unified)      │
 │ • High-Concurrency Async WAF Gateway   │ • Zero-Leakage Multi-Source Dataset       │
 │ • Rule Engine + Multi-Protocol Sniffer │ • Champion XGBoost (UBJSON)               │
 │ • OpenAPI Schema Validator & Normalizer│ • Calibrated Isolation Forest (NPZ)       │
@@ -67,7 +67,7 @@ pbl6/
 ├── dashboard/            # Next.js 14 SOC Command Center (Port 3000)
 │   ├── src/              # App router, KPI Cards, Attack Distribution Chart, Threat Timeline, Events Drawer, Payload Evidence Drawer
 │   └── Dockerfile
-├── ml-engine/            # AI/ML Pipeline (Unified 26-D Features, XGBoost UBJSON, IForest NPZ, Sidecar Health :8001)
+├── ml-engine/            # AI/ML Pipeline (Unified 27-D Features, XGBoost UBJSON, IForest NPZ, Sidecar Health :8001)
 ├── attack-lab/           # Offensive AI (agent/recon.py, agent/planner.py, 74-D/36-A Dueling Double-DQN)
 ├── scripts/              # Dataset builders, profiling suite (run_gateway_profiling.py), quality gates
 ├── tests/unit/           # Cross-module unit tests
@@ -89,7 +89,7 @@ docker compose up --build -d
 ```
 * **WAF Gateway:** [http://localhost:8000](http://localhost:8000)
 * **SOC Dashboard:** [http://localhost:3000](http://localhost:3000)
-* **ML Engine Health Sidecar:** [http://127.0.0.1:8001/health](http://127.0.0.1:8001/health) (cô lập loopback, xác thực SHA-256 + 26-D smoke check)
+* **ML Engine Health Sidecar:** [http://127.0.0.1:8001/health](http://127.0.0.1:8001/health) (cô lập loopback, xác thực SHA-256 + 27-D smoke check)
 * **Bookie Bookstore Target API:** [http://127.0.0.1:5000](http://127.0.0.1:5000) (chỉ lắng nghe loopback để tránh vượt qua WAF; tài khoản demo sử dụng `DEMO_ADMIN_PASSWORD` từ runtime env hoặc tự sinh ngẫu nhiên mỗi lần khởi động)
 
 ### B. Vận hành Thao trường Đối kháng 2 Máy (Cyber Range qua LAN)
@@ -109,8 +109,8 @@ docker compose up --build -d
 ruff check gateway/ ml-engine/ attack-lab/ tests/ scripts/
 
 # 2. Chạy toàn bộ bộ test tự động (Gateway + Unit + ML Engine + Attack Lab + Target API)
-NO_PROXY=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
-NO_PROXY=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
+NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 python -m pytest gateway/tests/ tests/unit/ ml-engine/tests/
+NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 python -m pytest attack-lab/tests/
 cd vulnerable-api && python manage.py check && python manage.py makemigrations --check --dry-run && python manage.py test
 
 # 3. Kiểm tra Lint, Typecheck, Build & Unit Test Frontend Next.js
