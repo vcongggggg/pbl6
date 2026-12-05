@@ -29,15 +29,15 @@ graph LR
             Sniffer["Multi-Protocol Sniffer\n& OpenAPI Schema Validator"]
             Normalizer["ReDoS-Safe Input Normalizer\n(URL/HTML/Unicode/Comment)"]
             Rules["28 Hardened Rules + 5 OWASP API Guards\n(BOLA, SSRF, NoSQLi, MassAssign, Outbound DLP)"]
-            Feat26["Unified 26-D Feature Extractor\n(Zero Training-Serving Skew)"]
+            Feat27["Unified 27-D Feature Extractor\n(Zero Training-Serving Skew)"]
             XGB["Cost-Sensitive XGBoost (UBJSON LUT)"]
             IF["Calibrated Isolation Forest (NPZ)"]
             Decision["Hybrid Risk & Decision Engine\n(0.40 Rule + 0.35 ML + 0.25 Anomaly)\n+ Sliding Window Rate Limiter"]
             Sniffer --> Normalizer --> Rules --> Decision
-            Sniffer --> Feat26 --> XGB & IF --> Decision
+            Sniffer --> Feat27 --> XGB & IF --> Decision
         end
 
-        Sidecar["pbl6-ml-engine (Sidecar 127.0.0.1:8001)\nSHA-256 Fail-Closed + 26-D Smoke Check"]
+        Sidecar["pbl6-ml-engine (Sidecar 127.0.0.1:8001)\nSHA-256 Fail-Closed + 27-D Smoke Check"]
         Target["pbl6-vulnerable-api (Bookie :5000)\n8 OWASP Top 10 API Scenarios"]
         DB[("SQLite WAL\nNamed Volume gateway-data")]
         Dashboard["pbl6-dashboard (Next.js 14 :3000)\nFail-Closed Basic Auth + Origin CSRF BFF"]
@@ -74,8 +74,8 @@ graph LR
 1. **Xác thực & Giới hạn biên:** Bắt buộc `ADMIN_API_KEY` (fail-closed nếu thiếu), giới hạn request body `1 MB` và upstream response `10 MB` (miễn `HEAD`).
 2. **Multi-Protocol Sniffer & OpenAPI Validator (`SchemaValidator`):** Tự động bóc tách `REST`, `GraphQL`, `SOAP/XML` (kèm UTF-8 BOM + XXE guard), `JSON-RPC 2.0`; kiểm tra hợp đồng OpenAPI theo chính sách `route_tiered`.
 3. **Input Normalizer & Rule Engine + API Guards:** Chuẩn hóa đệ quy URL/HTML/Unicode/comment tuyến tính chống ReDoS trên cửa sổ trượt 16 KB (`overlap=512`), đối sánh **28 Hardened Rules** và **5 OWASP API Guards** (`BOLADetector` đa tầng/case-insensitive, `SSRF`, `NoSQLi`, `Mass Assignment`, `ResponseDLPInspector`).
-4. **Unified 26-D AI Pipeline (Zero-Pickle & Fail-Closed SHA-256):**
-   * **Feature Extractor 26-D:** Trích `encoding_layer_depth` trên HTTP thô (`path`, `query_params`, `body`) và 25 đặc trưng còn lại trên canonical text, đảm bảo đồng nhất 100% giữa training và serving.
+4. **Unified 27-D AI Pipeline (Zero-Pickle & Fail-Closed SHA-256):**
+   * **Feature Extractor 27-D:** Trích `encoding_layer_depth` trên HTTP thô (`path`, `query_params`, `body`) và 26 đặc trưng còn lại trên canonical text, đảm bảo đồng nhất 100% giữa training và serving.
    * **Cost-Sensitive XGBoost (`xgb_v2.ubj`):** Suy luận bảng tra NumPy không rẽ nhánh kết hợp Per-Parameter Max-Pooling.
    * **Calibrated Isolation Forest (`iforest_v2.npz`):** Nạp với `allow_pickle=False` phát hiện bất thường Zero-Day theo phân vị thực nghiệm.
 5. **Hybrid Risk & Decision Engine:** Hợp nhất điểm `0.40 × Rule + 0.35 × ML + 0.25 × Anomaly` kèm luật Dual-AI Consensus và high-confidence overrides, ra quyết định `ALLOW` / `MONITOR` / `RATE_LIMIT (429)` / `BLOCK (403)` theo chế độ `OFF` / `MONITOR_ONLY` / `ACTIVE_BLOCKING`.

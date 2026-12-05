@@ -56,6 +56,11 @@ def test_proxy_502_escapes_html_and_console_showdetail_escapes_fields(monkeypatc
         async def request(self, **kw):
             raise RuntimeError("<script>alert(1)</script>")
 
+        # Ponytail #10: the proxy now reads upstream via client.stream(),
+        # so an exploding upstream must fail there too.
+        def stream(self, *a, **kw):
+            raise RuntimeError("<script>alert(1)</script>")
+
     monkeypatch.delenv("RED_API_KEY", raising=False)
     monkeypatch.setenv("RED_WEB_HOST", "127.0.0.1")
 

@@ -118,10 +118,10 @@ def _race_result(codes: list[int]) -> dict:
     return race
 
 
-def test_race_all_success_is_race_observed() -> None:
+def test_race_all_success_is_repeatable_signal() -> None:
     race = _race_result([200] * 10)
-    assert race["finding"] == "race_observed"
-    assert race["exploited"] is True
+    assert race["finding"] == "repeatable_success"
+    assert race["exploited"] is False
     assert race["variants"][0]["success_count"] == 10
 
 
@@ -133,10 +133,10 @@ def test_race_single_success_with_conflicts_is_consistent() -> None:
     assert race["variants"][0]["success_count"] == 1
 
 
-def test_race_two_successes_is_race_observed() -> None:
+def test_race_two_successes_is_repeatable_signal() -> None:
     race = _race_result([200, 200] + [409] * 8)
-    assert race["finding"] == "race_observed"
-    assert race["exploited"] is True
+    assert race["finding"] == "repeatable_success"
+    assert race["exploited"] is False
 
 
 # =============================================================================
@@ -180,7 +180,7 @@ def test_logic_endpoint_passes_method_through() -> None:
     client = TestClient(web_ui.app)
     seen: dict = {}
 
-    async def fake_suite(self, targets, tests=None, token=None, concurrency=10):
+    async def fake_suite(self, targets, tests=None, token=None, concurrency=10, csrf_token=None):
         seen["targets"] = targets
         return {"target_url": "http://127.0.0.1:8000", "tests_requested": ["csrf"],
                 "results": [], "findings": []}
@@ -440,7 +440,7 @@ def test_logic_endpoint_honors_proxy_prefix_field() -> None:
         def __init__(self, base_url, timeout=6.0, proxy_prefix=""):
             seen["proxy_prefix"] = proxy_prefix
 
-        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10):
+        async def run_logic_suite(self, targets, tests=None, token=None, concurrency=10, csrf_token=None):
             return {"target_url": "http://127.0.0.1:8000", "tests_requested": [],
                     "results": [], "findings": []}
 

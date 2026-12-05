@@ -70,12 +70,27 @@ def create_order_from_cart(user, shipping_address: str, note: str, coupon_code: 
                 for book in Book.objects.select_for_update().filter(pk__in=book_ids)
             }
 
-            # Check stock sufficiency and compute subtotal
+            # Aggregate quantities per book BEFORE the stock check: the same
+            # book can arrive as several line items (e.g. a legacy bare
+            # "5" key plus "5_physical" from the web/API cart). Checking
+            # per line let 3 + 2 pass against stock 4 and drive stock to -1.
+            aggregated_qty = {}
+            first_row = {}
+            for row in items:
+                book_pk = row["book"].pk
+                aggregated_qty[book_pk] = aggregated_qty.get(book_pk, 0) + row["quantity"]
+                first_row.setdefault(book_pk, row)
+            for book_pk, total_qty in aggregated_qty.items():
+                book = locked_books.get(book_pk)
+                if not book or total_qty > book.stock:
+                    raise ServiceError(
+                        f"'{first_row[book_pk]['book'].title}' không đủ hàng cho số lượng bạn chọn."
+                    )
+
+            # Compute subtotal from the (locked) rows
             locked_items = []
             for row in items:
-                book = locked_books.get(row["book"].pk)
-                if not book or row["quantity"] > book.stock:
-                    raise ServiceError(f"'{row['book'].title}' không đủ hàng cho số lượng bạn chọn.")
+                book = locked_books[row["book"].pk]
                 locked_items.append({
                     **row,
                     "book": book,
@@ -222,7 +237,14 @@ def cancel_order_by_user(user, order_pk: int) -> Order:
 
         old_status = order.status
         order.status = "cancelled"
-        order.save(update_fields=["status"])
+        # Fix4 #17: cancelling a paid order refunds it — the payment state
+        # must move explicitly to "refunded" (a valid
+        # PAYMENT_STATUS_CHOICES value) instead of silently staying "paid"
+        # while the shop keeps the money. Unpaid orders keep their
+        # payment_status unchanged.
+        if order.payment_status == "paid":
+            order.payment_status = "refunded"
+        order.save(update_fields=["status", "payment_status"])
 
         # Restore book stock
         for item in order.items.select_related("book"):

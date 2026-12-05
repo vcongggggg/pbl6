@@ -90,6 +90,20 @@ CHECKOUT_RATE_LIMIT_WINDOW = int(os.environ.get('CHECKOUT_RATE_LIMIT_WINDOW', '3
 LOGIN_RATE_LIMIT_FAILED_ATTEMPTS = int(os.environ.get('LOGIN_RATE_LIMIT_FAILED_ATTEMPTS', '5'))
 LOGIN_RATE_LIMIT_LOCKOUT_WINDOW = int(os.environ.get('LOGIN_RATE_LIMIT_LOCKOUT_WINDOW', '900'))
 
+# IPs of trusted reverse proxies (e.g. the WAF gateway container).
+# Only requests arriving from one of these IPs may set the client IP via
+# X-Forwarded-For (see books.views.helpers._client_actor); everyone else is
+# keyed by REMOTE_ADDR. Entries may be single IPs or CIDR ranges (e.g.
+# "172.18.0.0/16" for the docker compose bridge subnet — see .env.example),
+# so the gateway container's dynamic IP is covered without hardcoding it.
+# Default trusts nothing — set TRUSTED_PROXY_IPS (comma-separated) in the
+# environment where the gateway fronts this app.
+TRUSTED_PROXY_IPS = tuple(
+    ip.strip()
+    for ip in os.environ.get('TRUSTED_PROXY_IPS', '').split(',')
+    if ip.strip()
+)
+
 # Security settings
 SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_HTTPONLY = False

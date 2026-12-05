@@ -39,6 +39,95 @@ def _parse_request_data(request):
     return data, None
 
 
+def _apply_bola_status_transition(order, new_status):
+    """Apply a BOLA status change with the same stock/coupon ledger
+    transitions as the legitimate flows (fix4 #11).
+
+    Returns an error JsonResponse, or None on success. The endpoint stays
+    unauthenticated (the demo BOLA vulnerability) — only the shared-ledger
+    corruption is fixed. On success `order` is updated in place (status
+    and, on a paid cancel, payment_status) and already saved.
+    """
+    from django.db.models import F
+
+    from books.models import Book, Coupon, Order
+
+    if new_status not in dict(Order.STATUS_CHOICES):
+        return JsonResponse(
+            {"status": "error", "message": f"Invalid order status: {new_status}."},
+            status=400,
+        )
+    old_status = order.status
+    if new_status == old_status:
+        return None
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        old_status = locked.status
+        if new_status == old_status:
+            return None
+        items = list(locked.items.select_related("book"))
+        if new_status == "cancelled":
+            if old_status not in ("pending", "confirmed"):
+                transaction.set_rollback(True)
+                return JsonResponse(
+                    {
+                        "status": "error",
+                        "message": "Only pending or confirmed orders can be cancelled.",
+                    },
+                    status=400,
+                )
+            # Mirror services.cancel_order_by_user: give the stock and
+            # the coupon use back, exactly once.
+            for item in items:
+                Book.objects.filter(pk=item.book_id).update(stock=F("stock") + item.quantity)
+            if locked.coupon_id:
+                Coupon.objects.filter(pk=locked.coupon_id, used_count__gt=0).update(
+                    used_count=F("used_count") - 1
+                )
+            # Fix4 #17, same as the legitimate cancel paths: a paid
+            # order that is cancelled is explicitly refunded.
+            if locked.payment_status == "paid":
+                locked.payment_status = "refunded"
+        elif old_status == "cancelled":
+            # Un-cancel: the order goes live again, so its stock and
+            # coupon use must be taken again — otherwise it oversells
+            # against stock that was already given back on cancel.
+            books = {
+                book.pk: book
+                for book in Book.objects.select_for_update().filter(
+                    pk__in=[item.book_id for item in items]
+                )
+            }
+            for item in items:
+                book = books.get(item.book_id)
+                if book is None or book.stock < item.quantity:
+                    transaction.set_rollback(True)
+                    return JsonResponse(
+                        {"status": "error", "message": "Not enough stock to re-activate this order."},
+                        status=400,
+                    )
+            for item in items:
+                Book.objects.filter(pk=item.book_id).update(stock=F("stock") - item.quantity)
+            if locked.coupon_id:
+                coupon = Coupon.objects.filter(pk=locked.coupon_id).first()
+                if coupon is not None:
+                    if coupon.used_count >= coupon.max_uses:
+                        transaction.set_rollback(True)
+                        return JsonResponse(
+                            {"status": "error", "message": "Coupon has no uses left to re-activate this order."},
+                            status=400,
+                        )
+                    Coupon.objects.filter(pk=coupon.pk).update(used_count=F("used_count") + 1)
+            # Fix5 #11: un-cancelling a refunded order must not leave it live + "refunded".
+            if locked.payment_status == "refunded":
+                locked.payment_status = "paid"
+        locked.status = new_status
+        locked.save(update_fields=["status", "payment_status"])
+    order.status = locked.status
+    order.payment_status = locked.payment_status
+    return None
+
+
 @csrf_exempt
 def vulnerable_login(request):
     """
@@ -66,6 +155,20 @@ def vulnerable_login(request):
         with connection.cursor() as cursor:
             cursor.execute(raw_query)
             user_row = cursor.fetchone()
+
+        # Fix5 #19: allow legitimate Django PBKDF2 password verification after raw SQL
+        # returns no row (while keeping raw SQL injection & error-based SQLi intact).
+        if user_row is None and isinstance(username, str) and isinstance(password, str):
+            from django.contrib.auth import get_user_model
+            user_obj = get_user_model().objects.filter(username=username).first()
+            if user_obj is not None and user_obj.check_password(password):
+                user_row = (
+                    user_obj.pk,
+                    user_obj.username,
+                    user_obj.email,
+                    user_obj.is_staff,
+                    user_obj.is_superuser,
+                )
 
         if user_row:
             user_info = {
@@ -362,7 +465,12 @@ def vulnerable_order_detail(request, order_id):
                 return err_resp
 
             if "status" in data:
-                order.status = data["status"]
+                # Fix4 #11: route the status change through the shared
+                # stock/coupon ledger logic (and validate the status)
+                # instead of flipping order.status bare.
+                err_resp = _apply_bola_status_transition(order, str(data["status"]))
+                if err_resp is not None:
+                    return err_resp
             if "shipping_address" in data:
                 order.shipping_address = data["shipping_address"]
             if "note" in data:
@@ -423,7 +531,10 @@ def vulnerable_fetch_cover(request):
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             content_type = resp.headers.get("content-type", "application/octet-stream")
-            content = resp.read()
+            max_fetch_bytes = 1_048_576
+            raw_content = resp.read(max_fetch_bytes + 1)
+            truncated = len(raw_content) > max_fetch_bytes
+            content = raw_content[:max_fetch_bytes]
             try:
                 body_sample = content.decode("utf-8")[:2000]
             except UnicodeDecodeError:
@@ -436,6 +547,7 @@ def vulnerable_fetch_cover(request):
                 "http_status": resp.status,
                 "content_type": content_type,
                 "content_length": len(content),
+                "truncated": truncated,
                 "body_preview": body_sample,
             }, status=200)
     except urllib.error.HTTPError as http_err:

@@ -1,5 +1,6 @@
 import csv
 import html as html_lib
+import ipaddress
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -22,6 +23,7 @@ from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Avg, Count, F, Q, Sum
+from django.db.models.functions import Coalesce
 from django.http import HttpRequest, HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -48,13 +50,40 @@ from ..rbac import INTERNAL_ROLES, ROLE_CHOICES, primary_role
 User = get_user_model()
 
 
+def _is_trusted_proxy(remote_addr: str, trusted_proxies: Iterable[str]) -> bool:
+    """True when remote_addr is a trusted reverse proxy (fix3 R3).
+
+    Entries in TRUSTED_PROXY_IPS may be single IPs or CIDR ranges (e.g.
+    "172.18.0.0/16" for the docker compose bridge subnet), so the gateway
+    container's IP is covered without hardcoding it. Non-IP entries
+    (hostnames such as "gateway") still work via exact-string match;
+    unparseable entries are skipped, never trusted.
+    """
+    if not remote_addr:
+        return False
+    if remote_addr in trusted_proxies:
+        return True
+    try:
+        addr = ipaddress.ip_address(remote_addr)
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if addr in network:
+            return True
+    return False
+
+
 def _client_actor(request: HttpRequest) -> str:
     user = getattr(request, "user", None)
     if user is not None and user.is_authenticated:
         return f"user:{user.pk}"
     remote_addr = request.META.get("REMOTE_ADDR", "unknown") or "unknown"
     trusted_proxies = getattr(settings, "TRUSTED_PROXY_IPS", ())
-    if remote_addr in trusted_proxies:
+    if _is_trusted_proxy(remote_addr, trusted_proxies):
         forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
         if forwarded_for:
             return f"ip:{forwarded_for.split(',', 1)[0].strip() or remote_addr}"
@@ -178,14 +207,24 @@ def _get_popular_books(limit: int = 15):
     if books is None:
         books = list(
             Book.objects.exclude(cover_image="")
-            .annotate(total_sold=Count("order_items"))
+            .annotate(
+                total_sold=Coalesce(
+                    Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
+                    0,
+                )
+            )
             .order_by("-total_sold", "title")[:limit]
         )
         if len(books) < limit:
             existing_ids = [book.pk for book in books]
             books.extend(
                 Book.objects.exclude(pk__in=existing_ids)
-                .annotate(total_sold=Count("order_items"))
+                .annotate(
+                    total_sold=Coalesce(
+                        Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
+                        0,
+                    )
+                )
                 .order_by("-total_sold", "title")[: limit - len(books)]
             )
         cache.set(cache_key, books, 3600)
@@ -249,7 +288,13 @@ def _get_recommended_for_user(user, limit: int = 8):
         qs = qs.exclude(pk__in=user_book_ids)
 
     return (
-        qs.annotate(total_sold=Count("order_items"), avg_rating=Avg("ratings__score"))
+        qs.annotate(
+            total_sold=Coalesce(
+                Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
+                0,
+            ),
+            avg_rating=Avg("ratings__score"),
+        )
         .order_by("-avg_rating", "-total_sold", "title")
         .distinct()[:limit]
     )
@@ -257,11 +302,15 @@ def _get_recommended_for_user(user, limit: int = 8):
 
 def _get_content_similar_books(book, limit: int = 8):
     """TF-IDF-like content similarity based on description keywords."""
+    sold_expr = Coalesce(
+        Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
+        0,
+    )
     if not book.description:
         return (
             Book.objects.filter(category=book.category)
             .exclude(pk=book.pk)
-            .annotate(total_sold=Count("order_items"))
+            .annotate(total_sold=sold_expr)
             .order_by("-total_sold", "title")[:limit]
         )
 
@@ -275,7 +324,7 @@ def _get_content_similar_books(book, limit: int = 8):
         return (
             Book.objects.filter(category=book.category)
             .exclude(pk=book.pk)
-            .annotate(total_sold=Count("order_items"))
+            .annotate(total_sold=sold_expr)
             .order_by("-total_sold", "title")[:limit]
         )
 
@@ -287,7 +336,7 @@ def _get_content_similar_books(book, limit: int = 8):
     similar = (
         Book.objects.filter(q_filter)
         .exclude(pk=book.pk)
-        .annotate(total_sold=Count("order_items"))
+        .annotate(total_sold=sold_expr)
         .order_by("-total_sold", "title")
         .distinct()[:limit]
     )
@@ -298,7 +347,7 @@ def _get_content_similar_books(book, limit: int = 8):
             Book.objects.filter(category=book.category)
             .exclude(pk=book.pk)
             .exclude(pk__in=similar.values_list("pk", flat=True))
-            .annotate(total_sold=Count("order_items"))
+            .annotate(total_sold=sold_expr)
             .order_by("-total_sold", "title")[: limit - similar.count()]
         )
         return list(similar) + list(fallback)
@@ -338,7 +387,12 @@ def _books_queryset(search=None, category_id=None, sort="title"):
     elif sort == "newest":
         qs = qs.order_by("-created_at", "title")
     elif sort == "popular":
-        qs = qs.annotate(total_sold=Count("order_items")).order_by("-total_sold", "title")
+        qs = qs.annotate(
+            total_sold=Coalesce(
+                Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
+                0,
+            )
+        ).order_by("-total_sold", "title")
     elif sort == "top_rated":
         qs = (
             qs.annotate(avg_rating=Avg("ratings__score"), rating_count=Count("ratings"))

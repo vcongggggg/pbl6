@@ -74,6 +74,17 @@ class Command(BaseCommand):
             action="store_true",
             help="Delete demo orders, ratings, wishlist, progress and audit logs before seeding.",
         )
+        parser.add_argument(
+            "--with-default-passwords",
+            action="store_true",
+            help=(
+                "Set the publicly-known demo passwords from FAKE_USERS "
+                "(admin/admin123, ...). Only for local demo use. WITHOUT this "
+                "flag, newly created demo users get unusable passwords and "
+                "existing users keep whatever password they already have, so "
+                "no publicly-known static password is ever set by default."
+            ),
+        )
 
     @transaction.atomic
     def handle(self, *args, **options):
@@ -98,8 +109,9 @@ class Command(BaseCommand):
 
         users = {}
         internal_groups = Group.objects.filter(name__in=["Staff", "Manager", "Support", "Admin"])
+        with_default_passwords = options["with_default_passwords"]
         for username, password, email, role in FAKE_USERS:
-            user, _ = User.objects.get_or_create(
+            user, created = User.objects.get_or_create(
                 username=username,
                 defaults={"email": email, "is_active": True},
             )
@@ -108,7 +120,16 @@ class Command(BaseCommand):
             user.is_staff = role != "Customer"
             user.is_superuser = role == "Admin"
             user.is_active = True
-            user.set_password(password)
+            if with_default_passwords:
+                user.set_password(password)
+            elif created:
+                # Never create a (super)user with a publicly-known static
+                # password by default; entrypoint.sh's demo_admin is a
+                # separate user with its own DEMO_ADMIN_PASSWORD handling.
+                user.set_unusable_password()
+            # Existing users keep their current password when the flag is
+            # absent, so a re-seed can never reset a real password to a
+            # known demo value.
             user.save()
             if role != "Customer":
                 user.groups.add(Group.objects.get(name=role))
@@ -245,7 +266,14 @@ class Command(BaseCommand):
             f"Progress={ReadingProgress.objects.count()}, Coupons={Coupon.objects.count()}, "
             f"AuditLogs={AdminAuditLog.objects.count()}"
         )
-        self.stdout.write(
-            "Logins: demo/demo123, admin/admin123, alice/alice123, bob/bob123, "
-            "staff/staff123, manager/manager123, support/support123"
-        )
+        if with_default_passwords:
+            self.stdout.write(
+                "Logins: demo/demo123, admin/admin123, alice/alice123, bob/bob123, "
+                "staff/staff123, manager/manager123, support/support123"
+            )
+        else:
+            self.stdout.write(
+                "Default demo passwords NOT set (new demo users have unusable "
+                "passwords). Re-run with --with-default-passwords for local "
+                "demo logins."
+            )

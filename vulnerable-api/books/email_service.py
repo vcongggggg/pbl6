@@ -7,7 +7,6 @@ Uses Django's built-in email framework with threading for non-blocking sends.
 
 import logging
 import threading
-from io import BytesIO
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -93,10 +92,12 @@ def send_order_confirmation_email(order):
         "user": user,
     }
 
-    # Generate PDF invoice as attachment
+    # Generate PDF invoice as attachment (shared builder in books.pdf_utils)
     attachments = []
     try:
-        pdf_bytes = _generate_invoice_pdf(order, items)
+        from books.pdf_utils import build_invoice_pdf
+
+        pdf_bytes = build_invoice_pdf(order, items)
         attachments.append((f"hoa-don-{order.pk}.pdf", pdf_bytes, "application/pdf"))
     except Exception:
         logger.exception("Failed to generate PDF invoice for order #%s", order.pk)
@@ -154,52 +155,3 @@ def send_low_stock_alert_email(books):
         recipient_list=admin_emails,
     )
 
-
-def _generate_invoice_pdf(order, items):
-    """Generate a PDF invoice and return its bytes."""
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=A4, title=f"Invoice #{order.pk}")
-    styles = getSampleStyleSheet()
-    story = [
-        Paragraph("BOOKIE INVOICE", styles["Title"]),
-        Paragraph(f"Invoice for order #{order.pk}", styles["Heading2"]),
-        Spacer(1, 12),
-        Paragraph(f"Customer: {order.user.username}", styles["Normal"]),
-        Paragraph(f"Order date: {order.created_at.strftime('%Y-%m-%d %H:%M')}", styles["Normal"]),
-        Paragraph(f"Status: {order.status_display_vi}", styles["Normal"]),
-        Paragraph(f"Shipping address: {order.shipping_address or 'N/A'}", styles["Normal"]),
-        Spacer(1, 16),
-    ]
-
-    rows = [["Book", "Qty", "Unit price", "Subtotal"]]
-    for item in items:
-        rows.append([
-            item.book.title,
-            str(item.quantity),
-            f"{item.price:,.0f} VND",
-            f"{item.subtotal:,.0f} VND",
-        ])
-    rows.extend([
-        ["", "", "Subtotal", f"{order.subtotal:,.0f} VND"],
-        ["", "", "Discount", f"-{order.discount_amount:,.0f} VND"],
-        ["", "", "Total", f"{order.total:,.0f} VND"],
-    ])
-
-    table = Table(rows, colWidths=[230, 50, 100, 100])
-    table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#d1d5db")),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f3f4f6")),
-        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-    ]))
-    story.append(table)
-    doc.build(story)
-    return buffer.getvalue()

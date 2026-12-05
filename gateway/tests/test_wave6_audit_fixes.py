@@ -352,8 +352,11 @@ def test_response_dlp_skips_body_over_512kb_cap() -> None:
     oversized = b'{"secret_key":"AKIA1234567890EXAMPLEKEY1234","pad":"' + (b"x" * guard.MAX_INSPECT_BYTES) + b'"}'
     assert len(oversized) > guard.MAX_INSPECT_BYTES
     res = guard.inspect_and_redact(oversized, "application/json", 200)
-    assert res.has_leak is False
+    # Fix4 #19: an uninspectable response is flagged, never reported clean.
+    assert res.has_leak is True
     assert res.redacted is False
+    assert res.uninspectable is True
+    assert res.uninspectable_reason
 
 
 def test_persist_background_logs_drops_oldest_and_signals_when_pending_hits_2048() -> None:

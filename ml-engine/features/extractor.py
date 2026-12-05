@@ -24,13 +24,18 @@ Academic & Industry Foundation:
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping
 
 import numpy as np
 
-from .canonicalizer import canonicalize_payload, get_encoding_layer_depth
+from .canonicalizer import (
+    _sanitize_jsonable,
+    canonicalize_payload,
+    get_encoding_layer_depth,
+)
 from .http_context import (
     HTTP_CONTEXT_FEATURE_NAMES,
     extract_http_context_features,
@@ -93,13 +98,21 @@ def _to_utf8_text(value: Any) -> str:
         return value
     if isinstance(value, (bytes, bytearray)):
         return value.decode("utf-8", errors="replace")
+    # Ponytail #12: NaN / +/-inf floats must not become the literal tokens
+    # "nan" / "inf" (pandas CSV rows carry NaN; live requests never do, so
+    # the token would be a train/serve skew vector). Finite numbers keep
+    # their digits via str(value) below.
+    if isinstance(value, float) and not math.isfinite(value):
+        return ""
     return str(value)
 
 
 def _serialize_structured_body(val: Any) -> str:
     """Serializes structured body payloads (dict or list) into JSON text."""
     try:
-        return json.dumps(val)
+        # Ponytail #12: allow_nan=False + the sanitizer from canonicalizer —
+        # a NaN float in a CSV row used to serialize as the literal token NaN.
+        return json.dumps(_sanitize_jsonable(val), allow_nan=False)
     except Exception:
         return str(val)
 
@@ -121,12 +134,22 @@ def resolve_payload_text(
         parts: list[str] = []
         if path:
             parts.append(_to_utf8_text(path))
-        if query_params:
+        # Ponytail #12: a bare numeric scalar is payload text too (its
+        # digits); NaN/inf collapse to "" via _to_utf8_text. The scalar check
+        # comes FIRST: `if query_params:` is truthy for 12345 but neither
+        # the str/bytes nor the Mapping branch matches it, so a trailing
+        # elif would never fire for truthy scalars.
+        if isinstance(query_params, (bool, int, float)):
+            parts.append(_to_utf8_text(query_params))
+        elif query_params:
             if isinstance(query_params, (str, bytes, bytearray)):
                 parts.append(_to_utf8_text(query_params))
             elif isinstance(query_params, Mapping):
-                parts.append("&".join(f"{k}={v}" for k, v in query_params.items()))
-        if body:
+                parts.append("&".join(f"{k}={_to_utf8_text(v)}" for k, v in query_params.items()))
+        if isinstance(body, (bool, int, float)):
+            # Ponytail #12: same scalar handling as query_params above.
+            parts.append(_to_utf8_text(body))
+        elif body:
             if isinstance(body, (str, bytes, bytearray)):
                 parts.append(_to_utf8_text(body))
             elif isinstance(body, (Mapping, list)):
@@ -141,20 +164,31 @@ def resolve_payload_text(
     if isinstance(payload_or_request, Mapping):
         # Extract components from dict
         req_path = _to_utf8_text(payload_or_request.get("path", "") or path or "")
-        req_q = payload_or_request.get("query_params") or query_params or ""
-        req_b = payload_or_request.get("body") or body or ""
+        # Ponytail #12: explicit None checks (not `or`) so a scalar 0 is not
+        # silently replaced by the kwarg/default, and a NaN reaches the
+        # scalar branch below instead of being dropped.
+        req_q = payload_or_request.get("query_params")
+        if req_q is None:
+            req_q = query_params
+        req_b = payload_or_request.get("body")
+        if req_b is None:
+            req_b = body
 
         q_str = ""
         if isinstance(req_q, (str, bytes, bytearray)):
             q_str = _to_utf8_text(req_q)
         elif isinstance(req_q, Mapping):
-            q_str = "&".join(f"{k}={v}" for k, v in req_q.items())
+            q_str = "&".join(f"{k}={_to_utf8_text(v)}" for k, v in req_q.items())
+        elif isinstance(req_q, (bool, int, float)):
+            q_str = _to_utf8_text(req_q)
 
         b_str = ""
         if isinstance(req_b, (str, bytes, bytearray)):
             b_str = _to_utf8_text(req_b)
         elif isinstance(req_b, (Mapping, list)):
             b_str = _serialize_structured_body(req_b)
+        elif isinstance(req_b, (bool, int, float)):
+            b_str = _to_utf8_text(req_b)
 
         parts = [p for p in [req_path, q_str, b_str] if p]
         return " ".join(parts).strip()
@@ -211,8 +245,12 @@ def calc_ssrf_regex_matches(text: str) -> float:
         return 0.0
     return float(sum(len(p.findall(text)) for p in _SSRF_PATTERNS))
 
+# Ponytail #1 (ReDoS): block-comment span capped at 128 chars (see
+# keywords.py: the unrolled-loop form was measured slower than the old
+# unbounded pattern on unterminated '/* ' input, so a bounded lazy span
+# is used here as well).
 _SQL_SPECIAL_PATTERN = re.compile(
-    r"(/\*[\s\S]*?\*/|--|\b(?:char|concat|sleep|benchmark|hex|unhex|load_file|md5|sha1|ord|ascii)\s*\(|0x[0-9a-fA-F]{4,})",
+    r"(/\*[\s\S]{0,128}?\*/|--|\b(?:char|concat|sleep|benchmark|hex|unhex|load_file|md5|sha1|ord|ascii)\s*\(|0x[0-9a-fA-F]{4,})",
     re.IGNORECASE,
 )
 _NUMERIC_ANOMALY_REGEX = re.compile(
@@ -423,13 +461,39 @@ EXTENDED_EMPIRICAL_MAX_BOUNDS: np.ndarray = np.concatenate(
 )
 EXTENDED_EMPIRICAL_MIN_BOUNDS: np.ndarray = np.zeros(40, dtype=np.float32)
 
+# Empirical maximum upper bounds for the 10 extra v2 features (indices 17-26
+# of the 27-D vector), in CANONICAL_FEATURE_NAMES_V2 order. Bounds mirror the
+# 17-D conventions (counts 20.0, regex-match counts 10.0, ratios/flags 1.0)
+# and the calculators' own caps (encoding_layer_depth <= MAX_CANONICAL_DEPTH
+# = 3, protocol_complexity_score capped at 20.0).
+V2_EXTRA_EMPIRICAL_MAX_BOUNDS: np.ndarray = np.array(
+    [
+        20.0,  # cmd_keyword_count
+        10.0,  # cmd_regex_matches
+        3.0,   # encoding_layer_depth
+        10.0,  # sql_comment_and_func_score
+        1.0,   # param_value_entropy_ratio (already bounded in [0, 1])
+        1.0,   # numeric_anomaly_flag (0/1)
+        1.0,   # natural_text_ratio (already bounded in [0, 1])
+        1.0,   # safe_structured_ratio (already bounded in [0, 1])
+        20.0,  # protocol_complexity_score
+        10.0,  # ssrf_regex_matches
+    ],
+    dtype=np.float32,
+)
+V2_EMPIRICAL_MAX_BOUNDS: np.ndarray = np.concatenate(
+    [EMPIRICAL_MAX_BOUNDS, V2_EXTRA_EMPIRICAL_MAX_BOUNDS]
+)
+V2_EMPIRICAL_MIN_BOUNDS: np.ndarray = np.zeros(27, dtype=np.float32)
+
 
 class FeatureNormalizer:
-    """Min-Max normalizer for 17-dimensional or 40-dimensional feature vectors.
+    """Min-Max normalizer for 17-, 27- or 40-dimensional feature vectors.
 
     Can operate in:
     1. Default empirical mode: Uses standardized domain upper bounds.
-       Automatically adapts to 17-dim canonical or 40-dim extended vectors.
+       Automatically adapts to 17-dim canonical, 27-dim v2 or 40-dim
+       extended vectors.
     2. Fitted mode: Learns min and max vectors from training data matrix X.
     """
 
@@ -456,7 +520,7 @@ class FeatureNormalizer:
         self.scale_range = diff
 
     def fit(self, X: np.ndarray) -> FeatureNormalizer:
-        """Fits normalizer bounds from data matrix X (shape: [N, 17] or [N, 40])."""
+        """Fits normalizer bounds from data matrix X (shape: [N, 17], [N, 27] or [N, 40])."""
         arr = np.asarray(X, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
@@ -467,17 +531,52 @@ class FeatureNormalizer:
         self.scale_range = diff
         return self
 
+    def _has_default_bounds(self) -> bool:
+        """True when the bounds are still the default 17-D empirical ones."""
+        return (
+            self.min_bounds.shape == EMPIRICAL_MIN_BOUNDS.shape
+            and self.max_bounds.shape == EMPIRICAL_MAX_BOUNDS.shape
+            and bool(np.array_equal(self.min_bounds, EMPIRICAL_MIN_BOUNDS))
+            and bool(np.array_equal(self.max_bounds, EMPIRICAL_MAX_BOUNDS))
+        )
+
     def transform(self, X: np.ndarray) -> np.ndarray:
-        """Applies Min-Max scaling to input array X."""
+        """Applies Min-Max scaling to input array X.
+
+        Accepts 17-D, 27-D and 40-D vectors. A default-constructed
+        normalizer (17-D empirical bounds) adapts to 27-D / 40-D inputs
+        using the matching empirical bounds (V2 / extended). A fitted
+        normalizer, or one built with explicit bounds, requires the input
+        dimension to match its bounds and raises a clear ValueError
+        otherwise instead of a raw NumPy broadcast error.
+        """
         arr = np.asarray(X, dtype=np.float32)
-        # Automatically adapt to 40-dimensional extended vectors when using default bounds
-        if arr.shape[-1] == 40 and len(self.min_bounds) == 17:
-            min_b = EXTENDED_EMPIRICAL_MIN_BOUNDS
-            scale = EXTENDED_EMPIRICAL_MAX_BOUNDS - EXTENDED_EMPIRICAL_MIN_BOUNDS
+        if arr.ndim == 0:
+            raise ValueError(
+                "FeatureNormalizer: cannot transform a 0-D scalar; "
+                "pass a 17-D, 27-D or 40-D vector (or a batch of them)."
+            )
+        dim = arr.shape[-1]
+        if dim == len(self.min_bounds):
+            scaled = (arr - self.min_bounds) / self.scale_range
+        elif dim in (27, 40) and self._has_default_bounds():
+            if dim == 27:
+                min_b = V2_EMPIRICAL_MIN_BOUNDS
+                max_b = V2_EMPIRICAL_MAX_BOUNDS
+            else:
+                min_b = EXTENDED_EMPIRICAL_MIN_BOUNDS
+                max_b = EXTENDED_EMPIRICAL_MAX_BOUNDS
+            scale = max_b - min_b
             scale[scale == 0.0] = 1.0
             scaled = (arr - min_b) / scale
         else:
-            scaled = (arr - self.min_bounds) / self.scale_range
+            raise ValueError(
+                "FeatureNormalizer: cannot transform "
+                f"{dim}-D input with {len(self.min_bounds)}-D bounds "
+                f"(min_bounds shape {tuple(self.min_bounds.shape)}). "
+                f"Fit the normalizer on {dim}-D data (fit / fit_transform) "
+                "or construct it with matching min/max bounds."
+            )
 
         if self.clip:
             scaled = np.clip(scaled, 0.0, 1.0)
@@ -750,8 +849,14 @@ def extract_27_from_http(
     - SCI-PBL6-001: Mathematical equivalence between training batch and serving single-request vectors.
     - Computes encoding_layer_depth strictly on raw unnormalized composite HTTP text.
     - Computes the remaining 26 features on the normalized canonical payload.
-    - Computes ssrf_regex_matches (f27) on the canonical payload WITHOUT header
-      tokens, so a Referer/Origin header can never inflate the SSRF signal.
+    - Headers are NEVER part of the 27-D vector: the ``headers`` parameter
+      is accepted for signature compatibility only and is ignored. Appending
+      cookie/user-agent/referer tokens used to inflate 26 features (e.g. a
+      Referer/UA moved encoding_layer_depth 0 -> 3 and length 20 -> 91)
+      while f27 was deliberately computed without them, so any caller wiring
+      real request headers got a skewed vector. No serving or training
+      caller passes headers today; if one ever does, the vector is
+      identical to the no-header call.
     """
     if normalize:
         raise ValueError("normalize=True is unsupported for 27-D feature vectors")
@@ -765,8 +870,10 @@ def extract_27_from_http(
         # sample_dict.get("headers"). pd.read_csv() yields that column as str
         # or NaN (float) and MLDetector.predict_http never passes headers, so
         # reading it here crashed on CSV rows and skewed 10/27 features.
-        # Headers are used only when the caller passes them explicitly AND
-        # they are a Mapping (keeps test_wave2_v2_pipeline A-13 passing).
+        # Ponytail fix4 #18: explicit `headers` are likewise ignored for
+        # feature computation (see docstring) — headers are never part of
+        # the 27-D vector, so the kwarg is kept for signature compatibility
+        # only and `req_headers` is never read below.
         req_headers = headers
     else:
         req_path = _to_utf8_text(path) if path is not None else ""
@@ -780,20 +887,13 @@ def extract_27_from_http(
         req_body = req_body.decode("utf-8", errors="replace")
 
     raw_text = resolve_payload_text(path=req_path, query_params=req_query, body=req_body)
-    # Capture the pre-header text: f27 (ssrf_regex_matches) is computed on the
-    # canonical form of THIS text, before header tokens are appended below.
-    raw_text_no_headers = raw_text
-    if isinstance(req_headers, Mapping) and req_headers:
-        header_tokens: list[str] = []
-        lower_headers = {str(k).lower(): v for k, v in req_headers.items()}
-        for hk in ("cookie", "user-agent", "referer"):
-            val = lower_headers.get(hk)
-            if val:
-                header_tokens.append(f"{hk}:{_to_utf8_text(val)}")
-        if header_tokens:
-            raw_text = " ".join([raw_text, *header_tokens]).strip()
+    # Ponytail fix4 #18: headers are NEVER part of the 27-D vector (see
+    # docstring). `req_headers` is deliberately not read here — not even for
+    # f27 — so all 27 features are computed on the no-header text, exactly
+    # as training does. The `headers` argument is accepted for signature
+    # compatibility only (older callers/tests may still pass it).
+    _ = req_headers
     canonical = canonicalize_payload(raw_text)
-    canonical_no_headers = canonicalize_payload(raw_text_no_headers)
 
     morph = extract_payload_features(canonical)
     kw = extract_keyword_features(canonical)
@@ -807,7 +907,7 @@ def extract_27_from_http(
     nat_ratio = calc_natural_text_ratio(canonical)
     safe_ratio = calc_safe_structured_ratio(canonical)
     proto_score = calc_protocol_complexity_score(canonical)
-    ssrf_matches = calc_ssrf_regex_matches(canonical_no_headers)
+    ssrf_matches = calc_ssrf_regex_matches(canonical)
 
     feat = CanonicalFeatureVectorV2(
         length=morph.length,

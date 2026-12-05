@@ -95,6 +95,21 @@ def _stream_chat_payload(payload_or_generator, is_real_stream=False, chunk_size:
         yield json.dumps({"type": "final", "payload": payload}, ensure_ascii=False).encode("utf-8") + b"\n"
 
 
+def _chunk_opens_action_object(full_text: str) -> bool:
+    """True when the first ``{...}`` object in ``full_text`` parses as JSON
+    with an ``"action"`` key — the same parse the action handling below
+    uses. A bare ``{`` in ordinary prose (or in a non-action JSON object)
+    must NOT stop the stream (ponytail #20)."""
+    match = re.search(r"\{[\s\S]*?\}", full_text, re.DOTALL)
+    if not match:
+        return False
+    try:
+        parsed = json.loads(match.group(0))
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return isinstance(parsed, dict) and "action" in parsed
+
+
 def _stream_chat_payload_with_history(request, stream_gen, user_message, found_books) -> Iterable[bytes]:
     yield json.dumps({"type": "start"}, ensure_ascii=False).encode("utf-8") + b"\n"
     full_text = ""
@@ -103,7 +118,7 @@ def _stream_chat_payload_with_history(request, stream_gen, user_message, found_b
         for chunk in stream_gen:
             full_text += chunk
             if stream_to_user:
-                if "{" in chunk:
+                if "{" in chunk and _chunk_opens_action_object(full_text):
                     parts = chunk.split("{", 1)
                     if parts[0]:
                         yield json.dumps({"type": "delta", "content": parts[0]}, ensure_ascii=False).encode("utf-8") + b"\n"
@@ -207,48 +222,6 @@ def api_chatbot(request) -> JsonResponse:
         return JsonResponse({"error": str(e)}, status=400)
 
 
-def api_chatbot_sync_unused(request) -> JsonResponse:
-    """Legacy synchronous fallback kept out of URL routing."""
-    if request.method != "POST":
-        return JsonResponse({"error": "Only POST allowed"}, status=405)
-    
-    try:
-        data = json.loads(request.body)
-        user_message = data.get("message", "").strip()
-        if not user_message:
-            return JsonResponse({"error": "No message provided"}, status=400)
-            
-        history = _get_chat_history(request)
-        import books.views
-        bot = books.views._build_chatbot(request)
-        
-        # 1. Xử lý phản hồi
-        response = bot.get_response(user_message, history, None)
-        
-        # 2. Cập nhật lịch sử (User)
-        updated = _append_chat_history(
-            request,
-            history,
-            "user",
-            user_message,
-            settings.OLLAMA_CONTEXT_TURNS,
-        )
-        # 3. Cập nhật lịch sử (Assistant)
-        _append_chat_history(
-            request,
-            updated,
-            "assistant",
-            response.get("text", ""),
-            settings.OLLAMA_CONTEXT_TURNS,
-        )
-        if response.get("type") == "books":
-            _set_last_books(request, response.get("books", []))
-            
-        return JsonResponse(response)
-    except Exception as e:
-        return JsonResponse({"error": str(e)}, status=400)
-
-
 def api_chatbot_stream(request) -> HttpResponse:
     """True Streaming API for Bookie Chatbot (NDJSON)."""
     if request.method != "POST":
@@ -302,6 +275,11 @@ def api_chatbot_stream(request) -> HttpResponse:
             prompt = bot.build_prompt(user_message, history, found_books)
         stream_gen = bot._client.stream_generate(prompt)
 
+        # Save the guest session BEFORE returning the streaming response,
+        # mirroring the catalog branch above: otherwise a brand-new guest
+        # never receives a session cookie and the history written by the
+        # generator is orphaned (ponytail #20).
+        request.session.save()
         return StreamingHttpResponse(
             _stream_chat_payload_with_history(request, stream_gen, user_message, found_books),
             content_type="application/x-ndjson",

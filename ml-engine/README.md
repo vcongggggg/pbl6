@@ -1,6 +1,6 @@
 # ML Engine Component (Phòng Thủ WAF)
 
-Thư mục `ml-engine/` cung cấp pipeline trích xuất đặc trưng hợp nhất 26 chiều (Zero Training-Serving Skew), script huấn luyện, đánh giá và health sidecar cho hệ thống phòng thủ Machine Learning của WAF Gateway.
+Thư mục `ml-engine/` cung cấp pipeline trích xuất đặc trưng hợp nhất 27 chiều (Zero Training-Serving Skew), script huấn luyện, đánh giá và health sidecar cho hệ thống phòng thủ Machine Learning của WAF Gateway.
 
 ## Cấu trúc thư mục
 ```text
@@ -12,14 +12,14 @@ ml-engine/
 │   ├── payload.py              # Đặc trưng hình thái & entropy payload
 │   ├── keywords.py             # Tần suất từ khóa tấn công đa họ
 │   ├── http_context.py         # Ngữ cảnh HTTP và hành vi
-│   └── extractor.py            # Unified 26-D Feature Extractor (Training & Serving)
+│   └── extractor.py            # Unified 27-D Feature Extractor (Training & Serving)
 ├── models/
 │   ├── train_defense_v2.py     # Huấn luyện XGBoost (UBJSON) & Isolation Forest (NPZ)
 │   ├── evaluate.py             # Đánh giá chỉ số & ma trận nhầm lẫn
 │   └── evaluate_anomaly.py     # Hiệu chuẩn ngưỡng phân vị Isolation Forest
 ├── notebooks/                  # Notebooks thực nghiệm huấn luyện & đánh giá
 ├── tests/                      # Unit test suite cho ml-engine (`pytest ml-engine/tests/`)
-├── health_server.py            # Sidecar `/health` (127.0.0.1:8001, kiểm tra SHA-256 + 26-D smoke)
+├── health_server.py            # Sidecar `/health` (127.0.0.1:8001, kiểm tra SHA-256 + 27-D smoke)
 ├── Dockerfile
 └── requirements.txt            # Core runtime (`numpy`, `xgboost`) + training/eval deps
 ```

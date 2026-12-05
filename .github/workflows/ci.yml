@@ -34,6 +34,18 @@ jobs:
         run: |
           docker compose config -q
 
+      - name: Build Docker Images (ml-engine, gateway, vulnerable-api)
+        # Ponytail fix4 #23: CI previously only ran `docker compose config
+        # -q`, so a broken image build (e.g. the #19/#4 Dockerfile vs
+        # .dockerignore mismatch) shipped uncaught. Build the images for
+        # real; the dashboard image is covered by the frontend job's
+        # `npm run build` plus its own Dockerfile COPY of the built app.
+        run: |
+          docker build -t pbl6-ml-engine ./ml-engine
+          docker build -t pbl6-gateway ./gateway
+          docker build -t pbl6-vulnerable-api ./vulnerable-api
+          docker build -t pbl6-dashboard ./dashboard
+
       - name: Run Ruff Linter (Full Codebase)
         run: |
           ruff check gateway/ ml-engine/ attack-lab/ tests/ scripts/

@@ -228,6 +228,15 @@ class DQNEvasionAdvisor:
                     if act_id in available_action_ids:
                         masked_q[idx] = q_vals[idx]
 
+                if not any(act_id in available_action_ids for act_id in self.action_ids):
+                    # Fix4 #28: no overlap between the model's actions and
+                    # the offered set — argmax over all -1e9 would return an
+                    # action OUTSIDE the offered set. Fall back to an action
+                    # inside the offered set instead; never return one
+                    # outside it.
+                    avail = list(available_action_ids)
+                    return avail[0] if avail else None
+
                 best_idx = int(np.argmax(masked_q))
                 return self.action_ids[best_idx]
         except Exception as exc:
@@ -410,9 +419,10 @@ def filter_test_cases(campaign: str, test_cases: list[dict[str, Any]] | None = N
 def _request_parts_for_payload(
     case: dict[str, Any],
     payload: str,
+    technique: str | None = None,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, str | None, dict[str, str] | None]:
     """Delegates HTTP payload packing to shared agent.tools.build_request_parts (A-28)."""
-    _, target_path, params, json_data, form_data, files, content, headers = build_request_parts(case, payload)
+    _, target_path, params, json_data, form_data, files, content, headers = build_request_parts(case, payload, technique=technique)
     return target_path, params, json_data, form_data, files, content, headers
 
 
@@ -527,7 +537,7 @@ def execute_endpoint_test(
     effective_rounds = 1 if mode == "replay" else max_rounds
 
     for attempt in range(1, effective_rounds + 1):
-        target_path, params, json_data, form_data, files, content, req_headers = _request_parts_for_payload(case, current_payload)
+        target_path, params, json_data, form_data, files, content, req_headers = _request_parts_for_payload(case, current_payload, technique=current_technique)
 
         try:
             dispatch_res = dispatcher.dispatch(
@@ -618,12 +628,20 @@ def execute_endpoint_test(
         if dispatch_res.status_code == 0:
             break
 
+        # Ponytail #17(d): a dead endpoint/method (404/405) will never answer
+        # differently — stop instead of burning all remaining rounds on it.
+        if dispatch_res.status_code in (404, 405):
+            break
+
         if dispatch_res.is_blocked:
             consecutive_blocks += 1
         else:
             consecutive_blocks = 0
 
-        if dispatch_res.is_blocked and attempt < effective_rounds:
+        # Ponytail #17(d): mutate (retry with a mutated payload) not only
+        # when blocked, but also on 400/422 — a malformed-payload rejection
+        # is exactly what a mutation may fix.
+        if (dispatch_res.is_blocked or dispatch_res.status_code in (400, 422)) and attempt < effective_rounds:
             selected_tech: str | None = None
             chain = (
                 suggest_chain(family, chain_length)
@@ -1018,6 +1036,7 @@ def run_campaign(
     logic: bool = False,
     logic_tests: tuple[str, ...] | str = ("jwt", "csrf", "race", "price", "mass_assignment"),
     logic_token: str | None = None,
+    logic_csrf_token: str | None = None,
     logic_concurrency: int = 10,
     auth: AuthSession | None = None,
     auth_login: str | None = None,
@@ -1045,6 +1064,10 @@ def run_campaign(
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
     output = kwargs.get("output_path", output)
+    if blind and blind_delay < 1.0:
+        # Ponytail #17(e): same floor as the --blind-delay argparse type —
+        # programmatic callers must not bypass it.
+        raise ValueError("--blind-delay must be >= 1.0 (BlindVerifier margin is 0.5 s).")
     canonical_live_report = (_RUNNER_DIR / "artifacts" / "campaign_report.json").resolve()
     in_pytest_or_dry = bool(dry_run or os.environ.get("PYTEST_CURRENT_TEST"))
 
@@ -1375,6 +1398,7 @@ def run_campaign(
                         tests=wanted_tests,
                         token=logic_token,
                         concurrency=logic_concurrency,
+                        csrf_token=logic_csrf_token,
                     )
                 )
             except Exception as exc:
@@ -1599,6 +1623,24 @@ def display_terminal_report(report: dict[str, Any], output_file: str) -> None:
 # 6. CLI Argument Parser & Entrypoint
 # =============================================================================
 
+
+def _blind_delay_arg(value: str) -> float:
+    """argparse type for --blind-delay: reject delays below 1.0 s.
+
+    Ponytail #17(e): BlindVerifier uses margin_s=0.5, so a delay < 1.0 s
+    leaves a threshold (delay - 0.5) s that ordinary network jitter can
+    satisfy — a sub-second delay would confirm "blind" exploits that never
+    happened.
+    """
+    try:
+        delay = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--blind-delay must be a number, got {value!r}.") from None
+    if delay < 1.0:
+        raise argparse.ArgumentTypeError("--blind-delay must be >= 1.0 (BlindVerifier margin is 0.5 s).")
+    return delay
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python attack-lab/runner.py",
@@ -1692,9 +1734,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--blind-delay",
-        type=float,
+        type=_blind_delay_arg,
         default=2.0,
-        help="Độ trễ (giây) yêu cầu trong payload time-based blind.",
+        help="Độ trễ (giây) yêu cầu trong payload time-based blind (tối thiểu 1.0).",
     )
     parser.add_argument(
         "--oob",
@@ -1739,6 +1781,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--logic-token",
         default=None,
         help="JWT hợp lệ (nếu có) để đối chiếu các biến thể giả mạo.",
+    )
+    parser.add_argument(
+        "--logic-csrf-token",
+        default=None,
+        help="CSRF token hợp lệ (nếu có) để xác nhận dương tính endpoint đã kiểm tra CSRF.",
     )
     parser.add_argument(
         "--logic-concurrency",
@@ -1904,6 +1951,7 @@ def main(args: list[str] | None = None) -> int:
             logic=parsed.logic,
             logic_tests=parsed.logic_tests,
             logic_token=parsed.logic_token,
+            logic_csrf_token=parsed.logic_csrf_token,
             logic_concurrency=parsed.logic_concurrency,
             auth_login=parsed.auth_login,
             auth_user=parsed.auth_user,

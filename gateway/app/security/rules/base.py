@@ -32,6 +32,12 @@ def clean_evidence(evidence_raw: str, max_chars: int = 160) -> str:
 class BaseRule(abc.ABC):
     """Abstract base class for all deterministic signature detection rules."""
 
+    # True when evaluate()'s outcome depends on location_key (not just on
+    # input_text + location). The engine's per-pass scan memo may only reuse a
+    # result across different location_keys for rules where this is False;
+    # sensitive rules get location_key folded into the cache key.
+    location_key_sensitive: bool = False
+
     def __init__(
         self,
         rule_id: str,

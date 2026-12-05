@@ -60,6 +60,24 @@ def test_wave7b_logic_suite_jwt_only_does_not_crash() -> None:
 # while a target app's own Bearer token still forwards + replays.
 # ---------------------------------------------------------------------------
 
+class _FakeProxyStreamResponse:
+    """Async-CM wrapper around an httpx.Response for client.stream()."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+        self.status_code = response.status_code
+        self.headers = response.headers
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def aiter_bytes(self):
+        yield self._response.content
+
+
 class _FakeProxyAsyncClient:
     """Stand-in upstream: records forwarded headers, always answers 200."""
 
@@ -77,6 +95,10 @@ class _FakeProxyAsyncClient:
     async def request(self, method, url, **kwargs):
         type(self).sent.append({"method": method, "url": url, "headers": dict(kwargs.get("headers") or {})})
         return httpx.Response(200, text="ok", headers={"content-type": "text/plain"})
+
+    def stream(self, method, url, **kwargs):
+        type(self).sent.append({"method": method, "url": url, "headers": dict(kwargs.get("headers") or {})})
+        return _FakeProxyStreamResponse(httpx.Response(200, text="ok", headers={"content-type": "text/plain"}))
 
 
 @pytest.fixture

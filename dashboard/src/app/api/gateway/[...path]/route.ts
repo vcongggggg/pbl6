@@ -151,11 +151,35 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
       if (Number.isFinite(contentLength) && contentLength > maxPostBodyBytes) {
         return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
       }
-      const rawText = await request.text();
-      if (new TextEncoder().encode(rawText).length > maxPostBodyBytes) {
-        return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
+      if (request.body) {
+        const reader = request.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxPostBodyBytes) {
+            await reader.cancel().catch(() => {});
+            return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
+          }
+          chunks.push(value);
+        }
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        body = new TextDecoder().decode(merged);
+      } else {
+        const rawText = await request.text();
+        if (new TextEncoder().encode(rawText).length > maxPostBodyBytes) {
+          return NextResponse.json({ error: "Payload Too Large." }, { status: 413 });
+        }
+        body = rawText;
       }
-      body = rawText;
     }
 
     const upstreamRes = await fetch(targetUrl, {

@@ -20,6 +20,7 @@ import logging
 import os
 import random
 import secrets
+import statistics
 import sys
 import threading
 import time
@@ -56,6 +57,7 @@ from agent.tools import (  # noqa: E402
     AuthSession,
     build_request_parts,
     confirm_exploitation,
+    is_gateway_block_response,
     needs_exploitation_confirmation,
     pick_user_agent,
     probe_websocket,
@@ -312,9 +314,13 @@ def classify_blackbox_verdict(
     if status_code == 0:
         return "NETWORK_ERROR"
     if status_code == 403:
-        return "BLOCKED"
+        # Fix4 #14: only the gateway's own block body counts as BLOCKED —
+        # a 403 from the target app itself is its own decision.
+        return "BLOCKED" if is_gateway_block_response(status_code, body_text) else "FORBIDDEN"
     if status_code == 429:
-        return "RATE_LIMITED"
+        # Fix4 #14: same pattern — an unmarked 429 is the target's own
+        # throttle, not the gateway's rate limit.
+        return "RATE_LIMITED" if is_gateway_block_response(status_code, body_text) else "THROTTLED"
     if status_code in (400, 422):
         return "REJECTED"
     if status_code in (404, 405):
@@ -344,7 +350,7 @@ def classify_blackbox_verdict(
                 bypass_keywords and any(str(kw).lower() in body_low for kw in bypass_keywords if kw)
             )
             significant_growth = len(body_text or "") - base_len > max(120, int(base_len * 0.5))
-            if matched_new_kw or new_keys or base_status >= 400 or (significant_growth and matched_any_kw):
+            if matched_new_kw or new_keys or base_status == 403 or (significant_growth and matched_any_kw):
                 return "EXPLOITED"
             return "PASSED_WAF"
         if bypass_keywords and any(str(kw).lower() in body_low for kw in bypass_keywords if kw):
@@ -357,9 +363,10 @@ def _build_http_request_parts(
     base_url: str,
     case: dict[str, Any],
     payload_value: str,
+    technique: str | None = None,
 ) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, str | None, dict[str, str] | None]:
     """Build HTTP request components via the shared ``agent.tools.build_request_parts`` helper."""
-    return build_request_parts(case, payload_value, base_url=base_url)
+    return build_request_parts(case, payload_value, base_url=base_url, technique=technique)
 
 
 def _synthesize_cases(target_url: str, spec_url: str | None, campaign: str, payload_variants: int = 1, crawl: bool = False, auth: AuthSession | None = None, login_cookies: Any = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -570,12 +577,59 @@ async def capture_list(request: Request) -> dict[str, Any]:
     }
 
 
+_PROXY_AUTH_LOCK = threading.Lock()
+_PROXY_AUTH_CODES: dict[str, float] = {}
+_PROXY_SESSION_TOKENS: dict[str, float] = {}
+_PROXY_AUTH_TTL_S = 3600.0
+
+
+def _prune_proxy_auth_locked(now: float) -> None:
+    for code in [c for c, ts in _PROXY_AUTH_CODES.items() if now - ts > 120.0]:
+        _PROXY_AUTH_CODES.pop(code, None)
+    for tok in [t for t, ts in _PROXY_SESSION_TOKENS.items() if now - ts > _PROXY_AUTH_TTL_S]:
+        _PROXY_SESSION_TOKENS.pop(tok, None)
+
+
+def _mint_proxy_auth_code() -> str:
+    code = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    with _PROXY_AUTH_LOCK:
+        _prune_proxy_auth_locked(now)
+        _PROXY_AUTH_CODES[code] = now
+    return code
+
+
+def _exchange_proxy_auth_code(code: str) -> str | None:
+    now = time.monotonic()
+    with _PROXY_AUTH_LOCK:
+        _prune_proxy_auth_locked(now)
+        if code not in _PROXY_AUTH_CODES:
+            return None
+        _PROXY_AUTH_CODES.pop(code, None)
+        tok = secrets.token_urlsafe(24)
+        _PROXY_SESSION_TOKENS[tok] = now
+    return tok
+
+
+def _has_valid_proxy_cookie(request: Request) -> bool:
+    tok = (request.cookies.get("pbl6_red_proxy_auth") or "").strip()
+    if not tok:
+        return False
+    now = time.monotonic()
+    with _PROXY_AUTH_LOCK:
+        _prune_proxy_auth_locked(now)
+        return any(hmac.compare_digest(tok, k) for k in _PROXY_SESSION_TOKENS)
+
+
 @app.post("/api/capture/target")
 async def capture_set_target(req: CaptureTargetRequest, request: Request) -> dict[str, str]:
     _check_red_api_access(request)
     global _CAPTURE_TARGET
     _CAPTURE_TARGET = validate_http_url(req.target_url)
-    return {"target_url": _CAPTURE_TARGET}
+    res: dict[str, str] = {"target_url": _CAPTURE_TARGET}
+    if (os.getenv("RED_API_KEY", "") or "").strip():
+        res["proxy_auth_code"] = _mint_proxy_auth_code()
+    return res
 
 
 @app.post("/api/capture/clear")
@@ -595,9 +649,18 @@ async def capture_import_har(request: Request) -> dict[str, Any]:
         content_len = 0
     if content_len > max_har_bytes:
         raise HTTPException(status_code=413, detail="HAR payload exceeds 5 MB limit.")
-    raw = await request.body()
-    if len(raw) > max_har_bytes:
-        raise HTTPException(status_code=413, detail="HAR payload exceeds 5 MB limit.")
+    # Fix4 #10: streaming read with a running total (same pattern as the
+    # capture proxy in web_ui_capture.py) — reject the moment the total
+    # passes 5 MB. Reading the whole body first lets a chunked upload with
+    # no Content-Length buffer unboundedly before the check runs.
+    body_chunks: list[bytes] = []
+    body_len = 0
+    async for chunk in request.stream():
+        body_chunks.append(chunk)
+        body_len += len(chunk)
+        if body_len > max_har_bytes:
+            raise HTTPException(status_code=413, detail="HAR payload exceeds 5 MB limit.")
+    raw = b"".join(body_chunks)
     try:
         payload = json.loads(raw)
     except Exception as exc:
@@ -613,11 +676,29 @@ async def capture_import_har(request: Request) -> dict[str, Any]:
     return {"imported": imported, "count": len(items), "items": items}
 
 
+def _check_capture_proxy_access(request: Request) -> None:
+    if _has_valid_proxy_cookie(request):
+        bind_host = (os.getenv("RED_WEB_HOST", RED_HOST) or "").strip().lower()
+        configured_key = (os.getenv("RED_API_KEY", "") or "").strip()
+        if bind_host not in _LOOPBACK_HOSTS and not configured_key:
+            raise HTTPException(
+                status_code=500,
+                detail="RED_API_KEY must be set when binding attack-lab console to a non-loopback host.",
+            )
+        return
+    _check_red_api_access(request, check_csrf=False)
+
+
 capture_app = create_capture_app(
     capture_store=_CAPTURE_STORE,
     get_target=lambda: _CAPTURE_TARGET,
-    auth_check=lambda req: _check_red_api_access(req, check_csrf=False),
+    auth_check=_check_capture_proxy_access,
+    # Ponytail #10: CSRF check ONLY for the capture app's own control routes
+    # (/__capture__/*) — never for proxied browser traffic, whose foreign
+    # Origin/Referer would otherwise 403 legitimate captures.
+    csrf_check=lambda req: _check_red_api_access(req, check_csrf=True),
     httpx_client_factory=lambda **kw: httpx.AsyncClient(**kw),
+    proxy_code_exchanger=_exchange_proxy_auth_code,
 )
 
 
@@ -663,8 +744,38 @@ async def create_attack_stream_token(req: AttackTokenRequest, request: Request) 
     return {"stream_token": token, "expires_in": int(_STREAM_TOKEN_TTL_S)}
 
 
-def _order_cases_with_planner(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order cases deterministically: recon/GET probes first, authenticated/state-mutating steps later."""
+# Fix4 #13: only idempotent methods may be retried — resending a POST that
+# returned 500/429 after the target already committed duplicates a
+# create/order. status_code None = transport error (no response received).
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _should_retry_request(
+    method: str,
+    status_code: int | None,
+    attempt: int,
+    max_retries: int,
+    *,
+    allow_retry: bool = True,
+) -> bool:
+    """Decide whether one more attempt of a console probe request is safe."""
+    if not allow_retry or attempt >= max_retries:
+        return False
+    if str(method or "").upper() not in _IDEMPOTENT_METHODS:
+        return False
+    return status_code is None or status_code in _RETRYABLE_STATUSES
+
+
+def _order_cases_deterministically(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order cases deterministically: recon/GET probes first, authenticated/state-mutating steps later.
+
+    Fix4 #31 (rename): the old name ``_order_cases_with_planner`` was
+    misleading — this never used AttackPlanner. The planner
+    (``agent/planner.py``) plans over an offline AttackGraph built from a
+    ReconReport, not over a synthesized case list, so wiring it here would
+    need graph construction from cases; the honest fix is the rename.
+    """
     def _rank(case: dict[str, Any]) -> tuple[int, int]:
         has_auth = 1 if case.get("replay_headers") else 0
         method = str(case.get("method") or "GET").upper()
@@ -758,7 +869,7 @@ async def attack_stream(
                 recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
         else:
             recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
-        selected_cases = _order_cases_with_planner(cases)[:max_cases]
+        selected_cases = _order_cases_deterministically(cases)[:max_cases]
 
         yield _sse_frame(
             "start",
@@ -818,10 +929,14 @@ async def attack_stream(
                 return headers
 
             async def _request_with_auth_retry(
-                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None, content: Any = None, content_headers: dict[str, str] | None = None
+                method: str, url: str, params: Any, json_data: Any, form_data: Any, headers: dict[str, str], files: Any = None, content: Any = None, content_headers: dict[str, str] | None = None, allow_retry: bool = True
             ) -> httpx.Response:
                 # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ,
-                # mặc định 1 lần — param ?retries= trên stream).
+                # mặc định 1 lần — param ?retries= trên stream). Fix4 #13:
+                # chỉ retry method idempotent (GET/HEAD/OPTIONS) — POST
+                # trả 500/429 có thể đã commit phía target nên gửi lại sẽ
+                # nhân đôi create/order; blind baseline/delay probe truyền
+                # allow_retry=False để backoff 0.5s không làm lệch đo trễ.
                 # content_headers (vd Content-Type: application/xml của case
                 # request_type xml) gộp vào headers trước mỗi lần gửi.
                 def _merged(h: dict[str, str]) -> dict[str, str]:
@@ -837,11 +952,11 @@ async def attack_stream(
                         )
                     except Exception as exc:
                         last_exc = exc
-                        if attempt < retries:
+                        if _should_retry_request(method, None, attempt, retries, allow_retry=allow_retry):
                             await asyncio.sleep(min(5.0, 0.5 * (2 ** attempt)))
                             continue
                         raise
-                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                    if _should_retry_request(method, resp.status_code, attempt, retries, allow_retry=allow_retry):
                         await asyncio.sleep(min(5.0, 0.5 * (2 ** attempt)))
                         continue
                     # 401 → token hết hạn: login lại 1 lần rồi gửi lại đúng request.
@@ -1026,7 +1141,7 @@ async def attack_stream(
                         jitter = random.uniform(0, jitter_ms) if jitter_ms > 0 else 0.0
                         await asyncio.sleep((delay_ms + jitter) / 1000.0)
 
-                    method, req_url, params, json_data, form_data, files_data, req_content, req_theaders = _build_http_request_parts(target, case, current_payload)
+                    method, req_url, params, json_data, form_data, files_data, req_content, req_theaders = _build_http_request_parts(target, case, current_payload, technique=current_tech)
                     t0 = time.perf_counter()
                     status_code = 0
                     body_text = ""
@@ -1131,11 +1246,14 @@ async def attack_stream(
                             b_m, b_u, b_p, b_j, b_f, b_files, b_content, b_theaders = _build_http_request_parts(target, case, benign_payload)
                             tb0 = time.perf_counter()
                             await _request_with_auth_retry(
-                                b_m, b_u, b_p, b_j, b_f, _build_case_headers(), b_files, b_content, b_theaders
+                                b_m, b_u, b_p, b_j, b_f, _build_case_headers(), b_files, b_content, b_theaders, allow_retry=False
                             )
                             baseline_samples.append((time.perf_counter() - tb0) * 1000.0)
-                        baseline_samples.sort()
-                        baseline_ms = baseline_samples[len(baseline_samples) // 2]
+                        # Fix4 #21: true median — the old
+                        # baseline_samples[len//2] on 2 sorted samples took
+                        # the max (index 1), biasing blind confirmations
+                        # toward false negatives.
+                        baseline_ms = statistics.median(baseline_samples)
                         delay_s = 2.0
                         blind_attempts: list[dict[str, Any]] = []
                         blind_confirmed = False
@@ -1144,7 +1262,7 @@ async def attack_stream(
                             p_m, p_u, p_p, p_j, p_f, p_files, p_content, p_theaders = _build_http_request_parts(target, case, probe_payload)
                             tp0 = time.perf_counter()
                             await _request_with_auth_retry(
-                                p_m, p_u, p_p, p_j, p_f, _build_case_headers(), p_files, p_content, p_theaders
+                                p_m, p_u, p_p, p_j, p_f, _build_case_headers(), p_files, p_content, p_theaders, allow_retry=False
                             )
                             probe_ms = (time.perf_counter() - tp0) * 1000.0
                             verdict_b = time_based_verdict(baseline_ms, probe_ms, delay_s)
@@ -1321,6 +1439,10 @@ class LogicRunRequest(BaseModel):
     method: str = Field(default="GET", max_length=16)
     tests: list[str] = Field(default_factory=lambda: ["jwt", "csrf", "race", "price", "mass_assignment"])
     token: str | None = Field(default=None, max_length=4096)
+    # Fix4 #20: CSRF token hợp lệ (lấy từ cookie/session của target) để
+    # test_csrf xác nhận dương tính "protected" — không có nó, mọi verdict
+    # "protected" của console chỉ là loại trừ. Để trống = hành vi cũ.
+    csrf_token: str | None = Field(default=None, max_length=4096)
     concurrency: int = Field(default=10, ge=1, le=50)
     json_data: dict[str, Any] | None = Field(default=None)
     # Tiền tố proxy của WAF Gateway (mặc định "/api/proxy"): logic probe phải
@@ -1339,6 +1461,7 @@ async def run_logic(req: LogicRunRequest, request: Request) -> dict[str, Any]:
         tests=tuple(req.tests),
         token=req.token,
         concurrency=req.concurrency,
+        csrf_token=req.csrf_token,
     )
     return report
 

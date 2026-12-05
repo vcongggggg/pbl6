@@ -3,7 +3,11 @@
 Conforms to:
 - Task: pbl6-blueteam-v2-sprint2-ml-v2
 - SCI-PBL6-001: Zero data leakage between Train/Val/Test and CSIC 2010 / Benchmark 1000 Diverse.
-- Canonical Hashing: Uses canonicalize_payload() + canonicalize_http_request().
+- Canonical Hashing: Uses canonicalize_http_request() (single canonicalization,
+  matching serving — see compute_sample_hash).
+- Curated dataset source: repo-relative by default
+  (data/external/pbl6-datasets/curated_deduped_dataset.csv), overridable
+  via PBL6_CURATED_DATASET_CSV (fix4 #22; was a hardcoded Windows path).
 - 6 Standard Classes: BENIGN (0), SQL_INJECTION (1), XSS (2), PATH_TRAVERSAL (3), COMMAND_INJECTION (4), SSRF (5).
   SSRF is a real 6th class (Finding #1, main @ 9f0cacb): it was previously
   folded into BENIGN, poisoning the training data.
@@ -14,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,10 +33,7 @@ ML_ENGINE_DIR = REPO_ROOT / "ml-engine"
 if str(ML_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ML_ENGINE_DIR))
 
-from features.canonicalizer import (  # noqa: E402
-    canonicalize_http_request,
-    canonicalize_payload,
-)
+from features.canonicalizer import canonicalize_http_request  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,14 +67,25 @@ CANONICAL_CLASS_MAP = {
     "5": "SSRF",
 }
 
+# Fix5 #10: canonical alphabetical CLASS_TO_INT order matching
+# ml-engine/models/train_defense_v2.py and xgb_v2_metadata.json.
 LABEL_TO_INT = {
     "BENIGN": 0,
-    "SQL_INJECTION": 1,
-    "XSS": 2,
-    "PATH_TRAVERSAL": 3,
-    "COMMAND_INJECTION": 4,
+    "COMMAND_INJECTION": 1,
+    "PATH_TRAVERSAL": 2,
+    "SQL_INJECTION": 3,
+    "XSS": 4,
     "SSRF": 5,
 }
+
+# Fix5 #6: multi-protocol anomaly attack types curated by curate_and_deduplicate_dataset.py
+# that do not belong to the 6-class defense_v2 taxonomy — drop explicitly instead
+# of letting numeric label fallback turn them into SSRF (label 5).
+DROPPED_PROTOCOL_ATTACK_TYPES = frozenset({
+    "XXE_INJECTION",
+    "GRAPHQL_RECURSION_DOS",
+    "GRAPHQL_INTROSPECTION_PROBE",
+})
 
 
 def compute_sample_hash(
@@ -95,9 +108,14 @@ def compute_sample_hash(
         body=body_str,
         headers=None,
     )
-    canon_text = canonicalize_payload(req_text)
-    h = hashlib.sha256(canon_text.encode("utf-8", errors="replace")).hexdigest()
-    return canon_text, h
+    # Ponytail fix4 #12: hash the single-canonicalized request directly.
+    # canonicalize_http_request already applies canonicalize_payload (up to
+    # 3 decode rounds, matching serving); a second canonicalize_payload call
+    # decoded up to 6 rounds, so distinct serving inputs (e.g. 4x-encoded
+    # vs 1x-encoded payloads) collapsed into one dedup hash and one variant
+    # was silently dropped.
+    h = hashlib.sha256(req_text.encode("utf-8", errors="replace")).hexdigest()
+    return req_text, h
 
 
 def load_benchmark_hashes(repo_root: Path) -> tuple[set[str], set[str]]:
@@ -130,7 +148,15 @@ def main() -> None:
     forbidden_hashes = csic_hashes | bench_hashes
     logger.info(f"Total forbidden benchmark hashes: {len(forbidden_hashes)}")
 
-    curated_csv = Path(r"C:\Mod\muse-data-exchange\pbl6-datasets\curated_deduped_dataset.csv")
+    # Ponytail fix4 #22: portable default (was a hardcoded Windows path
+    # C:\Mod\muse-data-exchange\... that silently dropped this source on
+    # non-Windows rebuilds). Override with PBL6_CURATED_DATASET_CSV.
+    curated_csv = Path(
+        os.environ.get(
+            "PBL6_CURATED_DATASET_CSV",
+            REPO_ROOT / "data" / "external" / "pbl6-datasets" / "curated_deduped_dataset.csv",
+        )
+    )
     hf_dir = REPO_ROOT / "data" / "external" / "hf_http_attacks"
     defense_dir = REPO_ROOT / "data" / "processed" / "defense"
 
@@ -172,7 +198,12 @@ def main() -> None:
                 path_val = "/api/v1/resource"
 
             raw_attack = str(row.get("attack_type", "")).strip().upper()
-            if not raw_attack or raw_attack not in CANONICAL_CLASS_MAP:
+            if raw_attack in CANONICAL_CLASS_MAP:
+                mapped_class = CANONICAL_CLASS_MAP[raw_attack]
+            elif raw_attack in DROPPED_PROTOCOL_ATTACK_TYPES:
+                dropped_unmapped += 1
+                continue
+            elif not raw_attack:
                 raw_label = str(row.get("label", "")).strip()
                 if raw_label in CANONICAL_CLASS_MAP:
                     mapped_class = CANONICAL_CLASS_MAP[raw_label]
@@ -180,7 +211,9 @@ def main() -> None:
                     dropped_unmapped += 1
                     continue
             else:
-                mapped_class = CANONICAL_CLASS_MAP[raw_attack]
+                # Fix5 #6: non-empty unknown attack_type must never fall through to numeric label
+                dropped_unmapped += 1
+                continue
 
             if class_counts[mapped_class] >= target_caps[mapped_class]:
                 dropped_cap += 1
@@ -252,6 +285,15 @@ def main() -> None:
 
     df_all = pd.DataFrame(collected_rows)
     logger.info(f"Total collected candidate samples: {len(df_all)}")
+    if df_all.empty or "attack_type" not in df_all.columns:
+        raise ValueError("Dataset build aborted: no valid training rows were collected (missing or empty inputs).")
+    class_vc = df_all["attack_type"].value_counts()
+    too_small = class_vc[class_vc < 4]
+    if not too_small.empty:
+        raise ValueError(
+            "Dataset build aborted: insufficient samples per class for stratified 70/15/15 split: "
+            + ", ".join(f"{cls}={cnt}" for cls, cnt in too_small.items())
+        )
     for cls_name, cnt in class_counts.items():
         logger.info(f"  - {cls_name}: {cnt} samples")
 

@@ -85,6 +85,24 @@ def _auto_invalidate_waf_mode_cache(_mapper: Any, _connection: Any, target: Any)
         invalidate_waf_mode_cache()
 
 
+def _get_cached_waf_mode(bind: Any, settings: Settings) -> str | None:
+    """Returns the cached WAF mode without I/O, or None on a cache miss/expiry.
+
+    The cache-hit path is a dict lookup under _WAF_MODE_LOCK with no I/O, so
+    it is safe to run inline on the asyncio event loop; only a miss needs the
+    thread offload in _resolve_active_waf_mode (which opens SQLite).
+    """
+    cache_key = id(bind)
+    now = time.monotonic()
+    with _WAF_MODE_LOCK:
+        cached = _WAF_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            cached_val, cached_at = cached
+            if (now - cached_at) < _WAF_MODE_CACHE_TTL:
+                return cached_val if cached_val is not None else settings.waf_mode
+    return None
+
+
 def _resolve_active_waf_mode(bind: Any, settings: Settings) -> str:
     """Returns active runtime WAF mode from RAM TTL cache, opening SQLite ONLY on cache miss."""
     cache_key = id(bind)
@@ -647,8 +665,11 @@ async def proxy_endpoint(
     query_str = str(request.url.query) if request.url.query else None
     path_norm = f"/{path}" if not path.startswith("/") else path
 
-    # 2. Check active runtime WAF Mode via RAM TTL cache off event loop (PERF-PBL6-001)
-    active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
+    # 2. Resolve active runtime WAF Mode from the RAM TTL cache inline; only
+    # a cache miss pays a thread hop (which opens SQLite). See _get_cached_waf_mode.
+    active_waf_mode = _get_cached_waf_mode(db_bind, settings)
+    if active_waf_mode is None:
+        active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
 
     # A-39: WAF_MODE=OFF bypasses AI/Rule/Schema/BOLA/DLP/RateLimit inspection & SecurityEvent logging.
     if active_waf_mode == "OFF":
@@ -792,7 +813,7 @@ async def proxy_endpoint(
                     "Retry-After": str(rate_limit_result.retry_after),
                     "X-RateLimit-Limit": str(rate_limit_result.limit),
                     "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Reset": str(rate_limit_result.retry_after),
+                    "X-RateLimit-Reset": str(int(time.time()) + int(rate_limit_result.retry_after)),
                     "X-Request-ID": request_id,
                 }
                 if getattr(settings, "expose_debug_headers", False):
@@ -945,13 +966,16 @@ async def proxy_endpoint(
         )
 
     if rule_failed:
+        # Fail-CLOSED (SEC-PBL6-003): a rule-engine exception must never leave
+        # the request on the ALLOW path. Force the weighted score to at least
+        # the block threshold so the policy decision below is BLOCK, and make
+        # sure a SecurityEvent is recorded (see record_security_event below).
+        fail_closed_floor = float(settings.risk_block_threshold)
         logger.warning(
-            f"Rule engine inspection failed for request [{request_id}]. Applying fail-closed risk penalty: +25.0"
+            f"Rule engine inspection failed for request [{request_id}]. Applying fail-closed override: "
+            f"forcing risk score to >= {fail_closed_floor} (was {risk_breakdown.weighted_score})"
         )
-        risk_breakdown.weighted_score = min(
-            100.0,
-            round(risk_breakdown.weighted_score + 25.0, 2),
-        )
+        risk_breakdown.weighted_score = max(risk_breakdown.weighted_score, fail_closed_floor)
 
     has_penalty_violations = any(v.is_penalty for v in schema_violations)
     if settings.schema_validation_enabled and has_penalty_violations:
@@ -989,6 +1013,7 @@ async def proxy_endpoint(
     record_security_event = (
         (detection_result and (detection_result.is_attack or decision.action != PolicyAction.ALLOW))
         or bool(settings.schema_validation_enabled and has_penalty_violations)
+        or rule_failed
     )
     if record_security_event:
         action_label = (
@@ -1002,7 +1027,9 @@ async def proxy_endpoint(
         )
         override_type = None
         if not detection_result or not detection_result.is_attack:
-            if protocol_attack_label is not None:
+            if rule_failed:
+                override_type = "RULE_ENGINE_FAILURE"
+            elif protocol_attack_label is not None:
                 override_type = protocol_attack_label
             elif settings.schema_validation_enabled and has_penalty_violations:
                 override_type = "SCHEMA_VIOLATION"
@@ -1020,6 +1047,13 @@ async def proxy_endpoint(
             "details_extra": {
                 "decision": decision.action.value,
                 "reason": decision.reason,
+                "rule_engine_failed": rule_failed,
+                "rule_engine_failure_reason": (
+                    "Rule engine inspection raised an exception; fail-closed override forced "
+                    "risk score to the block threshold."
+                    if rule_failed
+                    else None
+                ),
                 "api_protocol": api_protocol.value,
                 "protocol_alert": extracted_api.protocol_alert,
                 "is_protocol_anomaly": extracted_api.is_protocol_anomaly,
@@ -1177,7 +1211,7 @@ async def proxy_endpoint(
         if rate_limit_result:
             response.headers["X-RateLimit-Limit"] = str(rate_limit_result.limit)
             response.headers["X-RateLimit-Remaining"] = str(rate_limit_result.remaining)
-            response.headers["X-RateLimit-Reset"] = str(rate_limit_result.retry_after)
+            response.headers["X-RateLimit-Reset"] = str(int(time.time()) + int(rate_limit_result.retry_after))
         _attach_debug_waf_headers(
             response.headers,
             settings=settings,
@@ -1246,7 +1280,9 @@ async def _static_asset_passthrough(request: Request, asset_path: str = "") -> R
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    active_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)
+    active_mode = _get_cached_waf_mode(engine, settings)
+    if active_mode is None:
+        active_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)
     static_rl_monitor = False
     if settings.rate_limit_enabled and active_mode != "OFF":
         client_ip = request.client.host if request.client else "127.0.0.1"

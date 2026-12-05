@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import random
 import sys
 import time
@@ -383,11 +384,12 @@ def parse_csic_benchmark(csv_path: Path, dedup: CanonicalDeduplicator) -> list[H
     return records
 
 
-def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRecord]:
+def generate_multi_protocol_samples(dedup: CanonicalDeduplicator, seed: int = 42) -> list[HttpRecord]:
     """
     Generates high-fidelity real-world GraphQL, SOAP/XML, and JSON-RPC samples.
     Ensures that the WAF ML model learns true Multi-Protocol Web API boundary features.
     """
+    rng = random.Random(seed)
     records: list[HttpRecord] = []
     logger.info("Curating Multi-Protocol Web API profiles (GraphQL, SOAP, JSON-RPC) ...")
 
@@ -409,11 +411,11 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
         records.append(
             HttpRecord(
                 method="POST",
-                path=random.choice(["/graphql", "/api/graphql", "/v1/graphql", "/gql"]),
+                path=rng.choice(["/graphql", "/api/graphql", "/v1/graphql", "/gql"]),
                 query_params="",
                 headers=json.dumps({"Content-Type": "application/json", "Accept": "application/json"}),
                 body=query_body,
-                client_ip=f"10.20.{i % 250}.{random.randint(2, 250)}",
+                client_ip=f"10.20.{i % 250}.{rng.randint(2, 250)}",
                 user_agent="GraphQLClient/1.4",
                 label=LABEL_BENIGN,
                 attack_type="BENIGN",
@@ -435,7 +437,7 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
                 query_params="",
                 headers=json.dumps({"Content-Type": "application/json"}),
                 body=mut_body,
-                client_ip=f"10.20.{i % 250}.{random.randint(2, 250)}",
+                client_ip=f"10.20.{i % 250}.{rng.randint(2, 250)}",
                 user_agent="ApolloClient/3.8",
                 label=LABEL_BENIGN,
                 attack_type="BENIGN",
@@ -472,7 +474,7 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
         records.append(
             HttpRecord(
                 method="POST",
-                path=random.choice(["/graphql", "/api/graphql", "/gql"]),
+                path=rng.choice(["/graphql", "/api/graphql", "/gql"]),
                 query_params="",
                 headers=json.dumps({"Content-Type": "application/json"}),
                 body=body,
@@ -529,7 +531,7 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
                     "SOAPAction": f'"http://tempuri.org/GetRecord_{i}"'
                 }),
                 body=body,
-                client_ip=f"10.50.{i % 250}.{random.randint(2, 250)}",
+                client_ip=f"10.50.{i % 250}.{rng.randint(2, 250)}",
                 user_agent="SOAPClient/2.1",
                 label=LABEL_BENIGN,
                 attack_type="BENIGN",
@@ -556,7 +558,7 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
         records.append(
             HttpRecord(
                 method="POST",
-                path=random.choice(["/ws/UserAuth.asmx", "/soap/v1", "/xmlrpc.php"]),
+                path=rng.choice(["/ws/UserAuth.asmx", "/soap/v1", "/xmlrpc.php"]),
                 query_params="",
                 headers=json.dumps({"Content-Type": "text/xml; charset=utf-8"}),
                 body=body,
@@ -604,11 +606,11 @@ def generate_multi_protocol_samples(dedup: CanonicalDeduplicator) -> list[HttpRe
         records.append(
             HttpRecord(
                 method="POST",
-                path=random.choice(["/rpc", "/api/rpc", "/jsonrpc", "/v1/jsonrpc"]),
+                path=rng.choice(["/rpc", "/api/rpc", "/jsonrpc", "/v1/jsonrpc"]),
                 query_params="",
                 headers=json.dumps({"Content-Type": "application/json"}),
                 body=body,
-                client_ip=f"10.80.{i % 250}.{random.randint(2, 250)}",
+                client_ip=f"10.80.{i % 250}.{rng.randint(2, 250)}",
                 user_agent="JSONRPCClient/2.0",
                 label=LABEL_BENIGN,
                 attack_type="BENIGN",
@@ -760,7 +762,15 @@ def main() -> None:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(r"C:\Mod\muse-data-exchange\pbl6-datasets"),
+        # Ponytail fix4 #22: portable default (was a hardcoded Windows path
+        # C:\Mod\muse-data-exchange\pbl6-datasets that silently dropped this
+        # source on non-Windows rebuilds). Override with PBL6_DATASETS_DIR.
+        default=Path(
+            os.environ.get(
+                "PBL6_DATASETS_DIR",
+                ROOT_DIR / "data" / "external" / "pbl6-datasets",
+            )
+        ),
         help="Path to external dataset folder",
     )
     parser.add_argument(
@@ -772,8 +782,9 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(r"C:\Mod\muse-data-exchange\pbl6-datasets\curated_deduped_dataset.csv"),
-        help="Path to output curated CSV",
+        default=None,
+        help="Path to output curated CSV (default: <data-dir>/curated_deduped_dataset.csv, "
+        "or PBL6_CURATED_DATASET_CSV if set)",
     )
     parser.add_argument(
         "--target-size",
@@ -794,7 +805,19 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Ponytail fix4 #22: --output follows --data-dir (and the
+    # PBL6_CURATED_DATASET_CSV env var wins over both); the old default was
+    # a hardcoded Windows path.
+    if args.output is None:
+        args.output = Path(
+            os.environ.get(
+                "PBL6_CURATED_DATASET_CSV",
+                args.data_dir / "curated_deduped_dataset.csv",
+            )
+        )
+
     start_time = time.time()
+    random.seed(args.seed)
     dedup = CanonicalDeduplicator()
 
     print("\n" + "=" * 80)
@@ -818,7 +841,7 @@ def main() -> None:
     csic_records = parse_csic_benchmark(csic_csv, dedup)
 
     # 4. Generate Multi-Protocol Profiles
-    proto_records = generate_multi_protocol_samples(dedup)
+    proto_records = generate_multi_protocol_samples(dedup, seed=args.seed)
 
     all_unique_records = malicious_records + legit_records + csic_records + proto_records
 

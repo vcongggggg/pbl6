@@ -31,7 +31,7 @@ Tài liệu đặc tả các API endpoints hiện hành của **FastAPI WAF Gate
 * **Xử lý:**
   1. Gắn/giữ `X-Request-ID`, kiểm tra giới hạn body `1 MB`.
   2. Nếu `WAF_MODE=OFF`: bỏ qua kiểm tra bảo mật & `SecurityEvent`, vẫn forward sạch (`strip X-API-Key`) và ghi `RequestLog`.
-  3. Nếu `MONITOR_ONLY` hoặc `ACTIVE_BLOCKING`: chạy Multi-Protocol Sniffer, OpenAPI `SchemaValidator`, Normalizer + 28 Rules + 5 OWASP API Guards, 26-D ML (`xgb_v2.ubj` + `iforest_v2.npz`), Hybrid Risk & Decision Engine, Sliding Window Rate Limiter, và Outbound `ResponseDLPInspector` (stream response cap `10 MB`, miễn `HEAD`).
+  3. Nếu `MONITOR_ONLY` hoặc `ACTIVE_BLOCKING`: chạy Multi-Protocol Sniffer, OpenAPI `SchemaValidator`, Normalizer + 28 Rules + 5 OWASP API Guards, 27-D ML (`xgb_v2.ubj` + `iforest_v2.npz`), Hybrid Risk & Decision Engine, Sliding Window Rate Limiter, và Outbound `ResponseDLPInspector` (stream response cap `10 MB`, miễn `HEAD`).
   4. Header `X-WAF-*` và thông tin nội bộ trong `403`/`429` chỉ được gắn khi `EXPOSE_DEBUG_HEADERS=true`.
 
 ---

@@ -1,4 +1,4 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 
 from .models import AdminAuditLog, Book, Category, Coupon, Order, OrderItem, Rating, Wishlist
 
@@ -17,13 +17,15 @@ class OrderItemInline(admin.TabularInline):
     model = OrderItem
     extra = 0
     raw_id_fields = ("book",)
+    can_delete = False
+    readonly_fields = ("book", "quantity", "price")
 
 
 @admin.register(Order)
 class OrderAdmin(admin.ModelAdmin):
     list_display = ("id", "user", "status", "created_at", "item_count", "total_amount")
     list_filter = ("status", "created_at")
-    list_editable = ("status",)
+    readonly_fields = ("status", "payment_status")
     search_fields = ("user__username",)
     inlines = (OrderItemInline,)
 
@@ -42,6 +44,29 @@ class BookAdmin(admin.ModelAdmin):
     list_filter = ("category",)
     search_fields = ("title", "author")
     list_editable = ("price", "stock")
+
+    def delete_model(self, request, obj):
+        if OrderItem.objects.filter(book=obj).exists():
+            messages.error(
+                request,
+                f"Khong the xoa '{obj.title}' vi da co don hang chua sach nay.",
+            )
+            return
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        blocked_ids = set(
+            OrderItem.objects.filter(book__in=queryset).values_list("book_id", flat=True)
+        )
+        deletable = queryset.exclude(pk__in=blocked_ids)
+        skipped = queryset.filter(pk__in=blocked_ids).count()
+        if skipped:
+            messages.error(
+                request,
+                f"Bo qua {skipped} sach da co lich su don hang.",
+            )
+        if deletable.exists():
+            super().delete_queryset(request, deletable)
 
 
 @admin.register(Wishlist)

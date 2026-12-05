@@ -165,6 +165,7 @@ def benchmark_candidate_models(
     y_train: np.ndarray,
     X_test: np.ndarray,
     y_test: np.ndarray,
+    classes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluates 5 representative algorithms across 5 distinct paradigms.
 
@@ -178,11 +179,39 @@ def benchmark_candidate_models(
     """
     from sklearn.ensemble import RandomForestClassifier
 
-    # Map string labels to numeric for XGBoost
-    label_to_idx = {name: i for i, name in enumerate(CANONICAL_CLASSES)}
-    idx_to_label = {i: name for i, name in enumerate(CANONICAL_CLASSES)}
-    y_train_num = np.array([label_to_idx.get(str(label), 0) for label in y_train])
-    y_test_num = np.array([label_to_idx.get(str(label), 0) for label in y_test])
+    # Accept either v1 string labels (CANONICAL_CLASSES) or v2 integer labels 0..5
+    # (CLASS_TO_INT in train_defense_v2), failing loudly on unknown values.
+    y_train_arr = np.asarray(y_train)
+    y_test_arr = np.asarray(y_test)
+    if np.issubdtype(y_train_arr.dtype, np.integer) and np.issubdtype(y_test_arr.dtype, np.integer):
+        active_classes = list(classes) if classes is not None else [
+            "BENIGN",
+            "COMMAND_INJECTION",
+            "PATH_TRAVERSAL",
+            "SQL_INJECTION",
+            "XSS",
+            "SSRF",
+        ]
+        label_to_idx = {name: i for i, name in enumerate(active_classes)}
+        idx_to_label = {i: name for i, name in enumerate(active_classes)}
+        try:
+            y_train_num = y_train_arr.astype(int)
+            y_test_num = y_test_arr.astype(int)
+            y_train_eval = np.array([idx_to_label[int(i)] for i in y_train_num])
+            y_test_eval = np.array([idx_to_label[int(i)] for i in y_test_num])
+        except KeyError as exc:
+            raise ValueError(f"Unknown integer label {exc} outside 0..{len(active_classes) - 1}") from exc
+    else:
+        active_classes = list(classes) if classes is not None else list(CANONICAL_CLASSES)
+        label_to_idx = {name: i for i, name in enumerate(active_classes)}
+        idx_to_label = {i: name for i, name in enumerate(active_classes)}
+        try:
+            y_train_num = np.array([label_to_idx[str(label)] for label in y_train_arr])
+            y_test_num = np.array([label_to_idx[str(label)] for label in y_test_arr])
+        except KeyError as exc:
+            raise ValueError(f"Unknown label {exc} outside CANONICAL_CLASSES={active_classes}") from exc
+        y_train_eval = y_train_arr
+        y_test_eval = y_test_arr
 
     models: list[tuple[str, str, Any, bool]] = [
         (
@@ -244,8 +273,8 @@ def benchmark_candidate_models(
 
     for name, paradigm, clf, is_num in models:
         logger.info(f"--> Training {name} ({paradigm})...")
-        train_y = y_train_num if is_num else y_train
-        test_y = y_test_num if is_num else y_test
+        train_y = y_train_num if is_num else y_train_eval
+        test_y = y_test_num if is_num else y_test_eval
 
         t_train_start = time.perf_counter()
         clf.fit(X_train, train_y)
@@ -254,8 +283,8 @@ def benchmark_candidate_models(
         # Inference evaluation
         y_pred = clf.predict(X_test)
         if is_num:
-            y_pred = np.array([idx_to_label[i] for i in y_pred])
-            eval_true = y_test
+            y_pred = np.array([idx_to_label[int(i)] for i in y_pred])
+            eval_true = y_test_eval
         else:
             eval_true = test_y
 
@@ -270,8 +299,8 @@ def benchmark_candidate_models(
 
         # Binary False Positive Rate on Benign Class
         # FP = Benign classified as Attack; TN = Benign classified as Benign
-        cm = confusion_matrix(eval_true, y_pred, labels=CANONICAL_CLASSES)
-        benign_idx = CANONICAL_CLASSES.index("BENIGN")
+        cm = confusion_matrix(eval_true, y_pred, labels=active_classes)
+        benign_idx = active_classes.index("BENIGN")
         tn = cm[benign_idx, benign_idx]
         fp = cm[benign_idx, :].sum() - tn
         fpr_benign = float(fp / max(1, (fp + tn)))

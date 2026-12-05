@@ -117,6 +117,12 @@ def api_cart(request):
             book_id = str(data.get("book_id", ""))
             if not book_id:
                 return JsonResponse({"status": "error", "message": "Thiếu mã sách (book_id)."}, status=400)
+
+            # Same session key as the web cart (cart.py add_to_cart):
+            # "{book_pk}_physical". A bare "{book_pk}" key used to create a
+            # second line item for the same book, letting quantities sum
+            # past stock at checkout (ponytail #8).
+            cart_key = f"{book_id}_physical"
                 
             try:
                 book = Book.objects.get(pk=book_id)
@@ -135,16 +141,16 @@ def api_cart(request):
                     return JsonResponse({"status": "error", "message": "Sách đã hết hàng."}, status=400)
 
                 if action == "add":
-                    current_qty = int(cart.get(book_id, 0))
+                    current_qty = int(cart.get(cart_key, 0))
                     if current_qty + qty > book.stock:
                         return JsonResponse({"status": "error", "message": "Số lượng vượt quá tồn kho hiện tại."}, status=400)
-                    cart[book_id] = current_qty + qty
+                    cart[cart_key] = current_qty + qty
                 else:
                     if qty > book.stock:
                         return JsonResponse({"status": "error", "message": "Số lượng vượt quá tồn kho hiện tại."}, status=400)
-                    cart[book_id] = qty
+                    cart[cart_key] = qty
             elif action == "remove":
-                cart.pop(book_id, None)
+                cart.pop(cart_key, None)
             
             request.session["cart"] = cart
             request.session.modified = True

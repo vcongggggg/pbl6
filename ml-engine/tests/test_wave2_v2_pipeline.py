@@ -109,7 +109,7 @@ def test_iforest_v2_npz_export_zero_pickle_and_sklearn_parity(tmp_path: Path):
 
 
 def test_a13_list_body_headers_and_normalize_validation():
-    """A-13: list body is JSON-serialized, headers affect canonical text, normalize=True fails loudly."""
+    """A-13: list body is JSON-serialized; headers do NOT affect the 27-D vector (fix4 #18); normalize=True fails loudly."""
     body_list = [{"id": "1' UNION SELECT username, password FROM users--"}]
     resolved = resolve_payload_text(path="/api/v1/batch", query_params=None, body=body_list)
     assert "UNION SELECT" in resolved
@@ -129,7 +129,8 @@ def test_a13_list_body_headers_and_normalize_validation():
         body=None,
         headers={"User-Agent": "sqlmap/1.7"},
     )
-    assert vec_with_hdr[0] > vec_no_hdr[0]  # length increases with inspectable User-Agent header
+    # Fix4 #18: headers are never part of the 27-D vector.
+    np.testing.assert_array_equal(vec_with_hdr, vec_no_hdr)
 
     with pytest.raises(ValueError, match="unsupported"):
         extract_27_vector("SELECT 1", normalize=True)
