@@ -47,7 +47,10 @@ def primary_role(user):
         return "Customer"
     if user.is_superuser:
         return "Admin"
-    role_names = set(user.groups.values_list("name", flat=True))
+    if hasattr(user, "_prefetched_objects_cache") and "groups" in user._prefetched_objects_cache:
+        role_names = {g.name for g in user.groups.all()}
+    else:
+        role_names = set(user.groups.values_list("name", flat=True))
     for role in INTERNAL_ROLES:
         if role in role_names:
             return role

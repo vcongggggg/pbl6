@@ -307,59 +307,6 @@ class BookieChatbot:
             "quick_replies": ["Tìm sách hay", "Đơn hàng của tôi", "Gợi ý cho tôi"],
         }
 
-    def _repair_json(self, raw: str) -> dict[str, Any]:
-        prompt = (
-            "Chuyển nội dung sau thành JSON hợp lệ theo schema chatbot. "
-            "Chỉ trả JSON, không giải thích.\n"
-            f"Nội dung: {raw}"
-        )
-        try:
-            fixed = self._client.generate(prompt)
-        except OllamaError:
-            return {}
-        return _parse_model_output(fixed)
-
-
-def _parse_model_output(raw: str) -> dict[str, Any]:
-    cleaned = raw.strip()
-    if not cleaned:
-        return {}
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            return {}
-        try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError:
-            return {}
-
-
-def _normalize_response(payload: dict[str, Any]) -> dict[str, Any]:
-    text = str(payload.get("text", "")).strip()
-    if not text:
-        return {}
-
-    response_type = str(payload.get("type", "text")).strip().lower()
-    if response_type not in {"text", "books"}:
-        response_type = "text"
-
-    response: dict[str, Any] = {"text": text, "type": response_type}
-    quick_replies = payload.get("quick_replies")
-    if isinstance(quick_replies, list):
-        replies = [str(item) for item in quick_replies if str(item).strip()]
-        if replies:
-            response["quick_replies"] = replies
-
-    if response_type == "books":
-        books = payload.get("books")
-        if isinstance(books, list):
-            response["books"] = books
-        else:
-            response["type"] = "text"
-    return response
-
 
 def _coerce_int(value: Any, default: int, min_value: int, max_value: int) -> int:
     try:

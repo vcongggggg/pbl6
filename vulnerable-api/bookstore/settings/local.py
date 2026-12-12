@@ -1,10 +1,13 @@
+import secrets
+import tempfile
+
 from .base import *
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-dev-only-change-me')
+SECRET_KEY = os.getenv('SECRET_KEY') or secrets.token_urlsafe(50)
 
 ALLOWED_HOSTS = [host.strip() for host in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1,0.0.0.0,testserver,*').split(',') if host.strip()]
 
@@ -55,7 +58,7 @@ DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'Bookie <noreply@booki
 HUEY = {
     'name': 'bookstore',
     'huey_class': 'huey.SqliteHuey',
-    'filename': os.path.join(BASE_DIR, 'huey.db'),
+    'filename': os.path.join(tempfile.gettempdir(), 'bookie_test_huey.db') if 'test' in sys.argv else os.path.join(BASE_DIR, 'huey.db'),
     'immediate': 'test' in sys.argv,  # Run synchronously when testing
     'consumer': {
         'workers': 2,

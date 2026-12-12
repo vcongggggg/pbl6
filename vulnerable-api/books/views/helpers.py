@@ -51,13 +51,12 @@ User = get_user_model()
 
 
 def _is_trusted_proxy(remote_addr: str, trusted_proxies: Iterable[str]) -> bool:
-    """True when remote_addr is a trusted reverse proxy (fix3 R3).
+    """True when remote_addr is a trusted reverse proxy IP or CIDR (fix3 R3).
 
-    Entries in TRUSTED_PROXY_IPS may be single IPs or CIDR ranges (e.g.
-    "172.18.0.0/16" for the docker compose bridge subnet), so the gateway
-    container's IP is covered without hardcoding it. Non-IP entries
-    (hostnames such as "gateway") still work via exact-string match;
-    unparseable entries are skipped, never trusted.
+    Entries in TRUSTED_PROXY_IPS must be single IP addresses or CIDR ranges
+    (e.g. ``172.28.0.0/16`` for the docker compose bridge subnet) because
+    Django's ``REMOTE_ADDR`` is always an IP string, never a DNS hostname
+    like ``gateway``. Unparseable or non-IP entries are skipped, never trusted.
     """
     if not remote_addr:
         return False
@@ -243,61 +242,6 @@ def _get_top_rated_books(limit: int = 15):
         )
         cache.set(cache_key, books, 3600)
     return books
-
-
-def _get_recommended_for_user(user, limit: int = 8):
-    """Content-based + collaborative recommendation."""
-    user_orders = OrderItem.objects.filter(order__user=user)
-    user_ratings = Rating.objects.filter(user=user, score__gte=4)
-
-    # --- Content-based: categories user liked ---
-    category_ids = set(
-        Category.objects.filter(books__order_items__in=user_orders)
-        .values_list("id", flat=True)
-    ) | set(
-        Category.objects.filter(books__ratings__in=user_ratings)
-        .values_list("id", flat=True)
-    )
-
-    # --- Collaborative: books bought by users who bought same books ---
-    user_book_ids = set(user_orders.values_list("book_id", flat=True))
-    if user_book_ids:
-        similar_users = (
-            OrderItem.objects.filter(book_id__in=user_book_ids)
-            .exclude(order__user=user)
-            .values_list("order__user", flat=True)
-            .distinct()[:50]
-        )
-        collaborative_book_ids = set(
-            OrderItem.objects.filter(order__user__in=similar_users)
-            .exclude(book_id__in=user_book_ids)
-            .values_list("book_id", flat=True)
-            .distinct()[:limit]
-        )
-    else:
-        collaborative_book_ids = set()
-
-    if not category_ids and not collaborative_book_ids:
-        return _get_popular_books(limit=limit)
-
-    # Combine: content-based categories + collaborative book IDs
-    qs = Book.objects.filter(
-        Q(category_id__in=category_ids) | Q(pk__in=collaborative_book_ids)
-    )
-    if user_book_ids:
-        qs = qs.exclude(pk__in=user_book_ids)
-
-    return (
-        qs.annotate(
-            total_sold=Coalesce(
-                Sum("order_items__quantity", filter=~Q(order_items__order__status="cancelled")),
-                0,
-            ),
-            avg_rating=Avg("ratings__score"),
-        )
-        .order_by("-avg_rating", "-total_sold", "title")
-        .distinct()[:limit]
-    )
 
 
 def _get_content_similar_books(book, limit: int = 8):

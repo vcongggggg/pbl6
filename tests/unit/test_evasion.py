@@ -273,10 +273,10 @@ class TestHttpDispatcher:
 
         assert result.status_code == 403
         assert result.is_blocked is True
-        assert result.waf_action is None
-        assert result.waf_decision is None
-        assert result.waf_threat_score is None
-        assert result.waf_ml_type is None
+        assert result.waf_action == "BLOCKED"
+        assert result.waf_decision == "BLOCK"
+        assert result.waf_threat_score == 88.5
+        assert result.waf_ml_type == "SQLI"
         assert result.request_id == "req-test-123"
         assert result.blocked_reason == "SQL Injection Pattern Detected"
         assert result.confirmed_bypass is False
@@ -305,6 +305,33 @@ class TestHttpDispatcher:
         assert result.status_code == 200
         assert result.is_blocked is False
         assert result.confirmed_bypass is True
+        assert result.waf_action == "ALLOW"
+        assert result.waf_threat_score == 15.0
+
+    def test_dispatch_mixed_case_headers_and_json_score_fallback(self) -> None:
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.status_code = 403
+        mock_resp.headers = {
+            "X-WAF-Action": "BLOCKED",
+            "X-WAF-Decision": "BLOCK",
+            "X-WAF-ML-Type": "XSS",
+            "X-Request-ID": "req-mixed-1",
+        }
+        payload = {"blocked": True, "error": "WAF_ACCESS_DENIED", "risk_score": 91.25}
+        mock_resp.text = json.dumps(payload)
+        mock_resp.json.return_value = payload
+
+        mock_client = MagicMock()
+        mock_client.request.return_value = mock_resp
+
+        dispatcher = HttpDispatcher(base_url="http://localhost:8000", client=mock_client)
+        result = dispatcher.dispatch(method="GET", path="/api/v1/vulnerable/books/")
+        assert result.is_blocked is True
+        assert result.waf_action == "BLOCKED"
+        assert result.waf_decision == "BLOCK"
+        assert result.waf_ml_type == "XSS"
+        assert result.waf_threat_score == 91.25
+        assert result.request_id == "req-mixed-1"
 
     def test_dispatch_connection_error_handling(self) -> None:
         mock_client = MagicMock()

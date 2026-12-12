@@ -73,7 +73,6 @@ class RiskEngine:
 
     DEFAULT_RULE_WEIGHT: float = 0.40
     DEFAULT_ML_WEIGHT: float = 0.35
-    DEFAULT_RF_WEIGHT: float = 0.35  # Backward-compatible alias
     DEFAULT_ANOMALY_WEIGHT: float = 0.25
 
     def __init__(

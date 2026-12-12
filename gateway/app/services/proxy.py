@@ -6,6 +6,10 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
 from app.core.config import Settings
+from app.services.targets import (
+    UpstreamRebindBlockedError,
+    get_pooled_pinned_http_client,
+)
 
 logger = logging.getLogger("waf.gateway.proxy")
 
@@ -88,16 +92,57 @@ class ProxyService:
         path: str,
         request_id: str,
         body_bytes: bytes,
+        target_base_url: str | None = None,
+        skip_ssrf_recheck: bool | None = None,
     ) -> tuple[Response, float, int]:
-        """Forward an incoming HTTP request to the configured target API.
+        """Forward an incoming HTTP request to the configured or resolved target API.
 
         Returns:
             tuple[Response, response_time_ms, response_size]
         """
-        # Strict target URL construction (Prevents Open Proxy / SSRF)
-        target_base = self.settings.target_api_url.rstrip("/")
+        def _ssrf_blocked_response() -> tuple[Response, float, int]:
+            resp = JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "error": {
+                        "code": "SSRF_BLOCKED_UPSTREAM",
+                        "message": "Upstream target resolution failed security validation.",
+                    },
+                },
+                headers={"X-Request-ID": request_id},
+            )
+            return resp, 0.0, len(resp.body)
+
+        # Strict target URL construction + pooled forward-time SSRF / DNS-rebind IP pinning
+        target_base = (target_base_url or self.settings.target_api_url).rstrip("/")
+        should_skip = (target_base_url is None) if skip_ssrf_recheck is None else skip_ssrf_recheck
+        use_pooled_pinned = not should_skip and (
+            self._client is None or type(self._client) is httpx.AsyncClient
+        )
+        timeout = httpx.Timeout(
+            connect=self.settings.proxy_timeout_connect,
+            read=self.settings.proxy_timeout_read,
+            write=self.settings.proxy_timeout_write,
+            pool=self.settings.proxy_timeout_pool,
+        )
+        if use_pooled_pinned:
+            try:
+                target_base, client = await get_pooled_pinned_http_client(
+                    target_base_url=target_base,
+                    settings=self.settings,
+                    timeout=timeout,
+                )
+            except ValueError as err:
+                logger.warning(f"Blocked unsafe upstream forward [{request_id}]: {err}")
+                return _ssrf_blocked_response()
+            close_client = False
+        else:
+            close_client = self._client is None
+            client = self.get_client()
+
         target_path = path.lstrip("/")
-        target_url = f"{target_base}/{target_path}"
+        target_url = f"{target_base}/{target_path}" if target_path else f"{target_base}/"
 
         query_params = str(request.url.query) if request.url.query else None
         if query_params:
@@ -118,11 +163,8 @@ class ProxyService:
             for _hdr_key in list(forward_headers):
                 if _hdr_key.lower() == "x-forwarded-for":
                     forward_headers.pop(_hdr_key)
-                    break
             forward_headers["X-Forwarded-For"] = client_ip
 
-        close_client = self._client is None
-        client = self.get_client()
         start_time = time.perf_counter()
         max_resp_bytes = int(getattr(self.settings, "max_response_body_bytes", 10485760))
 
@@ -193,6 +235,10 @@ class ProxyService:
                 response.headers.append(key, value)
             response.headers["X-Request-ID"] = request_id
             return response, latency_ms, response_size
+
+        except UpstreamRebindBlockedError as err:
+            logger.warning(f"Blocked DNS-rebound upstream forward [{request_id}]: {err}")
+            return _ssrf_blocked_response()
 
         except (httpx.ConnectError, httpx.NetworkError) as err:
             latency_ms = round((time.perf_counter() - start_time) * 1000.0, 3)

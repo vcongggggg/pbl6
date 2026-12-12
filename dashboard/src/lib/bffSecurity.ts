@@ -4,11 +4,13 @@ export const ALLOWED_GET_ENDPOINTS = new Set([
   "timeline",
   "distribution",
   "sessions",
+  "targets",
 ]);
 
 export const ALLOWED_POST_ENDPOINTS = new Set([
   "reset-demo",
   "toggle-waf-mode",
+  "targets",
 ]);
 
 export type BasicAuthCheckResult =

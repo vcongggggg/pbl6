@@ -361,11 +361,11 @@ def generate_cyber_range_figure(m: dict[str, Any]) -> Path:
         0.058,
         0.588,
         0.215,
-        "SOC Command Center & Live SSE Pentest Arena (Next.js — Port 3000)",
+        "SOC Command Center Dashboard (Next.js 14 — 127.0.0.1:3000)",
         [
             "Server-Side BFF Proxy (/api/gateway/* chèn X-API-Key, 0 Secret trong trình duyệt)",
             "/ (SOC Overview): KPI thực tế, Biểu đồ 60s RPS, MITRE Kill Chain, 27-D Evidence & XAI",
-            "/arena: Điều phối Red vs Blue trực tiếp qua Server-Sent Events (SSE), Replay & Export D4",
+            "Tách biệt hoàn toàn khỏi Red Team Console (attack-lab :8080 & Proxy :8081)",
         ],
         NAVY,
         "#FFFFFF",
@@ -559,7 +559,7 @@ def generate_waf_pipeline_figure(m: dict[str, Any]) -> Path:
             "SQLite WAL Group Commit",
             "Session_ID = HMAC(IP, 15m)",
             "MITRE Kill Chain Stage",
-            "Realtime SOC & SSE Arena",
+            "Realtime SOC Command Center",
         ],
         SLATE_EDGE,
         SLATE_FILL,
@@ -624,7 +624,7 @@ def generate_dqn_loop_figure(m: dict[str, Any]) -> Path:
         (0.220, "Pha 2: Attack Graph", ["attack_graph.py", "Xếp hạng tham số"], NAVY, "#F1F5F9"),
         (0.415, "Pha 3: Baseline Probe", ["synthesizer.py", "Thăm dò 8 họ OWASP"], NAVY, "#F1F5F9"),
         (0.610, "Pha 4: DQN Evasion", [f"{sdim}-D State + {adim} Actions", "Biến dị hoặc pivot mục tiêu"], RED_EDGE, RED_FILL),
-        (0.805, "Pha 5: Verdict & SSE", ["Đo Bypass thực tế", "Cập nhật Q(s,a) & Arena"], RED_EDGE, RED_FILL),
+        (0.805, "Pha 5: Verdict & SSE", ["Đo Bypass thực tế", "Cập nhật Q(s,a) & Console :8080"], RED_EDGE, RED_FILL),
     ]
     for idx, (px, pt, pl, pe, pf) in enumerate(phases):
         _draw_box(ax, px, p1_y, p1_w, p1_h, pt, pl, pe, pf, title_size=8.9, body_size=7.7)

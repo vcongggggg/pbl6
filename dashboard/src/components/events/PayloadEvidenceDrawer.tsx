@@ -66,14 +66,23 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
   const anomRaw = breakdown?.anomaly_score ?? event.anomaly_score ?? null;
 
   const normW = breakdown?.normalized_weights || {};
-  const wRule = typeof normW.rule === "number" ? normW.rule : 0.4;
-  const wMl = typeof normW.ml === "number" ? normW.ml : 0.35;
-  const wAnom = typeof normW.anomaly === "number" ? normW.anomaly : 0.25;
+  const hasNormW = Object.keys(normW).length > 0;
+  const wRule = typeof normW.rule === "number" ? normW.rule : hasNormW ? 0 : 0.4;
+  const wMl = typeof normW.ml === "number" ? normW.ml : hasNormW ? 0 : 0.35;
+  const wAnom = typeof normW.anomaly === "number" ? normW.anomaly : hasNormW ? 0 : 0.25;
 
   const ruleContrib = Number(breakdown?.rule_contribution ?? ruleRaw * wRule);
   const mlContrib = mlRaw != null ? Number(breakdown?.ml_contribution ?? Number(mlRaw) * wMl) : 0;
   const anomContrib = anomRaw != null ? Number(breakdown?.anomaly_contribution ?? Number(anomRaw) * wAnom) : 0;
-  const finalScore = Number(event.risk_score ?? breakdown?.weighted_score ?? ruleContrib + mlContrib + anomContrib);
+  const contribSum = ruleContrib + mlContrib + anomContrib;
+  const finalScore = Number(event.risk_score ?? breakdown?.weighted_score ?? contribSum);
+  const hasScoreOverride = Math.abs(finalScore - contribSum) >= 0.5;
+  const overrideNote =
+    ruleRaw >= 85
+      ? `Override applied: Rule >= 85 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
+      : mlRaw != null && Number(mlRaw) >= 90
+      ? `Override applied: ML >= 90 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
+      : `Override/Penalty applied (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`;
 
   const evidence = event.evidence || primaryMatch?.evidence || primaryMatch?.raw_input || "N/A";
   const reason = details.reason || "Evaluated by Gateway Hybrid Risk & Decision Engine.";
@@ -184,6 +193,9 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                     </span>
                   </div>
                 </div>
+                {hasScoreOverride && (
+                  <p className="text-[11px] text-amber-300/90">{overrideNote}</p>
+                )}
                 <p className="text-[11px] text-slate-300 font-sans leading-relaxed bg-slate-950/70 p-2 rounded border border-slate-800/80">
                   {reason}
                 </p>

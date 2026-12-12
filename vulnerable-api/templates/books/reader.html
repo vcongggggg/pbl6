@@ -665,8 +665,9 @@
 {% endblock %}
 
 {% block extra_js %}
+{{ pages|json_script:"reader-pages" }}
 <script>
-    const pages = {{ pages|safe }};
+    const pages = JSON.parse(document.getElementById("reader-pages").textContent);
     const canSaveProgress = {{ can_save_progress|yesno:"true,false" }};
     const readerContentFormat = "{{ reader_content_format|escapejs }}";
     const bookId = {{ book.pk }};

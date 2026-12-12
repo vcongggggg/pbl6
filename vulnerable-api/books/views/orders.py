@@ -157,6 +157,16 @@ def vnpay_return(request):
             messages.error(request, "Phương thức thanh toán của đơn hàng không hợp lệ.")
             return redirect("order_detail", pk=order.pk)
 
+        if order.payment_status == "paid":
+            logger.info("VNPay return replay ignored: order=%s transaction_id=%s", order.pk, order.transaction_id)
+            messages.info(request, f"Đơn hàng #{order.pk} đã được thanh toán và xử lý trước đó.")
+            return redirect("order_detail", pk=order.pk)
+
+        if order.status == "cancelled":
+            logger.warning("VNPay return ignored for cancelled order=%s", order.pk)
+            messages.error(request, f"Đơn hàng #{order.pk} đã bị hủy trước đó.")
+            return redirect("order_detail", pk=order.pk)
+
         if not vnp_amount or not vnp_transaction_no:
             logger.warning("VNPay return rejected: missing amount or transaction id for order=%s", order.pk)
             order.payment_status = "failed"
@@ -174,11 +184,6 @@ def vnpay_return(request):
             order.payment_status = "failed"
             order.save(update_fields=["payment_status"])
             messages.error(request, "Số tiền thanh toán không khớp với tổng tiền đơn hàng.")
-            return redirect("order_detail", pk=order.pk)
-
-        if order.payment_status == "paid":
-            logger.info("VNPay return replay ignored: order=%s transaction_id=%s", order.pk, order.transaction_id)
-            messages.info(request, f"Đơn hàng #{order.pk} đã được thanh toán và xử lý trước đó.")
             return redirect("order_detail", pk=order.pk)
 
         if response_code == "00":

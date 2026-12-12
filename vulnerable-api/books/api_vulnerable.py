@@ -329,7 +329,7 @@ def vulnerable_file_download(request):
             }, status=404)
 
         with open(target_path, "rb") as f:
-            content = f.read()
+            content = f.read(1_048_576)
 
         # Try to return text if UTF-8, else binary
         try:

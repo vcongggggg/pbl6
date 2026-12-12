@@ -359,9 +359,16 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
 
                     {/* Detection Location */}
                     <td className="py-3 px-3 text-slate-300 whitespace-nowrap">
-                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px]">
-                        {ev.location}
-                      </span>
+                      <div className="inline-flex items-center gap-1">
+                        {ev.target_slug && ev.target_slug !== "default" && (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 text-[10px]">
+                            @{ev.target_slug}
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px]">
+                          {ev.location}
+                        </span>
+                      </div>
                     </td>
 
                     {/* Rule ID */}

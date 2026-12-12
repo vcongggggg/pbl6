@@ -55,6 +55,7 @@ class TrafficService:
         response_size: int | None,
         user_agent: str | None = None,
         timestamp: datetime.datetime | None = None,
+        target_slug: str | None = "default",
         commit: bool = True,
     ) -> RequestLog:
         """Create and persist a traffic record into SQLite."""
@@ -78,6 +79,7 @@ class TrafficService:
             response_status=response_status,
             response_time_ms=response_time_ms,
             response_size=response_size,
+            target_slug=target_slug or "default",
         )
 
         try:

@@ -106,6 +106,12 @@ class BookAdminForm(forms.ModelForm):
             "content_html": forms.Textarea(attrs={"class": "form-control", "rows": 6}),
         }
 
+    def clean_content_html(self):
+        from .views.reader import _sanitize_reader_html
+
+        raw = self.cleaned_data.get("content_html") or ""
+        return _sanitize_reader_html(raw) if raw else ""
+
 
 class CouponAdminForm(forms.ModelForm):
     class Meta:

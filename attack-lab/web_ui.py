@@ -59,6 +59,7 @@ from agent.tools import (  # noqa: E402
     confirm_exploitation,
     is_gateway_block_response,
     needs_exploitation_confirmation,
+    parse_waf_wire_telemetry,
     pick_user_agent,
     probe_websocket,
     random_xff_ip,
@@ -73,6 +74,29 @@ logger = logging.getLogger("attack_lab.web_ui")
 _ADVISOR = PentestDQNAdvisor()
 _EVASION_ENGINE = EvasionEngine()
 _CAPTURE_STORE = TrafficCaptureStore()
+
+
+def _extract_wire_waf_score(
+    headers: Any,
+    body_text: str,
+    status_code: int,
+) -> float:
+    """Extract wire WAF risk score from X-WAF-Risk-Score header or block JSON fallback (#6)."""
+    is_blocked = is_gateway_block_response(status_code, body_text)
+    body_json: dict[str, Any] | None = None
+    if is_blocked and body_text:
+        try:
+            parsed = json.loads(body_text)
+            if isinstance(parsed, dict):
+                body_json = parsed
+        except Exception:
+            body_json = None
+    _, _, _, _, score = parse_waf_wire_telemetry(
+        dict(headers) if headers else {},
+        body_json=body_json,
+        is_blocked=is_blocked,
+    )
+    return float(score) if score is not None else 0.0
 _STEALTH_RNG = random.Random()
 _OOB_SERVER: OOBCallbackServer | None = None
 _OOB_LOCK = threading.Lock()
@@ -978,16 +1002,20 @@ async def attack_stream(
                             if (auth_session.token is not None and auth_session.token != old_token) or (
                                 auth_session.login_attempts != old_attempts and auth_session.logged_in
                             ):
-                                headers.update(auth_session.auth_headers())
                                 _refreshed = True
                             elif await auth_session.refresh_async(client):
-                                headers.update(auth_session.auth_headers())
                                 _refreshed = True
                             else:
                                 return resp
                         # Gửi lại request đích NGOÀI khóa: giữ khóa cả lúc
                         # gửi lại sẽ chặn mọi coroutine khác (nhất là khi
                         # request đích chậm).
+                        if _refreshed:
+                            fresh_hdrs = auth_session.auth_headers()
+                            fresh_lower = {k.lower() for k in fresh_hdrs}
+                            for existing_k in [k for k in headers if k.lower() in fresh_lower]:
+                                del headers[existing_k]
+                            headers.update(fresh_hdrs)
                         if _refreshed:
                             resp = await client.request(
                                 method=method, url=url, params=params, json=json_data, data=form_data, headers=_merged(headers), files=files, content=content
@@ -1049,6 +1077,7 @@ async def attack_stream(
                 except Exception:
                     pass
                 last_status_code = baseline_obs["status_code"] or 403
+                last_waf_score = 0.0
 
                 for attempt in range(1, effective_attempts + 1):
                     round_counter[0] += 1
@@ -1088,7 +1117,7 @@ async def attack_stream(
                                 if s.transformation in unused_techs
                             ]
                             if valid_specs:
-                                # Strict black-box RL state: zero internal Blue Team scores supplied
+                                # Pass real wire WAF score from X-WAF-Risk-Score / block JSON when exposed (#6)
                                 state = encode_pentest_state_64d(
                                     phase="evasion",
                                     endpoint_index=idx_case,
@@ -1099,10 +1128,10 @@ async def attack_stream(
                                     attempt_num=attempt,
                                     max_attempts=effective_attempts,
                                     last_status=last_status_code,
-                                    rule_score=0.0,
+                                    rule_score=last_waf_score,
                                     ml_score=None,
                                     anomaly_score=None,
-                                    threat_score=0.0,
+                                    threat_score=last_waf_score,
                                     dlp_redacted=False,
                                     consecutive_blocks=consecutive_blocks,
                                     tried_action_ids=tried_action_ids,
@@ -1116,6 +1145,8 @@ async def attack_stream(
                                 tried_action_ids.add(best_spec.action_id)
                                 if best_spec.transformation in avail_techs:
                                     selected_tech = best_spec.transformation
+                        elif strategy == "random" and unused_techs and not should_chain:
+                            selected_tech = random.choice(unused_techs)
 
                         if should_chain:
                             current_payload, current_tech = _EVASION_ENGINE.mutate_chained(
@@ -1154,8 +1185,10 @@ async def attack_stream(
                         status_code = int(resp.status_code)
                         content_type = resp.headers.get("content-type", "")
                         body_text = resp.text[:65536]
+                        last_waf_score = _extract_wire_waf_score(resp.headers, body_text, status_code)
                     except Exception as exc:
                         body_text = str(exc)[:300]
+                        last_waf_score = 0.0
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
                     last_status_code = status_code
@@ -1290,9 +1323,10 @@ async def attack_stream(
                     try:
                         global _OOB_SERVER
                         with _OOB_LOCK:
-                            if _OOB_SERVER is None:
-                                _OOB_SERVER = OOBCallbackServer()
-                                _OOB_SERVER.start()
+                            if _OOB_SERVER is None or not _OOB_SERVER.is_running:
+                                srv = OOBCallbackServer()
+                                srv.start()
+                                _OOB_SERVER = srv
                             oob_srv = _OOB_SERVER
                         token = oob_srv.new_token("ssrf")
                         callback = oob_srv.callback_url(token)

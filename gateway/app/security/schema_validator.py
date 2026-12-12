@@ -289,16 +289,14 @@ def _matches_prefix(path: str, prefix: str) -> bool:
 class SchemaValidator:
     """Validates incoming requests against OpenAPI specification with Route-Tiered Policy."""
 
+    MAX_VIOLATIONS: int = 50
+
     def __init__(
         self,
-        target_api_url: str = "http://vulnerable-api:5000",
-        cache_ttl_seconds: int = 600,
         spec: dict[str, Any] | None = None,
         enforcement_policy: str = "route_tiered",
         strict_route_prefixes: tuple[str, ...] | None = None,
     ) -> None:
-        self.target_api_url = target_api_url.rstrip("/")
-        self.cache_ttl_seconds = cache_ttl_seconds
         self.enforcement_policy = enforcement_policy
         self._spec: dict[str, Any] = spec or BUILTIN_TARGET_SPEC
         self._explicit_strict_route_prefixes: tuple[str, ...] | None = (
@@ -412,7 +410,21 @@ class SchemaValidator:
         # 3. Validate Request Body
         violations.extend(self._validate_request_body(operation_spec, body_bytes, content_type, template_path, effective_policy))
 
-        return violations
+        return self._cap_violations(violations)
+
+    @classmethod
+    def _cap_violations(cls, violations: list[SchemaViolation]) -> list[SchemaViolation]:
+        if len(violations) <= cls.MAX_VIOLATIONS:
+            return violations
+        omitted = len(violations) - cls.MAX_VIOLATIONS
+        return violations[: cls.MAX_VIOLATIONS] + [
+            SchemaViolation(
+                field="_truncated",
+                reason=f"Additional schema violations omitted ({omitted} more exceeded cap of {cls.MAX_VIOLATIONS}).",
+                violation_type="VIOLATIONS_TRUNCATED",
+                is_penalty=any(v.is_penalty for v in violations[cls.MAX_VIOLATIONS :]),
+            )
+        ]
 
     def _validate_path_params(
         self,
@@ -548,7 +560,17 @@ class SchemaValidator:
 
         parsed_query: dict[str, list[str]] = {}
         if isinstance(query_params, str) and query_params:
-            parsed_query = parse_qs(query_params, keep_blank_values=True)
+            try:
+                parsed_query = parse_qs(query_params, keep_blank_values=True, max_num_fields=1000)
+            except ValueError:
+                return [
+                    SchemaViolation(
+                        field="query",
+                        reason="Query string exceeded maximum permitted field count (1000).",
+                        violation_type="TOO_MANY_FIELDS",
+                        is_penalty=True,
+                    )
+                ]
         elif isinstance(query_params, dict):
             for k, v in query_params.items():
                 parsed_query[k] = [str(v)] if not isinstance(v, list) else [str(x) for x in v]
@@ -716,6 +738,8 @@ class SchemaValidator:
                             is_penalty=True,
                         )
                     )
+                    if len(violations) > self.MAX_VIOLATIONS:
+                        break
 
         for prop_name, prop_schema in properties.items():
             if prop_name not in body_json:
@@ -870,6 +894,8 @@ class SchemaValidator:
                             is_penalty=True,
                         )
                     )
+                    if len(violations) > self.MAX_VIOLATIONS:
+                        break
 
         for prop_name, prop_schema in properties.items():
             if prop_name not in parsed_form:
@@ -913,5 +939,15 @@ class SchemaValidator:
         policy: str,
     ) -> list[SchemaViolation]:
         body_str = (body_bytes or b"").decode("utf-8", errors="replace")
-        parsed_form = parse_qs(body_str, keep_blank_values=True)
+        try:
+            parsed_form = parse_qs(body_str, keep_blank_values=True, max_num_fields=1000)
+        except ValueError:
+            return [
+                SchemaViolation(
+                    field="body",
+                    reason="Form body exceeded maximum permitted field count (1000).",
+                    violation_type="TOO_MANY_FIELDS",
+                    is_penalty=True,
+                )
+            ]
         return self._validate_parsed_fields(parsed_form, schema, template_path, policy)

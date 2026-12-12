@@ -68,6 +68,18 @@ class ResponseDLPGuard:
 
     MAX_INSPECT_BYTES: int = 524288  # 512 KB cap to protect gateway latency
 
+    @staticmethod
+    def looks_like_json(body_bytes: bytes | None, content_type: str | None) -> bool:
+        if not body_bytes:
+            return False
+        ct_lower = (content_type or "").lower()
+        stripped = body_bytes.lstrip()
+        return (
+            "json" in ct_lower
+            or stripped.startswith((b"{", b"["))
+            or stripped.lstrip(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"["))
+        )
+
     def inspect_and_redact(
         self,
         body_bytes: bytes | None,
@@ -87,14 +99,7 @@ class ResponseDLPGuard:
                 f"{self.MAX_INSPECT_BYTES} byte inspect cap"
             )
 
-        ct_lower = (content_type or "").lower()
-        stripped = body_bytes.lstrip()
-        looks_json = (
-            "json" in ct_lower
-            or stripped.startswith((b"{", b"["))
-            or stripped.lstrip(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"["))
-        )
-        if not looks_json:
+        if not self.looks_like_json(body_bytes, content_type):
             return DLPInspectionResult()
 
         try:

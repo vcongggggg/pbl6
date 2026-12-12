@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 TEST_DIR = Path(__file__).resolve().parent
 ML_ENGINE_DIR = TEST_DIR.parent
@@ -353,3 +354,59 @@ def test_dockerfile_copies_features_package():
         )
         assert proc.returncode == 0, proc.stderr
         assert "docker-layout import OK" in proc.stdout
+
+
+def test_audit_19_extractor_single_pass_parity():
+    """#19: FeatureExtractorPipeline.extract_canonical_features_v2 and extract_27_from_http stay bit-identical."""
+    from features.canonicalizer import canonicalize_payload, canonicalize_payload_with_depth, get_encoding_layer_depth
+    from features.extractor import FeatureExtractorPipeline
+
+    pipeline = FeatureExtractorPipeline()
+    samples = [
+        ("/api/search", "q=clean book title", None),
+        ("/api/v1/vulnerable/admin/ping/", None, '{"host": "127.0.0.1; cat /etc/passwd | grep root"}'),
+        ("/api/v1/vulnerable/books/search/", "q=%2527%2520OR%25201%253D1--&x=&lt;script&gt;", None),
+        ("/graphql", "query={ping}", '{"variables":{"a":"$(whoami)"}}'),
+        ("/", None, None),
+    ]
+    for path, qp, body in samples:
+        v_http = extract_27_from_http(path=path, query_params=qp, body=body)
+        v_pipe = pipeline.extract_canonical_features_v2(path=path, query_params=qp, body=body).to_numpy(dtype=np.float32)
+        assert float(np.max(np.abs(v_http - v_pipe))) == 0.0
+
+    for raw in ("plain text", "%27%20UNION%20SELECT", "%25252Fetc%25252Fpasswd", "&lt;svg onload=alert(1)&gt;", ""):
+        canon, depth = canonicalize_payload_with_depth(raw)
+        assert canon == canonicalize_payload(raw)
+        assert depth == get_encoding_layer_depth(raw)
+
+
+def test_extract_27_golden_values_indices_21_to_25():
+    """#19: Golden-value checks for 27-D vector indices 21..25 against hand-calculated expected values."""
+    # Index 21: param_value_entropy_ratio = min(1.0, max_entropy(values) / 8.0)
+    # In resolve_payload_text(path="/p", query_params="a=aaaa"), canonical text is "/p a=aaaa" -> value "aaaa" (entropy=0.0)
+    vec_low_ent = extract_27_from_http(path="/p", query_params="a=aaaa")
+    assert vec_low_ent[21] == pytest.approx(0.0, abs=1e-6)
+    # 8 distinct chars in value "abcdefgh" -> Shannon entropy = log2(8) = 3.0 -> 3.0 / 8.0 = 0.375
+    vec_ent = extract_27_from_http(path="/p", query_params="k=abcdefgh")
+    assert vec_ent[21] == pytest.approx(0.375, abs=1e-6)
+
+    # Index 22: numeric_anomaly_flag (1.0 on 1=1 or 'a'='a', 0.0 on clean numeric id)
+    vec_num_true = extract_27_from_http(path="/items", query_params="id=1=1")
+    vec_num_false = extract_27_from_http(path="/items", query_params="id=42")
+    assert vec_num_true[22] == 1.0
+    assert vec_num_false[22] == 0.0
+
+    # Index 23: natural_text_ratio = len([a-zA-Z ]) / max(1, len(text))
+    # query_params="ab12" -> canonical text is "/ ab12" (6 chars: '/', ' ', 'a', 'b', '1', '2') -> 3 alpha/space / 6 = 0.5
+    vec_nat = extract_27_from_http(path="/", query_params="ab12")
+    assert vec_nat[23] == pytest.approx(3.0 / 6.0, abs=1e-6)
+
+    # Index 24: safe_structured_ratio = len([a-zA-Z0-9_=&./:-]) / max(1, len(text))
+    # query_params="a=1;'" -> text is "/ a=1;'" (7 chars); safe chars '/', 'a', '=', '1' = 4 -> 4/7
+    vec_safe = extract_27_from_http(path="/", query_params="a=1;'")
+    assert vec_safe[24] == pytest.approx(4.0 / 7.0, abs=1e-6)
+
+    # Index 25: protocol_complexity_score = min(20.0, count('{','[','<','&','='))
+    # body='{"a":[1<2]}' & query="x=1&y=2": text '/ x=1&y=2 {"a":[1<2]}' has 1 '{', 1 '[', 1 '<', 1 '&', 2 '=' = 6.0
+    vec_proto = extract_27_from_http(path="/", query_params="x=1&y=2", body='{"a":[1<2]}')
+    assert vec_proto[25] == pytest.approx(6.0, abs=1e-6)

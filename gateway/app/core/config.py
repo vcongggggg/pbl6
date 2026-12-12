@@ -1,10 +1,11 @@
 import hashlib
+import json
 import logging
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 logger = logging.getLogger("waf.gateway.config")
 
@@ -24,13 +25,17 @@ class Settings(BaseSettings):
 
     # Security (fail-closed: must be injected explicitly via ADMIN_API_KEY env var)
     admin_api_key: str = ""
-    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    cors_origins: Annotated[list[str], NoDecode] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
     # Database
     database_url: str = "sqlite:///./data/waf_security.db"
 
     # Target Web API (In-house Bookie / Vulnerable API)
     target_api_url: str = "http://vulnerable-api:5000"
+    allowed_internal_target_hosts: Annotated[list[str], NoDecode] = []
 
     # Proxy Timeouts (in seconds)
     proxy_timeout_connect: float = 5.0
@@ -81,10 +86,25 @@ class Settings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def parse_cors_origins(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "cors_origins" in data:
-            val = data["cors_origins"]
-            if isinstance(val, str):
-                data["cors_origins"] = [o.strip() for o in val.split(",") if o.strip()]
+        if isinstance(data, dict):
+            for field_name in ("cors_origins", "allowed_internal_target_hosts"):
+                val = data.get(field_name)
+                if isinstance(val, str):
+                    stripped = val.strip()
+                    if not stripped:
+                        data.pop(field_name, None)
+                        continue
+                    if stripped.startswith("["):
+                        try:
+                            parsed = json.loads(stripped)
+                            if isinstance(parsed, list):
+                                data[field_name] = [
+                                    str(o).strip() for o in parsed if str(o).strip()
+                                ]
+                                continue
+                        except json.JSONDecodeError:
+                            pass
+                    data[field_name] = [o.strip() for o in stripped.split(",") if o.strip()]
         return data
 
     @model_validator(mode="after")

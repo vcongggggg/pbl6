@@ -152,7 +152,7 @@ def dashboard_users(request: HttpRequest) -> HttpResponse:
     if not _require_perm(request, "auth.view_user", "dashboard"):
         return redirect("dashboard")
     query = request.GET.get("q", "").strip()
-    users_qs = User.objects.all()
+    users_qs = User.objects.prefetch_related("groups").all()
     if query:
         users_qs = users_qs.filter(
             Q(username__icontains=query)
@@ -418,19 +418,21 @@ def _csv_safe_cell(value):
 def export_orders_csv(request):
     if not _require_perm(request, "books.view_order", "dashboard"):
         return redirect("dashboard")
-    response = HttpResponse(content_type="text/csv; charset=utf-8-sig")
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = 'attachment; filename="orders.csv"'
     response.write("\ufeff")  # BOM for Excel
     writer = csv.writer(response)
     writer.writerow(["Ma don", "Khach hang", "Trang thai", "Tong tien", "Giam gia", "Tong thanh toan", "Ngay dat", "Dia chi"])
-    for order in Order.objects.select_related("user").order_by("-created_at"):
+    for order in Order.objects.select_related("user").prefetch_related("items").order_by("-created_at"):
+        order_subtotal = order.subtotal
+        order_total = max(Decimal("0"), order_subtotal - (order.discount_amount or Decimal("0")))
         writer.writerow([
             order.pk,
             _csv_safe_cell(order.user.username),
             _csv_safe_cell(order.status_display_vi),
-            float(order.subtotal),
+            float(order_subtotal),
             float(order.discount_amount),
-            float(order.total),
+            float(order_total),
             order.created_at.strftime("%Y-%m-%d %H:%M"),
             _csv_safe_cell(order.shipping_address or ""),
         ])
@@ -448,7 +450,7 @@ def export_orders_csv(request):
 def export_books_csv(request):
     if not _require_perm(request, "books.view_book", "dashboard"):
         return redirect("dashboard")
-    response = HttpResponse(content_type="text/csv; charset=utf-8-sig")
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = 'attachment; filename="books.csv"'
     response.write("\ufeff")
     writer = csv.writer(response)

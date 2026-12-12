@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass, field
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import httpx
 
@@ -383,6 +383,39 @@ class DispatchResult:
         return asdict(self)
 
 
+def parse_waf_wire_telemetry(
+    headers: Mapping[str, str] | dict[str, str],
+    body_json: dict[str, Any] | None = None,
+    is_blocked: bool = False,
+) -> tuple[str | None, str | None, str | None, str | None, float | None]:
+    """Parse case-insensitive X-WAF-* telemetry headers with JSON score fallback (#5)."""
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    waf_action = lowered.get("x-waf-action")
+    waf_decision = lowered.get("x-waf-decision")
+    waf_ml_type = lowered.get("x-waf-ml-type")
+    request_id = lowered.get("x-request-id")
+
+    threat_score: float | None = None
+    raw_score = lowered.get("x-waf-risk-score")
+    if raw_score is not None:
+        try:
+            threat_score = float(raw_score)
+        except (TypeError, ValueError):
+            threat_score = None
+
+    if is_blocked and threat_score is None and isinstance(body_json, dict):
+        fallback = body_json.get("threat_score")
+        if fallback is None:
+            fallback = body_json.get("risk_score")
+        if fallback is not None:
+            try:
+                threat_score = float(fallback)
+            except (TypeError, ValueError):
+                threat_score = None
+
+    return waf_action, waf_decision, waf_ml_type, request_id, threat_score
+
+
 class HttpDispatcher:
     """Dispatches HTTP requests through the WAF Gateway and bakes telemetry."""
 
@@ -511,10 +544,18 @@ class HttpDispatcher:
                 if (self.auth.token is not None and self.auth.token != old_token) or (
                     self.auth.login_attempts != old_attempts and self.auth.logged_in
                 ):
-                    req_headers.update(self.auth.auth_headers())
+                    fresh_hdrs = self.auth.auth_headers()
+                    fresh_lower = {k.lower() for k in fresh_hdrs}
+                    for existing_k in [k for k in req_headers if k.lower() in fresh_lower]:
+                        del req_headers[existing_k]
+                    req_headers.update(fresh_hdrs)
                     _refreshed = True
                 elif self.auth.login(self._client):
-                    req_headers.update(self.auth.auth_headers())
+                    fresh_hdrs = self.auth.auth_headers()
+                    fresh_lower = {k.lower() for k in fresh_hdrs}
+                    for existing_k in [k for k in req_headers if k.lower() in fresh_lower]:
+                        del req_headers[existing_k]
+                    req_headers.update(fresh_hdrs)
                     _refreshed = True
                 else:
                     return result
@@ -558,7 +599,8 @@ class HttpDispatcher:
             if delay > 0:
                 time.sleep(delay)
 
-        # Retry: lỗi mạng hoặc 429/5xx thì gửi lại (backoff hàm mũ, tối đa 5s).
+        # Retry: chỉ áp dụng với idempotent method (GET/HEAD/OPTIONS) khi lỗi mạng hoặc 429/5xx.
+        allow_retry = method.upper() in ("GET", "HEAD", "OPTIONS")
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             start_time = time.perf_counter()
@@ -577,7 +619,7 @@ class HttpDispatcher:
                 last_exc = exc
                 latency_ms = (time.perf_counter() - start_time) * 1000.0
                 logger.warning("HTTP dispatch connection error to %s: %s", target_url, exc)
-                if attempt < self.max_retries:
+                if allow_retry and attempt < self.max_retries:
                     time.sleep(min(5.0, self.retry_backoff_s * (2 ** attempt)))
                     continue
                 return DispatchResult(
@@ -589,7 +631,7 @@ class HttpDispatcher:
                     user_agent=req_headers["User-Agent"],
                 )
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+            if allow_retry and resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
                 logger.debug(
                     "HTTP %s on %s — retry %d/%d",
                     resp.status_code, target_url, attempt + 1, self.max_retries,
@@ -624,22 +666,28 @@ class HttpDispatcher:
         body_text = resp.text
         status = resp.status_code
 
-        waf_action = None
-        waf_decision = None
-        waf_ml_type = None
-        request_id = resp_headers.get("x-request-id")
-        threat_score: float | None = None
-
         blocked_reason: str | None = None
         # Fix4 #14: only the gateway's own block body counts as WAF-blocked;
         # a 403/429 from the target app itself is its own decision.
         is_blocked = is_gateway_block_response(status, body_text)
 
-        if is_blocked:
+        body_json: dict[str, Any] | None = None
+        if body_text:
             try:
-                data = resp.json()
-                blocked_reason = data.get("reason") or data.get("detail")
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    body_json = parsed
             except Exception:
+                body_json = None
+
+        waf_action, waf_decision, waf_ml_type, request_id, threat_score = (
+            parse_waf_wire_telemetry(resp_headers, body_json=body_json, is_blocked=is_blocked)
+        )
+
+        if is_blocked:
+            if isinstance(body_json, dict):
+                blocked_reason = body_json.get("reason") or body_json.get("detail")
+            else:
                 blocked_reason = body_text[:200] if body_text else "Blocked by WAF"
 
         confirmed_bypass = False

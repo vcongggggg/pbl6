@@ -1,18 +1,27 @@
+import asyncio
 import datetime
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
 from app.core.config import Settings, get_settings
-from app.db.models import RequestLog, SecurityEvent, WafConfigModel
+from app.db.models import AuditLog, RequestLog, SecurityEvent, UpstreamTarget, WafConfigModel
 from app.db.session import get_db
+from app.services.targets import (
+    get_targets_cache_version,
+    invalidate_targets_cache,
+    validate_match_host,
+    validate_target_base_url,
+    validate_target_slug,
+    validate_waf_mode_override,
+)
 from app.services.upstream_health import probe_upstream_health
 
 router = APIRouter(
@@ -22,8 +31,9 @@ router = APIRouter(
 )
 
 # shortcut: process-local upstream probe cache; avoids probing upstream on every 2s poll, replace with shared store if horizontally scaled
-_UPSTREAM_HEALTH_CACHE: dict[str, tuple[float, str, float]] = {}
+_UPSTREAM_HEALTH_CACHE: dict[tuple[str, bool], tuple[float, str, float]] = {}
 _UPSTREAM_HEALTH_TTL_SEC = 5.0
+_LAST_DASHBOARD_TARGETS_VER = -1
 
 
 def _utc_iso(ts: datetime.datetime | None) -> str:
@@ -34,15 +44,32 @@ def _utc_iso(ts: datetime.datetime | None) -> str:
     return raw if raw.endswith("Z") or "+" in raw else f"{raw}Z"
 
 
-async def check_target_upstream(request: Request, target_url: str) -> tuple[str, float]:
+async def check_target_upstream(
+    request: Request,
+    target_url: str,
+    *,
+    skip_ssrf_recheck: bool | None = None,
+) -> tuple[str, float]:
     """Helper to ping target upstream for latency and status with short TTL caching."""
+    global _LAST_DASHBOARD_TARGETS_VER
+    cur_ver = get_targets_cache_version()
+    if cur_ver != _LAST_DASHBOARD_TARGETS_VER:
+        _UPSTREAM_HEALTH_CACHE.clear()
+        _LAST_DASHBOARD_TARGETS_VER = cur_ver
+
+    cache_key = (target_url, bool(skip_ssrf_recheck))
     is_test = get_settings().app_env == "test"
     if not is_test:
-        cached = _UPSTREAM_HEALTH_CACHE.get(target_url)
+        cached = _UPSTREAM_HEALTH_CACHE.get(cache_key)
         if cached is not None and (time.monotonic() - cached[0]) < _UPSTREAM_HEALTH_TTL_SEC:
             return (cached[1], cached[2])
 
-    probe = await probe_upstream_health(request, target_url, timeout=2.0)
+    probe = await probe_upstream_health(
+        request,
+        target_url,
+        timeout=2.0,
+        skip_ssrf_recheck=skip_ssrf_recheck,
+    )
     latency = round(probe.latency_ms, 1)
     if not probe.reachable:
         status_label = "unreachable"
@@ -52,27 +79,60 @@ async def check_target_upstream(request: Request, target_url: str) -> tuple[str,
         status_label = "degraded"
 
     if not is_test:
-        _UPSTREAM_HEALTH_CACHE[target_url] = (time.monotonic(), status_label, latency)
+        _UPSTREAM_HEALTH_CACHE[cache_key] = (time.monotonic(), status_label, latency)
     return (status_label, latency)
 
 
-def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, Any]:
-    """Executes blocking SQLite telemetry aggregations off the asyncio event loop (A-06)."""
-    total_requests = db.query(RequestLog).count()
+def _normalize_target_filter(target: str | None) -> str | None:
+    if not target:
+        return None
+    cleaned = target.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    return cleaned
 
-    event_agg = db.query(
-        func.count(SecurityEvent.id),
-        func.avg(SecurityEvent.rule_score),
-        func.avg(SecurityEvent.risk_score),
-        func.sum(case((SecurityEvent.action.in_(["BLOCK", "BLOCKED"]), 1), else_=0)),
-        func.sum(case((SecurityEvent.action.in_(["RATE_LIMIT", "RATE_LIMITED"]), 1), else_=0)),
-        func.sum(case((SecurityEvent.action.in_(["MONITOR", "DETECTED"]), 1), else_=0)),
-    ).one()
+
+def _apply_target_col_filter(query: Any, col: Any, target_norm: str | None) -> Any:
+    if target_norm is None:
+        return query
+    if target_norm == "default":
+        return query.filter(or_(col == "default", col.is_(None)))
+    return query.filter(col == target_norm)
+
+
+def _compute_dashboard_stats_sync(
+    db: Session,
+    settings: Settings,
+    target: str | None = None,
+) -> dict[str, Any]:
+    """Executes blocking SQLite telemetry aggregations off the asyncio event loop (A-06)."""
+    target_norm = _normalize_target_filter(target)
+
+    req_base = _apply_target_col_filter(db.query(RequestLog), RequestLog.target_slug, target_norm)
+    total_requests = req_base.count()
+
+    ev_agg_query = _apply_target_col_filter(
+        db.query(
+            func.count(SecurityEvent.id),
+            func.avg(SecurityEvent.rule_score),
+            func.avg(SecurityEvent.risk_score),
+            func.sum(case((SecurityEvent.action.in_(["BLOCK", "BLOCKED"]), 1), else_=0)),
+            func.sum(case((SecurityEvent.action.in_(["RATE_LIMIT", "RATE_LIMITED"]), 1), else_=0)),
+            func.sum(case((SecurityEvent.action.in_(["MONITOR", "DETECTED"]), 1), else_=0)),
+        ),
+        SecurityEvent.target_slug,
+        target_norm,
+    )
+    event_agg = ev_agg_query.one()
 
     attacks_detected = int(event_agg[0] or 0)
-    attack_request_ids = db.query(SecurityEvent.request_id).distinct()
+    attack_request_ids = _apply_target_col_filter(
+        db.query(SecurityEvent.request_id), SecurityEvent.target_slug, target_norm
+    ).distinct()
     safe_requests = (
-        db.query(func.count(RequestLog.id))
+        _apply_target_col_filter(
+            db.query(func.count(RequestLog.id)), RequestLog.target_slug, target_norm
+        )
         .filter(~RequestLog.request_id.in_(attack_request_ids))
         .scalar()
         or 0
@@ -90,7 +150,11 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
     monitored_count = int(event_agg[5] or 0)
 
     attack_counts = (
-        db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id))
+        _apply_target_col_filter(
+            db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id)),
+            SecurityEvent.target_slug,
+            target_norm,
+        )
         .group_by(SecurityEvent.attack_type)
         .all()
     )
@@ -98,7 +162,14 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
 
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     cutoff_60s = now - datetime.timedelta(seconds=60)
-    req_count_60s = db.query(func.count(RequestLog.id)).filter(RequestLog.timestamp >= cutoff_60s).scalar() or 0
+    req_count_60s = (
+        _apply_target_col_filter(
+            db.query(func.count(RequestLog.id)), RequestLog.target_slug, target_norm
+        )
+        .filter(RequestLog.timestamp >= cutoff_60s)
+        .scalar()
+        or 0
+    )
     current_rps = round(req_count_60s / 60.0, 2)
 
     active_waf_mode = settings.waf_mode
@@ -106,6 +177,41 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
         cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
         if cfg and cfg.value:
             active_waf_mode = cfg.value
+    except Exception:
+        pass
+
+    resolved_target_url = settings.target_api_url
+    resolved_target_slug = "default"
+    resolved_target_enabled = True
+    resolved_target_known = True
+    resolved_target_is_env_default = True
+    target_waf_mode_override: str | None = None
+    try:
+        if target_norm:
+            t_row = db.query(UpstreamTarget).filter(UpstreamTarget.slug == target_norm).first()
+            if t_row:
+                resolved_target_url = t_row.base_url
+                resolved_target_slug = t_row.slug
+                resolved_target_enabled = bool(t_row.enabled)
+                resolved_target_is_env_default = False
+                target_waf_mode_override = t_row.waf_mode_override
+            elif target_norm != "default":
+                resolved_target_url = ""
+                resolved_target_slug = target_norm
+                resolved_target_enabled = False
+                resolved_target_known = False
+                resolved_target_is_env_default = False
+        else:
+            def_row = (
+                db.query(UpstreamTarget)
+                .filter(UpstreamTarget.enabled.is_(True), UpstreamTarget.is_default.is_(True))
+                .first()
+            )
+            if def_row:
+                resolved_target_url = def_row.base_url
+                resolved_target_slug = def_row.slug
+                resolved_target_is_env_default = False
+                target_waf_mode_override = def_row.waf_mode_override
     except Exception:
         pass
 
@@ -120,8 +226,13 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
         "rate_limited_count": rate_limited_count,
         "monitored_count": monitored_count,
         "family_counts": family_counts,
-        "target_url": settings.target_api_url,
+        "target_url": resolved_target_url,
+        "target_slug": resolved_target_slug,
+        "target_enabled": resolved_target_enabled,
+        "target_known": resolved_target_known,
+        "target_is_env_default": resolved_target_is_env_default,
         "waf_mode": active_waf_mode,
+        "target_waf_mode_override": target_waf_mode_override,
         "current_rps": current_rps,
         "active_phase": "Phase 2 & Phase 7/8 (Rule + ML + Rate Limiting Active)",
     }
@@ -130,15 +241,31 @@ def _compute_dashboard_stats_sync(db: Session, settings: Settings) -> dict[str, 
 @router.get("/stats", summary="Get aggregated dashboard metrics")
 async def get_dashboard_stats(
     request: Request,
+    target: str | None = Query(default=None),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     """Computes genuine real-time telemetry metrics and security KPIs directly from SQLite tables (NIST SP 800-137 & ISO/IEC 27004)."""
-    stats_sync = await anyio.to_thread.run_sync(_compute_dashboard_stats_sync, db, settings)
+    stats_sync = await anyio.to_thread.run_sync(
+        _compute_dashboard_stats_sync, db, settings, target
+    )
 
-    # Ping target upstream asynchronously
+    is_target_known = bool(stats_sync.pop("target_known", True))
+    is_target_enabled = bool(stats_sync.pop("target_enabled", True))
+    is_env_default = bool(stats_sync.pop("target_is_env_default", False))
+    if not is_target_known:
+        stats_sync["target_status"] = "unknown"
+        stats_sync["target_latency_ms"] = 0.0
+        return stats_sync
+    if not is_target_enabled:
+        stats_sync["target_status"] = "disabled"
+        stats_sync["target_latency_ms"] = 0.0
+        return stats_sync
+
+    # Ping resolved target upstream asynchronously
+    probe_url = str(stats_sync.get("target_url") or settings.target_api_url).rstrip("/")
     target_status, target_latency_ms = await check_target_upstream(
-        request, settings.target_api_url.rstrip("/")
+        request, probe_url, skip_ssrf_recheck=is_env_default
     )
 
     stats_sync["target_status"] = target_status
@@ -154,9 +281,13 @@ def get_dashboard_events(
     severity: str | None = None,
     attack_type: str | None = None,
     q: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Returns genuine security detection incidents with filtering and pagination."""
-    query = db.query(SecurityEvent)
+    target_norm = _normalize_target_filter(target)
+    query = _apply_target_col_filter(
+        db.query(SecurityEvent), SecurityEvent.target_slug, target_norm
+    )
 
     if severity and severity.upper() != "ALL":
         query = query.filter(SecurityEvent.severity == severity.upper())
@@ -218,6 +349,7 @@ def get_dashboard_events(
             "rule_name": rule_name,
             "location": location,
             "evidence": evidence_snippet,
+            "target_slug": ev.target_slug or "default",
             "details": details_obj,
         })
 
@@ -233,16 +365,22 @@ def get_dashboard_events(
 def get_dashboard_timeline(
     db: Session = Depends(get_db),
     minutes: int = Query(30, ge=5, le=1440),
+    target: str | None = None,
 ) -> list[dict[str, Any]]:
     """Gathers real-time request and attack volumes grouped into time buckets."""
+    target_norm = _normalize_target_filter(target)
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     cutoff = now - datetime.timedelta(minutes=minutes)
 
     # Fetch request counts grouped by minute (using YYYY-MM-DD HH:MM to maintain chronological sort across midnight)
     req_rows = (
-        db.query(
-            func.strftime("%Y-%m-%d %H:%M", RequestLog.timestamp).label("minute"),
-            func.count(RequestLog.id).label("cnt"),
+        _apply_target_col_filter(
+            db.query(
+                func.strftime("%Y-%m-%d %H:%M", RequestLog.timestamp).label("minute"),
+                func.count(RequestLog.id).label("cnt"),
+            ),
+            RequestLog.target_slug,
+            target_norm,
         )
         .filter(RequestLog.timestamp >= cutoff)
         .group_by("minute")
@@ -253,9 +391,13 @@ def get_dashboard_timeline(
 
     # Fetch attack counts grouped by minute
     sec_rows = (
-        db.query(
-            func.strftime("%Y-%m-%d %H:%M", SecurityEvent.timestamp).label("minute"),
-            func.count(SecurityEvent.id).label("cnt"),
+        _apply_target_col_filter(
+            db.query(
+                func.strftime("%Y-%m-%d %H:%M", SecurityEvent.timestamp).label("minute"),
+                func.count(SecurityEvent.id).label("cnt"),
+            ),
+            SecurityEvent.target_slug,
+            target_norm,
         )
         .filter(SecurityEvent.timestamp >= cutoff)
         .group_by("minute")
@@ -307,10 +449,16 @@ _DYNAMIC_DISTRIBUTION_COLORS: tuple[str, ...] = (
 @router.get("/distribution", summary="Get attack family distribution")
 def get_dashboard_distribution(
     db: Session = Depends(get_db),
+    target: str | None = None,
 ) -> list[dict[str, Any]]:
     """Calculates percentage distribution dynamically across all recorded attack types."""
+    target_norm = _normalize_target_filter(target)
     rows = (
-        db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id))
+        _apply_target_col_filter(
+            db.query(SecurityEvent.attack_type, func.count(SecurityEvent.id)),
+            SecurityEvent.target_slug,
+            target_norm,
+        )
         .group_by(SecurityEvent.attack_type)
         .all()
     )
@@ -376,6 +524,7 @@ def reset_demo_data(db: Session = Depends(get_db)) -> dict[str, str]:
     )
     db.commit()
     invalidate_waf_mode_cache()
+    invalidate_targets_cache()
     return {
         "status": "ok",
         "message": "Security events and request logs reset successfully for clean demonstration.",
@@ -456,9 +605,15 @@ def get_attack_sessions(
     limit: int = Query(10, ge=1, le=50),
     client_ip: str | None = None,
     stage: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Returns aggregated attack sessions correlated across time windows and kill-chain stages (Master Plan B4)."""
-    base_query = db.query(SecurityEvent).filter(SecurityEvent.session_id.isnot(None))
+    target_norm = _normalize_target_filter(target)
+    base_query = _apply_target_col_filter(
+        db.query(SecurityEvent).filter(SecurityEvent.session_id.isnot(None)),
+        SecurityEvent.target_slug,
+        target_norm,
+    )
 
     if client_ip and client_ip.strip():
         base_query = base_query.filter(SecurityEvent.client_ip == client_ip.strip())
@@ -509,6 +664,9 @@ def get_attack_sessions(
         events_query = events_query.filter(SecurityEvent.client_ip == client_ip.strip())
     if stage and stage.strip() and stage.upper() != "ALL":
         events_query = events_query.filter(SecurityEvent.kill_chain_stage == stage.strip().upper())
+    events_query = _apply_target_col_filter(
+        events_query, SecurityEvent.target_slug, target_norm
+    )
 
     all_events = (
         events_query.order_by(SecurityEvent.timestamp.asc()).all()
@@ -574,4 +732,354 @@ def get_attack_sessions(
         "page": page,
         "limit": limit,
         "items": items,
+    }
+
+
+class ManageTargetRequest(BaseModel):
+    action: Literal[
+        "create",
+        "update",
+        "delete",
+        "set_default",
+        "clear_default",
+        "toggle_enabled",
+    ]
+    slug: str = Field(..., min_length=1, max_length=64)
+    name: str | None = Field(default=None, max_length=120)
+    base_url: str | None = Field(default=None, max_length=512)
+    match_host: str | None = Field(default=None, max_length=255)
+    enabled: bool | None = None
+    is_default: bool | None = None
+    waf_mode_override: str | None = Field(default=None, max_length=32)
+    schema_validation_enabled: bool | None = None
+
+
+def _load_targets_overview_sync(db: Session, settings: Settings) -> list[dict[str, Any]]:
+    rows = db.query(UpstreamTarget).order_by(UpstreamTarget.id.asc()).all()
+    req_counts_raw = (
+        db.query(
+            func.coalesce(RequestLog.target_slug, "default"),
+            func.count(RequestLog.id),
+        )
+        .group_by(func.coalesce(RequestLog.target_slug, "default"))
+        .all()
+    )
+    req_counts = {str(k): int(v) for k, v in req_counts_raw}
+
+    ev_counts_raw = (
+        db.query(
+            func.coalesce(SecurityEvent.target_slug, "default"),
+            func.count(SecurityEvent.id),
+        )
+        .group_by(func.coalesce(SecurityEvent.target_slug, "default"))
+        .all()
+    )
+    ev_counts = {str(k): int(v) for k, v in ev_counts_raw}
+
+    has_db_default = any(r.enabled and r.is_default for r in rows)
+    has_default_slug = any(r.slug == "default" for r in rows)
+
+    items: list[dict[str, Any]] = []
+    if not has_default_slug:
+        items.append({
+            "slug": "default",
+            "name": "Primary Upstream (.env)",
+            "base_url": settings.target_api_url.rstrip("/"),
+            "match_host": None,
+            "enabled": True,
+            "is_default": not has_db_default,
+            "waf_mode_override": None,
+            "schema_validation_enabled": settings.schema_validation_enabled,
+            "source": "env",
+            "proxy_path": "/t/default",
+            "total_requests": req_counts.get("default", 0),
+            "attacks_detected": ev_counts.get("default", 0),
+        })
+
+    for r in rows:
+        items.append({
+            "slug": r.slug,
+            "name": r.name,
+            "base_url": r.base_url,
+            "match_host": r.match_host,
+            "enabled": bool(r.enabled),
+            "is_default": bool(r.is_default),
+            "waf_mode_override": r.waf_mode_override,
+            "schema_validation_enabled": (
+                settings.schema_validation_enabled
+                if r.schema_validation_enabled is None
+                else bool(r.schema_validation_enabled)
+            ),
+            "source": "db",
+            "proxy_path": f"/t/{r.slug}",
+            "total_requests": req_counts.get(r.slug, 0),
+            "attacks_detected": ev_counts.get(r.slug, 0),
+        })
+    return items
+
+
+@router.get("/targets", summary="List all protected upstream URLs and health status")
+async def get_dashboard_targets(
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Returns all registered upstream targets with live reachability, latency, and telemetry counts."""
+    items = await anyio.to_thread.run_sync(_load_targets_overview_sync, db, settings)
+
+    async def _enrich_health(item: dict[str, Any]) -> dict[str, Any]:
+        if not item.get("enabled", True):
+            return {**item, "status": "disabled", "latency_ms": 0.0}
+        status_label, latency_ms = await check_target_upstream(
+            request,
+            str(item["base_url"]).rstrip("/"),
+            skip_ssrf_recheck=(item.get("source") == "env"),
+        )
+        return {**item, "status": status_label, "latency_ms": latency_ms}
+
+    enriched = await asyncio.gather(*(_enrich_health(it) for it in items))
+    return {"items": list(enriched), "total": len(enriched)}
+
+
+@router.post("/targets", summary="Create, update, toggle, or delete protected upstream URLs")
+def manage_dashboard_targets(
+    payload: ManageTargetRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Manages multi-target reverse proxy entries directly from the SOC Dashboard."""
+    try:
+        slug = validate_target_slug(payload.slug)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    act = payload.action
+    existing = db.query(UpstreamTarget).filter(UpstreamTarget.slug == slug).first()
+
+    if act == "clear_default":
+        db.query(UpstreamTarget).filter(UpstreamTarget.is_default.is_(True)).update(
+            {UpstreamTarget.is_default: False}, synchronize_session=False
+        )
+        db.add(
+            AuditLog(
+                actor="admin",
+                action="CLEAR_DEFAULT_TARGET",
+                key="default_target",
+                old_value=slug,
+                new_value="env:default",
+            )
+        )
+        db.commit()
+        invalidate_targets_cache()
+        return {"status": "success", "slug": "default", "message": "Reverted primary target to .env default."}
+
+    if act == "set_default":
+        if slug == "default" and existing is None:
+            db.query(UpstreamTarget).filter(UpstreamTarget.is_default.is_(True)).update(
+                {UpstreamTarget.is_default: False}, synchronize_session=False
+            )
+            db.add(
+                AuditLog(
+                    actor="admin",
+                    action="SET_DEFAULT_TARGET",
+                    key="default_target",
+                    old_value="custom",
+                    new_value="env:default",
+                )
+            )
+            db.commit()
+            invalidate_targets_cache()
+            return {"status": "success", "slug": "default", "message": "Primary target set to .env default."}
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Target '{slug}' not found.")
+        db.query(UpstreamTarget).filter(UpstreamTarget.slug != slug).update(
+            {UpstreamTarget.is_default: False}, synchronize_session=False
+        )
+        existing.is_default = True
+        existing.enabled = True
+        db.add(
+            AuditLog(
+                actor="admin",
+                action="SET_DEFAULT_TARGET",
+                key="default_target",
+                old_value=None,
+                new_value=f"{slug} -> {existing.base_url}",
+            )
+        )
+        db.commit()
+        invalidate_targets_cache()
+        return {
+            "status": "success",
+            "slug": slug,
+            "message": f"Target '{slug}' is now the primary protected upstream.",
+        }
+
+    if act == "delete":
+        if existing is None:
+            if slug == "default":
+                raise HTTPException(status_code=400, detail="Built-in .env default target cannot be deleted.")
+            raise HTTPException(status_code=404, detail=f"Target '{slug}' not found.")
+        old_url = existing.base_url
+        db.delete(existing)
+        db.add(
+            AuditLog(
+                actor="admin",
+                action="DELETE_TARGET",
+                key=f"target:{slug}",
+                old_value=old_url,
+                new_value=None,
+            )
+        )
+        db.commit()
+        invalidate_targets_cache()
+        return {"status": "success", "slug": slug, "message": f"Removed target '{slug}'."}
+
+    if act == "toggle_enabled":
+        if existing is None:
+            if slug == "default":
+                raise HTTPException(status_code=400, detail="Built-in .env default target cannot be disabled.")
+            raise HTTPException(status_code=404, detail=f"Target '{slug}' not found.")
+        new_enabled = (not existing.enabled) if payload.enabled is None else bool(payload.enabled)
+        existing.enabled = new_enabled
+        if not new_enabled and existing.is_default:
+            existing.is_default = False
+        db.add(
+            AuditLog(
+                actor="admin",
+                action="TOGGLE_TARGET",
+                key=f"target:{slug}",
+                old_value=str(not new_enabled),
+                new_value=str(new_enabled),
+            )
+        )
+        db.commit()
+        invalidate_targets_cache()
+        return {
+            "status": "success",
+            "slug": slug,
+            "enabled": new_enabled,
+            "message": f"Target '{slug}' {'enabled' if new_enabled else 'disabled'}.",
+        }
+
+    # create or update
+    if act == "create" and slug == "default":
+        raise HTTPException(
+            status_code=422,
+            detail="Slug 'default' is reserved for the built-in .env target.",
+        )
+    if act == "update" and existing is None:
+        raise HTTPException(status_code=404, detail=f"Target '{slug}' not found.")
+
+    try:
+        clean_url = (
+            validate_target_base_url(
+                payload.base_url or "",
+                gateway_port=settings.app_port,
+                allowed_internal_hosts=settings.allowed_internal_target_hosts,
+            )
+            if (act == "create" or payload.base_url is not None)
+            else existing.base_url
+        )
+        clean_host = validate_match_host(payload.match_host)
+        clean_mode = validate_waf_mode_override(payload.waf_mode_override)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    if clean_host:
+        conflict_host = (
+            db.query(UpstreamTarget)
+            .filter(UpstreamTarget.match_host == clean_host, UpstreamTarget.slug != slug)
+            .first()
+        )
+        if conflict_host is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Host '{clean_host}' is already assigned to target '{conflict_host.slug}'.",
+            )
+
+    if act == "create":
+        if existing is not None:
+            raise HTTPException(status_code=409, detail=f"Target slug '{slug}' already exists.")
+        make_default = bool(payload.is_default)
+        make_enabled = True if payload.enabled is None else bool(payload.enabled)
+        if make_default:
+            make_enabled = True
+            db.query(UpstreamTarget).filter(UpstreamTarget.is_default.is_(True)).update(
+                {UpstreamTarget.is_default: False}, synchronize_session=False
+            )
+        new_row = UpstreamTarget(
+            slug=slug,
+            name=(payload.name or slug).strip() or slug,
+            base_url=clean_url,
+            match_host=clean_host,
+            enabled=make_enabled,
+            is_default=make_default,
+            waf_mode_override=clean_mode,
+            schema_validation_enabled=(
+                None
+                if payload.schema_validation_enabled is None
+                else bool(payload.schema_validation_enabled)
+            ),
+        )
+        db.add(new_row)
+        db.add(
+            AuditLog(
+                actor="admin",
+                action="CREATE_TARGET",
+                key=f"target:{slug}",
+                old_value=None,
+                new_value=clean_url,
+            )
+        )
+        db.commit()
+        invalidate_targets_cache()
+        return {
+            "status": "success",
+            "slug": slug,
+            "proxy_path": f"/t/{slug}",
+            "message": f"Added protected target '{slug}' ({clean_url}).",
+        }
+
+    # act == "update"
+    assert existing is not None
+    old_summary = f"{existing.base_url} (mode={existing.waf_mode_override})"
+    if payload.name is not None and payload.name.strip():
+        existing.name = payload.name.strip()
+    if payload.base_url is not None:
+        existing.base_url = clean_url
+    if payload.match_host is not None:
+        existing.match_host = clean_host
+    if payload.waf_mode_override is not None:
+        existing.waf_mode_override = clean_mode
+    if payload.schema_validation_enabled is not None:
+        existing.schema_validation_enabled = bool(payload.schema_validation_enabled)
+    if payload.enabled is not None:
+        existing.enabled = bool(payload.enabled)
+        if not existing.enabled:
+            existing.is_default = False
+    if payload.is_default is not None:
+        if payload.is_default:
+            db.query(UpstreamTarget).filter(UpstreamTarget.slug != slug).update(
+                {UpstreamTarget.is_default: False}, synchronize_session=False
+            )
+            existing.is_default = True
+            existing.enabled = True
+        else:
+            existing.is_default = False
+
+    db.add(
+        AuditLog(
+            actor="admin",
+            action="UPDATE_TARGET",
+            key=f"target:{slug}",
+            old_value=old_summary,
+            new_value=f"{existing.base_url} (mode={existing.waf_mode_override})",
+        )
+    )
+    db.commit()
+    invalidate_targets_cache()
+    return {
+        "status": "success",
+        "slug": slug,
+        "message": f"Updated protected target '{slug}'.",
     }

@@ -153,18 +153,10 @@ def test_bola_enumeration_and_response_dlp_live_proxy(client: TestClient):
 
     try:
         # Mock arbitrary target API endpoints (demonstrating target-agnostic protection)
-        respx.get("http://vulnerable-api:5000/api/v2/invoices/101").mock(
-            return_value=httpx.Response(200, json={"invoice_id": 101, "total": 49.99})
-        )
-        respx.get("http://vulnerable-api:5000/api/v2/invoices/102").mock(
-            return_value=httpx.Response(200, json={"invoice_id": 102, "total": 19.99})
-        )
-        respx.get("http://vulnerable-api:5000/api/v2/invoices/103").mock(
-            return_value=httpx.Response(200, json={"invoice_id": 103, "total": 29.99})
-        )
-        respx.get("http://vulnerable-api:5000/api/v2/invoices/104").mock(
-            return_value=httpx.Response(200, json={"invoice_id": 104, "total": 99.99})
-        )
+        for oid in range(101, 111):
+            respx.get(f"http://vulnerable-api:5000/api/v2/invoices/{oid}").mock(
+                return_value=httpx.Response(200, json={"invoice_id": oid, "total": 49.99})
+            )
         respx.get("http://vulnerable-api:5000/api/v1/vulnerable/users/list/").mock(
             return_value=httpx.Response(
                 200,
@@ -181,15 +173,15 @@ def test_bola_enumeration_and_response_dlp_live_proxy(client: TestClient):
             )
         )
 
-        # First 3 object accesses succeed (normal user browsing)
-        for oid in (101, 102, 103):
+        # Normal browsing across 4 distinct orders (101..104) stays allowed (#11 threshold=10);
+        # 10th distinct ID triggers BOLA horizontal enumeration block (403)
+        for oid in range(101, 110):
             r = client.get(f"/api/proxy/api/v2/invoices/{oid}")
             assert r.status_code == 200
 
-        # 4th distinct object ID triggers BOLA horizontal enumeration block (403)
-        r4 = client.get("/api/proxy/api/v2/invoices/104")
-        assert r4.status_code == 403
-        assert r4.json()["attack_type"] == "BOLA_IDOR"
+        r_enum = client.get("/api/proxy/api/v2/invoices/110")
+        assert r_enum.status_code == 403
+        assert r_enum.json()["attack_type"] == "BOLA_IDOR"
 
         # Sentinel ID 0 triggers immediate BOLA block
         r0 = client.get("/api/proxy/api/v2/invoices/0")

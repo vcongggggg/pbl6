@@ -728,7 +728,7 @@ def build_slide_03_objectives_rq(prs: Presentation) -> None:
     pillars = [
         (1.20, "B", TEAL, TINT_TEAL, BORDER_TEAL, "Trụ cột 1 — Blue Team Đa Tầng", "Proxy FastAPI 6 tầng: Rate Limit, Sniffer, OpenAPI, 28 Rules, Dual-AI Zero-Pickle & DLP."),
         (3.06, "R", TEXT_RED, TINT_RED, BORDER_RED, "Trụ cột 2 — Red Team Tự Trị", "Tác tử Dueling Double-DQN trinh sát OpenAPI, chọn biến thể né tránh và pivot thông minh."),
-        (4.92, "C", TEXT_BLUE, TINT_BLUE, BORDER_BLUE, "Trụ cột 3 — Cyber Range & SOC", "Thao trường cô lập mạng kèm SOC Command Center và Live AI Arena trực quan."),
+        (4.92, "C", TEXT_BLUE, TINT_BLUE, BORDER_BLUE, "Trụ cột 3 — Cyber Range & SOC", "Thao trường cô lập mạng với SOC Dashboard (:3000) tách biệt Red Console (:8080)."),
     ]
     for py, badge, bcol, fill, border, title, desc in pillars:
         tx, ty, tw = add_card_shell(
@@ -772,7 +772,7 @@ def build_slide_03_objectives_rq(prs: Presentation) -> None:
         "Để giải quyết bốn điểm nghẽn vừa nêu, nhóm đặt ra ba trụ cột mục tiêu rõ ràng. "
         "Về phía Blue Team là một Reverse Proxy phòng thủ sáu tầng kết hợp chữ ký chuẩn hóa, hai mô hình AI không dùng Pickle và kiểm soát lược đồ OpenAPI. "
         "Về phía Red Team là tác tử Dueling Double-DQN tự học chiến thuật né tránh theo vòng phản hồi HTTP thực. "
-        "Và kết nối cả hai là thao trường an ninh đối kháng có giao diện SOC và AI Arena trực quan. "
+        "Và kết nối cả hai là thao trường an ninh đối kháng có SOC Command Center và Red Team Console tách biệt hoàn toàn. "
         "Toàn bộ đề tài xoay quanh ba câu hỏi khoa học ở cột bên phải: hiệu quả hợp lực đa tầng khi đối mặt né tránh và báo nhầm, "
         "năng lực thích nghi của tác tử học tăng cường, và tính khả thi về độ trễ khi vận hành đồng thời tải cao.",
     )
@@ -805,7 +805,7 @@ def build_slide_04_topology(prs: Presentation) -> None:
         slide, 5.05, 1.20, 7.73, 3.40, fill=TINT_BLUE, border=BORDER_BLUE, header_fill=NAVY, header_h=0.44, title="MÁY 1 — BLUE TEAM CYBER RANGE (Docker pbl6-network)", title_color=WHITE, title_size=15.0
     )
     svcs = [
-        (5.22, 1.82, 3.60, 1.25, "pbl6-dashboard (:3000)", "Next.js 14 SOC & Arena\nBFF Proxy tiêm X-API-Key", TEAL),
+        (5.22, 1.82, 3.60, 1.25, "pbl6-dashboard (:3000)", "Next.js 14 SOC Command Center\nBFF Proxy tiêm X-API-Key", TEAL),
         (9.00, 1.82, 3.60, 1.25, "pbl6-gateway (:8000)", "FastAPI WAF 6 Tầng + WAL\nMount ml-engine/artifacts (:ro)", NAVY_MID),
         (5.22, 3.22, 3.60, 1.25, "vulnerable-api (127.0.0.1:5000)", "Bookie Django/DRF Target\nChỉ mở loopback, chặn đi vòng", TEXT_AMBER),
         (9.00, 3.22, 3.60, 1.25, "ml-engine (127.0.0.1:8001)", "ML Health & Artifact Check\nZero ./attack-lab mount", TEXT_BLUE),
@@ -1367,26 +1367,26 @@ def build_slide_13_red_dqn_curriculum(prs: Presentation, m: DeckMetrics) -> None
 def build_slide_14_infra_bff(prs: Presentation, m: DeckMetrics) -> None:
     feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "06 / HIỆN THỰC HÓA & GIA CỐ HẠ TẦNG", "SOC Dashboard, BFF Proxy (4 Route) & Đóng Gói Docker", 14, title_size=24.0)
+    add_content_chrome(slide, "06 / HIỆN THỰC HÓA & GIA CỐ HẠ TẦNG", "SOC Dashboard, BFF Proxy (2 Route) & Đóng Gói Docker", 14, title_size=24.0)
 
     tx1, ty1, tw1 = add_card_shell(
-        slide, 0.55, 1.20, 5.95, 2.48, fill=TINT_BLUE, border=BORDER_BLUE, badge_text="UI", badge_color=TEXT_BLUE, title="SOC (/) & Live AI Arena (/arena)", title_size=15.5
+        slide, 0.55, 1.20, 5.95, 2.48, fill=TINT_BLUE, border=BORDER_BLUE, badge_text="UI", badge_color=TEXT_BLUE, title="SOC Dashboard (/) & Red Console (:8080)", title_size=15.5
     )
     add_textbox(
         slide, tx1, ty1, tw1, 1.80,
         [
-            (f"• / (SOC): KPI thực, RPS 60s, giao thức, Evidence {feat_dim}-D & XAI.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 6}),
-            ("• /arena: Đối kháng trực tiếp, Replay Benchmark & Export SHA-256.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
+            (f"• / (SOC Blue): KPI thực, RPS 60s, giao thức, Evidence {feat_dim}-D & XAI.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 6}),
+            ("• attack-lab (:8080/:8081): Pentest Console & Proxy tách biệt Red/Blue.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
         ],
     )
 
     tx2, ty2, tw2 = add_card_shell(
-        slide, 6.78, 1.20, 6.00, 2.48, fill=TINT_TEAL, border=BORDER_TEAL, badge_text="BFF", badge_color=TEAL, title="BFF Proxy (4 Next.js Routes)", title_size=15.5
+        slide, 6.78, 1.20, 6.00, 2.48, fill=TINT_TEAL, border=BORDER_TEAL, badge_text="BFF", badge_color=TEAL, title="BFF Proxy (2 Next.js App Routes)", title_size=15.5
     )
     add_textbox(
         slide, tx2, ty2, tw2, 1.80,
         [
-            ("• 4 Route: /, /arena, /api/config, /api/gateway/[...path].", {"font": FONT_BODY, "size": 14.0, "bold": True, "color": TEXT_DARK, "space_after": 6}),
+            ("• 2 Route: / (SOC Overview) và /api/gateway/[...path].", {"font": FONT_BODY, "size": 14.0, "bold": True, "color": TEXT_DARK, "space_after": 6}),
             ("• Tiêm X-API-Key server-side; chặn '..', whitelist endpoint.", {"font": FONT_BODY, "size": 14.0, "color": TEXT_BODY, "space_after": 0}),
         ],
     )
@@ -1412,9 +1412,9 @@ def build_slide_14_infra_bff(prs: Presentation, m: DeckMetrics) -> None:
     set_notes(
         slide,
         "Slide 14 hoàn tất phần thiết kế và hiện thực hóa hạ tầng trước khi bước sang phần kết quả thực nghiệm. "
-        f"Giao diện vận hành được tách làm hai màn hình chính: trang chủ SOC Command Center hiển thị thông lượng thực, dòng thời gian tấn công và ngăn kéo giải trình {feat_dim} chiều XAI; "
-        "và trang AI Arena dùng để kích hoạt trận đấu đối kháng trực tiếp hoặc xuất bằng chứng kiểm định. "
-        "Về mặt kiến trúc web, toàn bộ bốn route của Next.js gồm trang chủ, arena, api/config và bộ chuyển tiếp api/gateway/[...path] đóng vai trò Backend-for-Frontend: "
+        f"Giao diện vận hành được tách biệt rõ giữa hai bên: phía Blue Team là trang SOC Command Center (127.0.0.1:3000) hiển thị thông lượng thực, dòng thời gian tấn công và ngăn kéo giải trình {feat_dim} chiều XAI; "
+        "phía Red Team chạy độc lập trên Black-Box Pentest Console (cổng 8080) kèm Proxy bắt lưu lượng (cổng 8081). "
+        "Về mặt kiến trúc web, Next.js chỉ mở đúng hai route gồm trang chủ và bộ chuyển tiếp api/gateway/[...path] đóng vai trò Backend-for-Frontend: "
         "khóa quản trị X-API-Key được tiêm hoàn toàn ở phía máy chủ và lọc chặt whitelist đường dẫn để chống SSRF cũng như lộ bí mật phía trình duyệt. "
         "Bên dưới, các container đều chạy dưới tài khoản không phải root với UID 1001, kết hợp SQLite WAL Group Commit và bộ kiểm soát chất lượng tự động.",
     )
@@ -2005,14 +2005,14 @@ def build_slide_22_four_tiers(prs: Presentation, m: DeckMetrics) -> None:
 def build_slide_23_demo_plan(prs: Presentation, m: DeckMetrics) -> None:
     feat_dim = int(m.xgb_meta.get("feature_count", 27))
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    add_content_chrome(slide, "10 / KỊCH BẢN DEMO TRỰC TIẾP 10 PHÚT", "Quy Trình Demo 5 Giai Đoạn Trên SOC (/) & Live Arena (/arena)", 23)
+    add_content_chrome(slide, "10 / KỊCH BẢN DEMO TRỰC TIẾP 10 PHÚT", "Quy Trình Demo 5 Giai Đoạn Trên SOC (/) & Red Console (:8080)", 23)
 
     stages = [
         ("GĐ1", "Baseline", "5 REST sạch qua HTTP 200, 0% FP.", TEAL),
         ("GĐ2", "Monitor", "MONITOR_ONLY: gắn cờ 5/5 lên SOC.", TEXT_AMBER),
         ("GĐ3", "Block 403", "ACTIVE_BLOCKING: chặn 8/8 đòn.", TEXT_RED),
         ("GĐ4", "Limit 429", "Brute-force /auth: req #9+ nhận 429.", TEXT_BLUE),
-        ("GĐ5", "AI Arena", "Đấu DQN, Replay 100 & Export D4.", NAVY_MID),
+        ("GĐ5", "Red Console", "Chạy DQN từ :8080 & Export SHA-256.", NAVY_MID),
     ]
     add_step_row(slide, stages, 0.55, 1.24, 12.23, 1.85, gap=0.20)
 
@@ -2026,9 +2026,9 @@ def build_slide_23_demo_plan(prs: Presentation, m: DeckMetrics) -> None:
         [
             ["1. Cụm 4 Container Docker", "docker compose ps & /health", "4/4 healthy (:8000, :3000, :5000, :8001)."],
             ["2. Diễn tập HTTP 5 pha", "Chạy demo_rehearsal.py", "5/5 sạch 200; 8/8 chặn 403 + matched_rules & XAI."],
-            ["3. Live AI Arena (/arena)", "Bấm Run Battle trên /arena", "8/8 bị chặn/che DLP (Risk TB 93.8, Blue thắng 8/8)."],
+            ["3. Red Team Console (:8080)", "Chạy chiến dịch DQN từ :8080", "8/8 bị chặn/che DLP (Risk TB 93.8, Blue thắng 8/8)."],
             ["4. Replay 100 Benchmark", "Chạy Replay 100-Sample SOC", "Xác nhận trực tiếp 0.000% Operational FPR trên UI."],
-            ["5. Export D4 Evidence", "Bấm Export JSON Evidence", "Xuất gói bằng chứng đối kháng kèm SHA-256."],
+            ["5. Export D4 Evidence", "Xuất gói báo cáo JSON Red/Blue", "Xuất gói bằng chứng đối kháng kèm SHA-256."],
         ],
         [3.45, 2.75, 6.03],
         font_size=11.5,
@@ -2042,7 +2042,7 @@ def build_slide_23_demo_plan(prs: Presentation, m: DeckMetrics) -> None:
         "Giai đoạn 1 gửi năm yêu cầu sạch để chứng minh hệ thống trong suốt, không cản trở người dùng thật. "
         f"Giai đoạn 2 chuyển WAF sang Monitor-Only để thấy toàn bộ cảnh báo và giải trình {feat_dim} chiều hiện lên bảng điều khiển SOC nhưng vẫn giữ luồng nghiệp vụ. "
         "Giai đoạn 3 bật Active Blocking chặn đứng 8 trên 8 đòn tấn công gồm SQLi làm nhiễu, XSS, SOAP XXE, SSRF, NoSQLi và Mass Assignment bằng mã 403. "
-        "Giai đoạn 4 trình diễn chống brute-force trả mã 429 kèm tiêu đề Retry-After. Cuối cùng Giai đoạn 5 chuyển sang AI Arena chạy trận đối kháng DQN trực tiếp, replay 100 mẫu đạt 0.000% Op FPR và xuất tệp bằng chứng D4 kèm SHA-256.",
+        "Giai đoạn 4 trình diễn chống brute-force trả mã 429 kèm tiêu đề Retry-After. Cuối cùng Giai đoạn 5 kích hoạt Red Team Console độc lập ở cổng 8080 chạy chiến dịch DQN trực tiếp vào Gateway, đối chiếu 0.000% Op FPR và xuất tệp bằng chứng D4 kèm SHA-256.",
     )
 
 

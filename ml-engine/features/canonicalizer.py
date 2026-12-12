@@ -35,27 +35,21 @@ def _sanitize_jsonable(value: Any) -> Any:
     return value
 
 
-def canonicalize_payload(text: str | None, max_depth: int = MAX_CANONICAL_DEPTH) -> str:
-    """Canonicalizes a raw string or payload with bounded normalization.
-
-    Steps:
-    1. Bounded iterative URL percent decoding (detecting encoding depth).
-    2. HTML entity unescaping (&lt; -> <, &#x27; -> ', etc.).
-    3. Unicode NFKC normalization (fullwidth chars, homoglyphs).
-    4. Removal of null bytes, non-printable control chars, and zero-width chars ([\u200b-\u200f\ufeff]).
-    5. Normalization of whitespace sequences to a single space.
-    """
+def canonicalize_payload_with_depth(
+    text: str | None, max_depth: int = MAX_CANONICAL_DEPTH
+) -> tuple[str, int]:
+    """Canonicalizes payload and computes encoding layer depth in a single decode pass."""
     if not text:
-        return ""
+        return "", 0
 
     if not isinstance(text, str):
         text = str(text)
 
-    # Enforce maximum length limit per single payload
     if len(text) > MAX_PAYLOAD_LENGTH:
         text = text[:MAX_PAYLOAD_LENGTH]
 
     current = text
+    depth = 0
 
     # 1. Bounded iterative URL percent-decoding
     for _ in range(max_depth):
@@ -65,11 +59,15 @@ def canonicalize_payload(text: str | None, max_depth: int = MAX_CANONICAL_DEPTH)
             break
         if decoded == current:
             break
+        depth += 1
         current = decoded
 
     # 2. HTML entity unescaping
     try:
-        current = html.unescape(current)
+        unescaped = html.unescape(current)
+        if unescaped != current:
+            depth += 1
+            current = unescaped
     except Exception:
         pass
 
@@ -87,7 +85,12 @@ def canonicalize_payload(text: str | None, max_depth: int = MAX_CANONICAL_DEPTH)
     # 5. Normalize multiple whitespace sequences to a single space
     current = re.sub(r"\s+", " ", current)
 
-    return current.strip()
+    return current.strip(), min(depth, max_depth)
+
+
+def canonicalize_payload(text: str | None, max_depth: int = MAX_CANONICAL_DEPTH) -> str:
+    """Canonicalizes a raw string or payload with bounded normalization."""
+    return canonicalize_payload_with_depth(text, max_depth=max_depth)[0]
 
 
 def get_encoding_layer_depth(raw_text: str | None, max_depth: int = MAX_CANONICAL_DEPTH) -> int:

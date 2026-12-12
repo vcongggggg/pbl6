@@ -25,7 +25,7 @@ sequenceDiagram
     autonumber
     actor Client as Client / Red Team (LAN)
     participant GW as FastAPI WAF Gateway (:8000)
-    participant AI as Rules + 26-D AI + Risk/Rate
+    participant AI as Rules + 27-D AI + Risk/Rate
     participant DB as SQLite WAL Queue
     participant Target as Bookie Target API (:5000)
 

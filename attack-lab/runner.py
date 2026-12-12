@@ -668,6 +668,11 @@ def execute_endpoint_test(
                             if s.transformation in unused_techs
                         ]
                         if valid_specs:
+                            wire_score = (
+                                float(dispatch_res.waf_threat_score)
+                                if dispatch_res.waf_threat_score is not None
+                                else 0.0
+                            )
                             state_64 = encode_pentest_state_64d(
                                 phase="evasion",
                                 family=family,
@@ -676,8 +681,8 @@ def execute_endpoint_test(
                                 attempt_num=attempt,
                                 max_attempts=effective_rounds,
                                 last_status=dispatch_res.status_code,
-                                rule_score=0.0,
-                                threat_score=0.0,
+                                rule_score=wire_score,
+                                threat_score=wire_score,
                                 consecutive_blocks=consecutive_blocks,
                                 available_actions=valid_specs,
                             )

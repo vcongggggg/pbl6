@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 
+if [ -z "$SECRET_KEY" ]; then
+    SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(50))")
+    export SECRET_KEY
+fi
+
 python - <<'PY'
 import os
 import secrets
@@ -30,4 +35,21 @@ if Book.objects.count() == 0:
     call_command("seed_fake_data")
 PY
 
-exec python manage.py runserver --noreload "0.0.0.0:${PORT:-5000}"
+python manage.py run_huey &
+HUEY_PID=$!
+
+python manage.py runserver --noreload "0.0.0.0:${PORT:-5000}" &
+WEB_PID=$!
+
+cleanup() {
+    kill "$WEB_PID" "$HUEY_PID" 2>/dev/null || true
+    wait "$WEB_PID" "$HUEY_PID" 2>/dev/null || true
+}
+trap 'cleanup; exit 0' INT TERM
+trap 'cleanup' EXIT
+
+wait "$WEB_PID"
+WEB_STATUS=$?
+kill "$HUEY_PID" 2>/dev/null || true
+wait "$HUEY_PID" 2>/dev/null || true
+exit "$WEB_STATUS"

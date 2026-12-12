@@ -94,7 +94,7 @@ LOGIN_RATE_LIMIT_LOCKOUT_WINDOW = int(os.environ.get('LOGIN_RATE_LIMIT_LOCKOUT_W
 # Only requests arriving from one of these IPs may set the client IP via
 # X-Forwarded-For (see books.views.helpers._client_actor); everyone else is
 # keyed by REMOTE_ADDR. Entries may be single IPs or CIDR ranges (e.g.
-# "172.18.0.0/16" for the docker compose bridge subnet — see .env.example),
+# "172.28.0.0/16" for the docker compose bridge subnet — see .env.example),
 # so the gateway container's dynamic IP is covered without hardcoding it.
 # Default trusts nothing — set TRUSTED_PROXY_IPS (comma-separated) in the
 # environment where the gateway fronts this app.

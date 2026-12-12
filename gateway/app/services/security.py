@@ -63,6 +63,7 @@ class SecurityEventService:
         behavior_score: float | None = None,
         details_extra: dict[str, Any] | None = None,
         attack_type_override: str | None = None,
+        target_slug: str | None = "default",
         commit: bool = True,
     ) -> SecurityEvent | None:
         """Persists security event record if an attack signature was matched or risk detected."""
@@ -161,6 +162,7 @@ class SecurityEventService:
             session_id=session_id,
             kill_chain_stage=kill_chain_stage,
             api_protocol=api_protocol_val,
+            target_slug=target_slug or "default",
         )
 
         try:
@@ -195,6 +197,7 @@ class SecurityEventService:
         severity: str = "HIGH",
         risk_score: float = 75.0,
         details_extra: dict[str, Any] | None = None,
+        target_slug: str | None = "default",
         commit: bool = True,
     ) -> SecurityEvent | None:
         """Persists a rate limit violation event into the database."""
@@ -233,6 +236,7 @@ class SecurityEventService:
             session_id=derive_session_id(client_ip, timestamp),
             kill_chain_stage=map_to_kill_chain_stage("RATE_LIMIT_EXCEEDED"),
             api_protocol=api_protocol_val,
+            target_slug=target_slug or "default",
         )
 
         try:

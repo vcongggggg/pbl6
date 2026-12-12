@@ -378,8 +378,10 @@ class RuleEngine:
         if len(text) <= window_size:
             chunks = [(text, location_key)]
         else:
+            # Reuse identical location_key across overlapping windows so seen_keys
+            # deduplicates a payload spanning the 512-byte overlap boundary (#4).
             chunks = [
-                (text[offset : offset + window_size], f"{location_key or ''}_offset_{offset}".strip("_"))
+                (text[offset : offset + window_size], location_key)
                 for offset in range(0, len(text), step)
             ]
 

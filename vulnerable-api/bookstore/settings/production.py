@@ -1,3 +1,5 @@
+import secrets
+
 import dj_database_url
 from .base import *
 
@@ -8,7 +10,7 @@ DEBUG = os.getenv('DEBUG', 'False').strip().lower() == 'true'
 SECRET_KEY = os.getenv('SECRET_KEY')
 if not SECRET_KEY:
     if DEBUG:
-        SECRET_KEY = 'django-insecure-dev-only-change-me'
+        SECRET_KEY = secrets.token_urlsafe(50)
     else:
         raise RuntimeError('SECRET_KEY must be set when DEBUG=False')
 

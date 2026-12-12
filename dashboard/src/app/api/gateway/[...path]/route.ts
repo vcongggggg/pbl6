@@ -187,6 +187,7 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
       headers: forwardHeaders,
       body,
       cache: "no-store",
+      redirect: "manual",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
@@ -199,6 +200,7 @@ async function proxyRequest(request: NextRequest, { params }: { params: { path: 
       status: upstreamRes.status,
       headers: {
         "Content-Type": contentType,
+        "Cache-Control": "no-store",
       },
     });
   } catch (err) {

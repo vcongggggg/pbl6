@@ -20,7 +20,7 @@
     * **Calibrated Isolation Forest (`iforest_v2.npz`):** Phát hiện bất thường Zero-Day đã hiệu chuẩn phân vị thực nghiệm.
   * **Hybrid Risk & Multi-Tier Decision Engine:** Hợp nhất 3 tầng trọng số (`Rule 40% + Supervised ML 35% + Anomaly 25%`) ra quyết định `ALLOW` / `MONITOR` / `RATE_LIMIT 429` / `BLOCK 403`, kết hợp Sliding Window Rate Limiter và bảng `AuditLog` kiểm toán quản trị.
   * **Bookie Bookstore Target API (`vulnerable-api`):** Ứng dụng Web API mục tiêu tự xây dựng (Django, Port 5000), tích hợp 8 kịch bản lỗ hổng chuẩn OWASP Web & API Top 10 (SQLi, XSS, Path Traversal, Command Injection, BOLA/IDOR, SSRF, Mass Assignment, Excessive Data Exposure) kèm đặc tả OpenAPI 3.0 phục vụ AI trinh sát.
-  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Attack Session Kill-Chain Correlation, 27-Feature Payload Evidence Drawer).
+  * **SOC Command Center Dashboard (Next.js 14):** 100% số liệu thật từ backend (real 60s RPS, Attack Session Kill-Chain Correlation, 27-Feature Payload Evidence Drawer) và quản trị **Multi-Target WAF** qua `/t/<slug>` hoặc `Host` header (lưu ý: tiền tố `/t/*` là reserved gateway namespace dùng riêng cho định tuyến multi-target).
 * **MÁY 2: RED TEAM (ATTACKER — Phụ trách: Nguyễn Công Minh — Red Team):**
   * **AI Attack Planner Agent (`attack-lab/agent/`):** Tác nhân AI tự động trinh sát OpenAPI (`recon.py`), lập kế hoạch chuỗi tấn công (`planner.py`) và mô phỏng môi trường học tăng cường (`environment/`) qua mạng LAN sang Máy 1.
 
@@ -83,7 +83,9 @@ pbl6/
 ### A. Khởi chạy bằng Docker Compose (Khuyến nghị)
 ```bash
 # Bắt buộc sao chép .env.example -> .env và điền ADMIN_API_KEY, DASHBOARD_ADMIN_USER, DASHBOARD_ADMIN_PASS
-# (gateway và dashboard fail-closed nếu thiếu các biến bắt buộc; DEMO_ADMIN_PASSWORD là tùy chọn)
+# (gateway và dashboard fail-closed nếu thiếu các biến bắt buộc; SECRET_KEY và DEMO_ADMIN_PASSWORD là tùy chọn)
+# Biến danh sách ALLOWED_INTERNAL_TARGET_HOSTS và CORS_ORIGINS chấp nhận định dạng:
+# CSV ("a,b"), JSON array ('["a","b"]'), hoặc để rỗng ("" / unset) = dùng mặc định hệ thống.
 cp .env.example .env
 docker compose up --build -d
 ```
@@ -91,6 +93,11 @@ docker compose up --build -d
 * **SOC Dashboard:** [http://localhost:3000](http://localhost:3000)
 * **ML Engine Health Sidecar:** [http://127.0.0.1:8001/health](http://127.0.0.1:8001/health) (cô lập loopback, xác thực SHA-256 + 27-D smoke check)
 * **Bookie Bookstore Target API:** [http://127.0.0.1:5000](http://127.0.0.1:5000) (chỉ lắng nghe loopback để tránh vượt qua WAF; tài khoản demo sử dụng `DEMO_ADMIN_PASSWORD` từ runtime env hoặc tự sinh ngẫu nhiên mỗi lần khởi động)
+* **Lưu ý cấu hình Compose (`#5`, `#12`, `#13`, `#14`):**
+  * **Trusted Proxy & Rate Limit (`#12`):** Docker Compose ghim subnet `172.28.0.0/16` cho `pbl6-network` và mặc định `TRUSTED_PROXY_IPS=172.28.0.0/16` trên `vulnerable-api`. Nếu chạy **ngoài Compose** mà chưa cấu hình `TRUSTED_PROXY_IPS`, mọi request ẩn danh qua Gateway sẽ dùng chung IP proxy cho tới khi đặt đúng dải IP/CIDR.
+  * **Cô lập mạng chống RCE/SSRF Pivot (`#13`):** `vulnerable-api` chứa sẵn lỗ hổng demo (RCE `/api/v1/vulnerable/admin/ping/`, SSRF). Bắt buộc chạy demo trên phân đoạn mạng cô lập, không để dịch vụ nhạy cảm trên host/LAN cùng lúc (xem thêm `docs/HUONG_DAN_BLUE_TEAM.md`).
+  * **Bookie AI Chatbot (`#14`):** Bật `docker compose --profile chatbot up` để tự khởi chạy container `ollama`, tự động kéo model `qwen2.5:3b` qua `ollama-init` và tự định tuyến `vulnerable-api` (`OLLAMA_BASE_URL=auto`) tới `http://ollama:11434`; khi chạy `docker compose up` không kèm `--profile chatbot`, hệ thống tự fallback về Ollama trên host (`http://host.docker.internal:11434`) và trả thông báo offline nếu không có.
+  * **WAF Debug Headers (`#5`):** `EXPOSE_DEBUG_HEADERS` mặc định là `false` ở Compose bảo vệ (không lộ header `X-WAF-*` ra LAN); khi cần chạy Red Team DQN live nhận điểm WAF (`#6`), bật tay `EXPOSE_DEBUG_HEADERS=true` trong `.env`.
 
 ### B. Vận hành Thao trường Đối kháng 2 Máy (Cyber Range qua LAN)
 1. **Máy 1 (Blue Team):** Khởi chạy Gateway và Dashboard. Xác định IP mạng LAN (ví dụ `192.168.1.15`).

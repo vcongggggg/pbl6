@@ -10,10 +10,12 @@ export interface DashboardStats {
   rate_limited_count?: number;
   monitored_count?: number;
   family_counts: Record<string, number>;
-  target_status: "ok" | "degraded" | "unreachable";
+  target_status: "ok" | "degraded" | "unreachable" | "disabled" | "unknown";
   target_latency_ms: number;
   target_url: string;
+  target_slug?: string;
   waf_mode: string;
+  target_waf_mode_override?: string | null;
   active_phase: string;
 }
 
@@ -34,6 +36,7 @@ export interface SecurityEventItem {
   rule_name: string;
   location: string;
   evidence: string;
+  target_slug?: string;
   session_id?: string | null;
   kill_chain_stage?: string | null;
   details?: Record<string, any>;
@@ -91,4 +94,38 @@ export interface AttackSessionsResponse {
   page: number;
   limit: number;
   items: AttackSessionItem[];
+}
+
+export interface UpstreamTargetItem {
+  slug: string;
+  name: string;
+  base_url: string;
+  match_host: string | null;
+  enabled: boolean;
+  is_default: boolean;
+  waf_mode_override: string | null;
+  schema_validation_enabled: boolean;
+  source: "env" | "db";
+  proxy_path: string;
+  total_requests: number;
+  attacks_detected: number;
+  status: "ok" | "degraded" | "unreachable" | "disabled";
+  latency_ms: number;
+}
+
+export interface TargetsListResponse {
+  items: UpstreamTargetItem[];
+  total: number;
+}
+
+export interface ManageTargetPayload {
+  action: "create" | "update" | "delete" | "set_default" | "clear_default" | "toggle_enabled";
+  slug: string;
+  name?: string;
+  base_url?: string;
+  match_host?: string | null;
+  enabled?: boolean;
+  is_default?: boolean;
+  waf_mode_override?: string | null;
+  schema_validation_enabled?: boolean | null;
 }

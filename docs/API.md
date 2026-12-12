@@ -25,14 +25,17 @@ Tài liệu đặc tả các API endpoints hiện hành của **FastAPI WAF Gate
 
 ---
 
-## 2. Reverse Proxy & WAF Inspection Endpoint (`gateway/app/api/proxy.py`)
+## 2. Reverse Proxy & WAF Inspection Endpoints (`gateway/app/api/proxy.py`)
 
-* **Endpoint:** `/api/proxy/{path:path}` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`)
+* **Default / Host-routed Endpoint:** `/api/proxy/{path:path}` (và root catch-all `/{path:path}`) (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`)
+* **Multi-Target Slug Routing:** `/t/{target_slug}`, `/t/{target_slug}/{path:path}`, `/api/proxy/t/{target_slug}`, `/api/proxy/t/{target_slug}/{path:path}`
+  > **Namespace Reserve Warning:** Tiền tố `/t/<slug>` là **reserved namespace của Gateway**. Mọi request đi qua `/t/*` được xử lý như Multi-Target routing (trả `404 UNKNOWN_TARGET` nếu chưa đăng ký hoặc `503 TARGET_DISABLED` nếu đang tắt) thay vì forward `/t/*` xuống upstream. Các API mới cần tránh trùng path gốc `/t/*` hoặc định tuyến qua `match_host` (`Host` header).
 * **Xử lý:**
-  1. Gắn/giữ `X-Request-ID`, kiểm tra giới hạn body `1 MB`.
-  2. Nếu `WAF_MODE=OFF`: bỏ qua kiểm tra bảo mật & `SecurityEvent`, vẫn forward sạch (`strip X-API-Key`) và ghi `RequestLog`.
-  3. Nếu `MONITOR_ONLY` hoặc `ACTIVE_BLOCKING`: chạy Multi-Protocol Sniffer, OpenAPI `SchemaValidator`, Normalizer + 28 Rules + 5 OWASP API Guards, 27-D ML (`xgb_v2.ubj` + `iforest_v2.npz`), Hybrid Risk & Decision Engine, Sliding Window Rate Limiter, và Outbound `ResponseDLPInspector` (stream response cap `10 MB`, miễn `HEAD`).
-  4. Header `X-WAF-*` và thông tin nội bộ trong `403`/`429` chỉ được gắn khi `EXPOSE_DEBUG_HEADERS=true`.
+  1. Định tuyến upstream theo thứ tự ưu tiên: `/t/<slug>` -> `Host` header (`match_host`) -> target đánh dấu `is_default` -> `TARGET_API_URL` trong `.env`. Nếu `slug` chưa đăng ký (`404`) hoặc đang disabled (`503`), vẫn ghi `RequestLog` phục vụ truy vết quét slug.
+  2. Gắn/giữ `X-Request-ID`, kiểm tra giới hạn body `1 MB`.
+  3. Nếu `WAF_MODE=OFF` toàn cục: bỏ qua kiểm tra bảo mật & `SecurityEvent`, vẫn forward sạch (`strip X-API-Key`) và ghi `RequestLog` (per-target override không vượt quyền kill-switch `OFF` toàn cục).
+  4. Nếu `MONITOR_ONLY` hoặc `ACTIVE_BLOCKING`: chạy Multi-Protocol Sniffer, OpenAPI `SchemaValidator` (kế thừa cờ toàn cục nếu target để trống), Normalizer + 28 Rules + 5 OWASP API Guards, 27-D ML (`xgb_v2.ubj` + `iforest_v2.npz`), Hybrid Risk & Decision Engine, Sliding Window Rate Limiter (tách bucket độc lập theo từng `target_slug`), và Outbound `ResponseDLPInspector` (stream response cap `10 MB`, miễn `HEAD`).
+  5. Header `X-WAF-*` và thông tin nội bộ trong `403`/`429` chỉ được gắn khi `EXPOSE_DEBUG_HEADERS=true`.
 
 ---
 
@@ -41,9 +44,13 @@ Tài liệu đặc tả các API endpoints hiện hành của **FastAPI WAF Gate
 > **Xác thực bắt buộc:** Toàn bộ endpoint dưới `/api/dashboard/*` (và alias `/dashboard/*`) yêu cầu header `X-API-Key` khớp `ADMIN_API_KEY` (kiểm tra constant-time `secrets.compare_digest`).
 
 ### 3.1. `GET /api/dashboard/stats`
-Trả về thống kê thực tế từ SQLite (`total_requests`, `attacks_detected`, `blocked_requests`, `safe_requests`, `safe_request_rate`, `avg_threat_score`, `rps_60s`, `waf_mode`, `target_status`, `target_latency_ms`). Truy vấn SQLite chạy trên worker thread để không nghẽn event loop.
+Trả về thống kê thực tế từ SQLite (`total_requests`, `attacks_detected`, `blocked_requests`, `safe_requests`, `safe_request_rate`, `avg_threat_score`, `rps_60s`, `waf_mode`, `target_waf_mode_override`, `target_status`, `target_latency_ms`). Hỗ trợ `?target=<slug>` (mọi query DB chạy trên worker thread).
 
-### 3.2. `GET /api/dashboard/events`
+### 3.2. `GET /api/dashboard/targets` & `POST /api/dashboard/targets`
+Quản lý Multi-Target Protected Upstreams (`create`, `update`, `delete`, `set_default`, `clear_default`, `toggle_enabled`). Hỗ trợ lọc SSRF + DNS rebinding (từ chối IP nội bộ/loopback/metadata trừ khi nằm trong `ALLOWED_INTERNAL_TARGET_HOSTS`), chuẩn hóa `match_host`, và giới hạn `waf_mode_override` trong `{MONITOR_ONLY, ACTIVE_BLOCKING}`.
+* **Định dạng biến môi trường danh sách (`ALLOWED_INTERNAL_TARGET_HOSTS` & `CORS_ORIGINS`):** Hỗ trợ cả chuỗi **CSV** (ví dụ `127.0.0.1:5000,host.docker.internal`), **JSON array** (ví dụ `["127.0.0.1:5000","host.docker.internal"]`), hoặc **rỗng (`""` / không đặt) = dùng mặc định** (`[]` cho allowlist nội bộ; `["http://localhost:3000","http://127.0.0.1:3000"]` cho CORS).
+
+### 3.3. `GET /api/dashboard/events`
 * **Query Params:** `page` (`>= 1`), `limit` (`1..100`), `severity` (`ALL`, `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`), `attack_type` (`ALL`, `SQL_INJECTION`, `XSS`, `PATH_TRAVERSAL`, `COMMAND_INJECTION`, `BOLA_IDOR`, `SSRF`, `MASS_ASSIGNMENT`, `EXCESSIVE_DATA_EXPOSURE`, `NOSQL_INJECTION`, `ANOMALY_ZERO_DAY`, `SCHEMA_VIOLATION`, `RATE_LIMIT`), `q`.
 
 ### 3.3. `GET /api/dashboard/timeline?minutes=60`

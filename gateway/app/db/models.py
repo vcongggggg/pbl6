@@ -1,6 +1,6 @@
 import datetime
 
-from sqlalchemy import DateTime, Float, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -32,6 +32,9 @@ class RequestLog(Base):
     response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     response_time_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
     response_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_slug: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True, default="default"
+    )
 
 
 class SecurityEvent(Base):
@@ -58,6 +61,9 @@ class SecurityEvent(Base):
     session_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     kill_chain_stage: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
     api_protocol: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    target_slug: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True, default="default"
+    )
 
 
 class AuditLog(Base):
@@ -83,6 +89,30 @@ class WafConfigModel(Base):
 
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now
+    )
+
+
+class UpstreamTarget(Base):
+    """Persists protected upstream web/API targets managed via the SOC Dashboard."""
+
+    __tablename__ = "upstream_targets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    base_url: Mapped[str] = mapped_column(String(512))
+    match_host: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, unique=True, index=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    waf_mode_override: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    schema_validation_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=None
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=utc_now, onupdate=utc_now
     )

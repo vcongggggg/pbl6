@@ -270,7 +270,7 @@ def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
         rf_latency_ms = (time.perf_counter() - t_rf) * 1000.0 / n_samples
 
         rf_attack_probs = np.sum(rf_probs[:, 1:], axis=1) if rf_probs.shape[1] > 1 else rf_probs[:, 0]
-        rf_triggers = int(np.sum((rf_preds != 0) & (rf_attack_probs >= 0.50)))
+        rf_triggers = int(np.sum((rf_preds != "BENIGN") & (rf_attack_probs >= 0.50)))
         rf_risk_scores = np.round(rf_attack_probs * 100.0, 2)
 
         t_if = time.perf_counter()
@@ -288,7 +288,7 @@ def evaluate_multi_tier_anomaly_suite() -> dict[str, Any]:
         ensemble_scores = []
         for i in range(n_samples):
             r_trig = rule_scores[i] >= 30.0
-            rf_trig = (rf_preds[i] != 0) and (rf_attack_probs[i] >= 0.50)
+            rf_trig = (rf_preds[i] != "BENIGN") and (rf_attack_probs[i] >= 0.50)
             if_trig = if_raw_scores[i] < 0.0
             is_flagged = r_trig or rf_trig or if_trig
             if is_flagged:

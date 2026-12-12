@@ -33,16 +33,13 @@ import numpy as np
 
 from .canonicalizer import (
     _sanitize_jsonable,
-    canonicalize_payload,
-    get_encoding_layer_depth,
+    canonicalize_payload_with_depth,
 )
 from .http_context import (
     HTTP_CONTEXT_FEATURE_NAMES,
     extract_http_context_features,
 )
 from .keywords import (
-    count_cmd_injection_patterns,
-    count_cmd_keywords,
     extract_keyword_features,
 )
 from .payload import (
@@ -731,52 +728,7 @@ class FeatureExtractorPipeline:
     ) -> CanonicalFeatureVectorV2:
         """Extracts the exact 27 canonical features as a CanonicalFeatureVectorV2."""
         raw_text = resolve_payload_text(sample, path=path, query_params=query_params, body=body)
-        canonical = canonicalize_payload(raw_text)
-
-        morph = extract_payload_features(canonical)
-        kw = extract_keyword_features(canonical)
-
-        cmd_kw = float(count_cmd_keywords(canonical))
-        cmd_pat = float(count_cmd_injection_patterns(canonical))
-        enc_depth = float(get_encoding_layer_depth(raw_text))
-        sql_special = calc_sql_comment_and_func_score(canonical)
-        param_ent = calc_param_value_entropy_ratio(canonical)
-        num_anomaly = check_numeric_anomaly(canonical)
-        nat_ratio = calc_natural_text_ratio(canonical)
-        safe_ratio = calc_safe_structured_ratio(canonical)
-        proto_score = calc_protocol_complexity_score(canonical)
-        # f27: computed on the canonical payload, which never contains header tokens here.
-        ssrf_matches = calc_ssrf_regex_matches(canonical)
-
-        return CanonicalFeatureVectorV2(
-            length=morph.length,
-            entropy=morph.entropy,
-            count_single_quote=morph.count_single_quote,
-            count_double_quote=morph.count_double_quote,
-            count_less_than=morph.count_less_than,
-            count_greater_than=morph.count_greater_than,
-            count_semicolon=morph.count_semicolon,
-            count_hyphen=morph.count_hyphen,
-            count_slash=morph.count_slash,
-            count_backslash=morph.count_backslash,
-            count_parenthesis=morph.count_parenthesis,
-            special_char_ratio=morph.special_char_ratio,
-            sql_keyword_count=kw.sql_keyword_count,
-            xss_keyword_count=kw.xss_keyword_count,
-            sqli_regex_matches=kw.sqli_regex_matches,
-            xss_regex_matches=kw.xss_regex_matches,
-            path_traversal_matches=kw.path_traversal_matches,
-            cmd_keyword_count=cmd_kw,
-            cmd_regex_matches=cmd_pat,
-            encoding_layer_depth=enc_depth,
-            sql_comment_and_func_score=sql_special,
-            param_value_entropy_ratio=param_ent,
-            numeric_anomaly_flag=num_anomaly,
-            natural_text_ratio=nat_ratio,
-            safe_structured_ratio=safe_ratio,
-            protocol_complexity_score=proto_score,
-            ssrf_regex_matches=ssrf_matches,
-        )
+        return _extract_v2_from_raw(raw_text)
 
     def extract_27_vector(
         self,
@@ -893,23 +845,17 @@ def extract_27_from_http(
     # as training does. The `headers` argument is accepted for signature
     # compatibility only (older callers/tests may still pass it).
     _ = req_headers
-    canonical = canonicalize_payload(raw_text)
+    return _extract_v2_from_raw(raw_text).to_numpy(dtype=np.float32)
+
+
+def _extract_v2_from_raw(raw_text: str) -> CanonicalFeatureVectorV2:
+    """Single shared 27-D canonical feature computation used by both pipeline and inline extractor."""
+    canonical, enc_depth_int = canonicalize_payload_with_depth(raw_text)
 
     morph = extract_payload_features(canonical)
     kw = extract_keyword_features(canonical)
 
-    cmd_kw = float(count_cmd_keywords(canonical))
-    cmd_pat = float(count_cmd_injection_patterns(canonical))
-    enc_depth = float(get_encoding_layer_depth(raw_text))
-    sql_special = calc_sql_comment_and_func_score(canonical)
-    param_ent = calc_param_value_entropy_ratio(canonical)
-    num_anomaly = check_numeric_anomaly(canonical)
-    nat_ratio = calc_natural_text_ratio(canonical)
-    safe_ratio = calc_safe_structured_ratio(canonical)
-    proto_score = calc_protocol_complexity_score(canonical)
-    ssrf_matches = calc_ssrf_regex_matches(canonical)
-
-    feat = CanonicalFeatureVectorV2(
+    return CanonicalFeatureVectorV2(
         length=morph.length,
         entropy=morph.entropy,
         count_single_quote=morph.count_single_quote,
@@ -927,18 +873,17 @@ def extract_27_from_http(
         sqli_regex_matches=kw.sqli_regex_matches,
         xss_regex_matches=kw.xss_regex_matches,
         path_traversal_matches=kw.path_traversal_matches,
-        cmd_keyword_count=cmd_kw,
-        cmd_regex_matches=cmd_pat,
-        encoding_layer_depth=enc_depth,
-        sql_comment_and_func_score=sql_special,
-        param_value_entropy_ratio=param_ent,
-        numeric_anomaly_flag=num_anomaly,
-        natural_text_ratio=nat_ratio,
-        safe_structured_ratio=safe_ratio,
-        protocol_complexity_score=proto_score,
-        ssrf_regex_matches=ssrf_matches,
+        cmd_keyword_count=kw.cmd_keyword_count,
+        cmd_regex_matches=kw.cmd_regex_matches,
+        encoding_layer_depth=float(enc_depth_int),
+        sql_comment_and_func_score=calc_sql_comment_and_func_score(canonical),
+        param_value_entropy_ratio=calc_param_value_entropy_ratio(canonical),
+        numeric_anomaly_flag=check_numeric_anomaly(canonical),
+        natural_text_ratio=calc_natural_text_ratio(canonical),
+        safe_structured_ratio=calc_safe_structured_ratio(canonical),
+        protocol_complexity_score=calc_protocol_complexity_score(canonical),
+        ssrf_regex_matches=calc_ssrf_regex_matches(canonical),
     )
-    return feat.to_numpy(dtype=np.float32)
 
 
 def extract_batch_27_vectors(samples: list[Any]) -> np.ndarray:

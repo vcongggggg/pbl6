@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Header } from "@/components/Header";
+import { TargetsModal } from "@/components/TargetsModal";
 import { ThreatTimelineChart } from "@/components/ThreatTimelineChart";
 import { AttackDistributionChart } from "@/components/AttackDistributionChart";
 import { LiveEventsTable, PayloadEvidenceDrawer } from "@/components/events";
@@ -10,6 +11,8 @@ import {
   fetchDashboardEvents,
   fetchDashboardTimeline,
   fetchDashboardDistribution,
+  fetchDashboardTargets,
+  manageDashboardTarget,
   resetLogsData,
   toggleWafMode,
   fetchAttackSessions,
@@ -17,9 +20,11 @@ import {
 import {
   AttackDistributionItem,
   DashboardStats,
+  ManageTargetPayload,
   SecurityEventItem,
   TimelinePoint,
   AttackSessionItem,
+  UpstreamTargetItem,
 } from "@/types/dashboard";
 import {
   CheckCircle2,
@@ -50,11 +55,18 @@ export default function SOCDashboard() {
   const [activeView, setActiveView] = useState<"live" | "sessions">("live");
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [targets, setTargets] = useState<UpstreamTargetItem[]>([]);
+  const [selectedTarget, setSelectedTarget] = useState<string>("ALL");
+  const [isTargetsModalOpen, setIsTargetsModalOpen] = useState<boolean>(false);
+  const [isManagingTarget, setIsManagingTarget] = useState<boolean>(false);
   const [events, setEvents] = useState<SecurityEventItem[]>([]);
   const [totalEvents, setTotalEvents] = useState<number>(0);
   const [timeline, setTimeline] = useState<TimelinePoint[]>([]);
   const [distribution, setDistribution] = useState<AttackDistributionItem[]>([]);
   const [sessions, setSessions] = useState<AttackSessionItem[]>([]);
+  const [sessionsTotal, setSessionsTotal] = useState<number>(0);
+  const [sessionsPage, setSessionsPage] = useState<number>(1);
+  const sessionsLimit = 20;
   const [sessionsStage, setSessionsStage] = useState<string>("ALL");
   const [sessionsIp, setSessionsIp] = useState<string>("");
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
@@ -100,6 +112,17 @@ export default function SOCDashboard() {
     toastTimerRef.current = setTimeout(() => setToast(null), 4000);
   };
 
+  const refreshTargets = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetchDashboardTargets(signal);
+      if (!signal?.aborted && Array.isArray(res.items)) {
+        setTargets(res.items);
+      }
+    } catch {
+      // Keep last known target list on transient refresh failure
+    }
+  }, []);
+
   const loadData = useCallback(
     async (showSpinner: boolean = false) => {
       if (fetchAbortRef.current) {
@@ -113,12 +136,14 @@ export default function SOCDashboard() {
       try {
         if (activeView === "sessions") {
           const [statsRes, sessionsRes] = await Promise.allSettled([
-            fetchDashboardStats(signal),
+            fetchDashboardStats(signal, selectedTarget),
             fetchAttackSessions(
               {
-                limit: 20,
+                page: sessionsPage,
+                limit: sessionsLimit,
                 stage: sessionsStage !== "ALL" ? sessionsStage : undefined,
                 client_ip: debouncedSessionsIp.trim() || undefined,
+                target: selectedTarget,
               },
               signal
             ),
@@ -133,13 +158,14 @@ export default function SOCDashboard() {
           }
           if (sessionsRes.status === "fulfilled") {
             if (Array.isArray(sessionsRes.value.items)) setSessions(sessionsRes.value.items);
+            setSessionsTotal(Number(sessionsRes.value.total ?? sessionsRes.value.items?.length ?? 0));
           } else {
             failures.push(sessionsRes.reason?.message || "sessions error");
           }
           setFetchError(failures.length > 0 ? failures[0] : null);
         } else {
           const [statsRes, eventsRes, timelineRes, distRes] = await Promise.allSettled([
-            fetchDashboardStats(signal),
+            fetchDashboardStats(signal, selectedTarget),
             fetchDashboardEvents(
               {
                 page,
@@ -147,11 +173,12 @@ export default function SOCDashboard() {
                 severity: severityFilter,
                 attack_type: attackTypeFilter,
                 q: debouncedQuery,
+                target: selectedTarget,
               },
               signal
             ),
-            fetchDashboardTimeline(60, signal),
-            fetchDashboardDistribution(signal),
+            fetchDashboardTimeline(60, signal, selectedTarget),
+            fetchDashboardDistribution(signal, selectedTarget),
           ]);
           if (signal.aborted) return;
 
@@ -194,12 +221,18 @@ export default function SOCDashboard() {
         }
       }
     },
-    [activeView, page, limit, severityFilter, attackTypeFilter, debouncedQuery, sessionsStage, debouncedSessionsIp]
+    [activeView, page, limit, severityFilter, attackTypeFilter, debouncedQuery, sessionsPage, sessionsLimit, sessionsStage, debouncedSessionsIp, selectedTarget]
   );
 
   useEffect(() => {
     loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshTargets(controller.signal);
+    return () => controller.abort();
+  }, [refreshTargets, isTargetsModalOpen]);
 
   // S-04: clamp page theo tổng số trang hiện tại (sau Clear Logs total có
   // thể tụt khiến page đang đứng vượt quá số trang còn lại).
@@ -210,8 +243,15 @@ export default function SOCDashboard() {
     }
   }, [page, totalPages]);
 
+  const sessionsTotalPages = Math.max(1, Math.ceil(sessionsTotal / sessionsLimit));
+  useEffect(() => {
+    if (sessionsPage > sessionsTotalPages) {
+      setSessionsPage(sessionsTotalPages);
+    }
+  }, [sessionsPage, sessionsTotalPages]);
+
   const isDrawerOpenRef = useRef(false);
-  isDrawerOpenRef.current = selectedEvent !== null;
+  isDrawerOpenRef.current = selectedEvent !== null || isTargetsModalOpen;
 
   useEffect(() => {
     if (pollingInterval <= 0) return;
@@ -235,6 +275,7 @@ export default function SOCDashboard() {
       showToast("Đã xóa toàn bộ log sự kiện trong cơ sở dữ liệu.", "info");
       setSelectedEvent(null);
       setSessions([]);
+      void refreshTargets();
       // S-04: sau khi xóa hết log, về trang 1 (chỉ loadData ngay nếu đang ở trang 1; nếu page > 1, setPage(1) sẽ tự kích useEffect).
       if (page === 1) {
         await loadData(true);
@@ -245,6 +286,28 @@ export default function SOCDashboard() {
       showToast(`Clear logs failed: ${err.message}`, "error");
     } finally {
       setIsResetting(false);
+    }
+  };
+
+  const handleManageTarget = async (payload: ManageTargetPayload): Promise<boolean> => {
+    setIsManagingTarget(true);
+    try {
+      const res = await manageDashboardTarget(payload);
+      showToast(res.message, "success");
+      const deletedSelected = payload.action === "delete" && selectedTarget === payload.slug;
+      if (deletedSelected) {
+        setSelectedTarget("ALL");
+        setPage(1);
+        await refreshTargets();
+      } else {
+        await Promise.all([loadData(false), refreshTargets()]);
+      }
+      return true;
+    } catch (err: any) {
+      showToast(`Target update failed: ${err.message}`, "error");
+      return false;
+    } finally {
+      setIsManagingTarget(false);
     }
   };
 
@@ -286,14 +349,32 @@ export default function SOCDashboard() {
 
       <Header
         stats={stats}
+        targets={targets}
+        selectedTarget={selectedTarget}
+        onSelectTarget={(slug) => {
+          setSelectedTarget(slug);
+          setPage(1);
+        }}
+        onOpenTargetsModal={() => setIsTargetsModalOpen(true)}
         pollingInterval={pollingInterval}
         setPollingInterval={setPollingInterval}
-        onRefresh={() => loadData(true)}
+        onRefresh={() => {
+          void loadData(true);
+          void refreshTargets();
+        }}
         onResetLogs={handleResetLogs}
         onToggleWafMode={handleToggleWafMode}
         isRefreshing={isRefreshing}
         isResetting={isResetting}
         isTogglingWaf={isTogglingWaf}
+      />
+
+      <TargetsModal
+        isOpen={isTargetsModalOpen}
+        onClose={() => setIsTargetsModalOpen(false)}
+        targets={targets}
+        onManageTarget={handleManageTarget}
+        isSubmitting={isManagingTarget}
       />
 
       {/* Slim KPI Strip & 2-View Switcher */}
@@ -420,7 +501,10 @@ export default function SOCDashboard() {
                 {KILL_CHAIN_STAGES.map((st) => (
                   <button
                     key={st}
-                    onClick={() => setSessionsStage(st)}
+                    onClick={() => {
+                      setSessionsStage(st);
+                      setSessionsPage(1);
+                    }}
                     className={`px-2.5 py-1 rounded text-[11px] cursor-pointer transition ${
                       sessionsStage === st
                         ? "bg-rose-600 text-white font-semibold"
@@ -438,7 +522,10 @@ export default function SOCDashboard() {
                   type="text"
                   placeholder="Lọc IP nguồn..."
                   value={sessionsIp}
-                  onChange={(e) => setSessionsIp(e.target.value)}
+                  onChange={(e) => {
+                    setSessionsIp(e.target.value);
+                    setSessionsPage(1);
+                  }}
                   className="bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1 text-slate-200 placeholder-slate-500 text-xs w-44 focus:outline-none focus:border-purple-500"
                 />
               </div>
@@ -533,6 +620,35 @@ export default function SOCDashboard() {
                 </div>
               )}
             </div>
+
+            {sessionsTotal > 0 && (
+              <div className="pt-3 mt-2 border-t border-slate-800 flex items-center justify-between text-xs font-mono text-slate-400 shrink-0">
+                <span>
+                  Showing {(sessionsPage - 1) * sessionsLimit + 1}–{Math.min(sessionsPage * sessionsLimit, sessionsTotal)} / {sessionsTotal} sessions
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={sessionsPage <= 1}
+                    onClick={() => setSessionsPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 disabled:opacity-40 hover:text-white cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <span>
+                    Page {sessionsPage} / {sessionsTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={sessionsPage >= sessionsTotalPages}
+                    onClick={() => setSessionsPage((p) => Math.min(sessionsTotalPages, p + 1))}
+                    className="px-2.5 py-1 rounded bg-slate-950 border border-slate-800 disabled:opacity-40 hover:text-white cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </main>

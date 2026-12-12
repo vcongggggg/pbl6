@@ -6,7 +6,6 @@ Uses Django's built-in email framework with threading for non-blocking sends.
 """
 
 import logging
-import threading
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -16,15 +15,6 @@ from django.utils.html import strip_tags
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
-
-
-def _send_in_thread(email_message):
-    """Send an EmailMessage in a background thread."""
-    try:
-        email_message.send(fail_silently=False)
-        logger.info("Email sent to %s: %s", email_message.to, email_message.subject)
-    except Exception:
-        logger.exception("Failed to send email to %s: %s", email_message.to, email_message.subject)
 
 
 def send_html_email(subject, template_name, context, recipient_list, attachments=None):

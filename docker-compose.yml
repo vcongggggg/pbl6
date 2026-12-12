@@ -10,16 +10,20 @@ services:
     ports:
       - "127.0.0.1:5000:5000"
     environment:
+      - SECRET_KEY=${SECRET_KEY:-}
       - DJANGO_ENV=development
       - DEBUG=True
       - ALLOWED_HOSTS=*
       - PORT=5000
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-auto}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
       # IPs allowed to set the client IP via X-Forwarded-For (see
-      # bookstore/settings/base.py TRUSTED_PROXY_IPS). Passthrough only —
-      # no IP is hardcoded here; set TRUSTED_PROXY_IPS in the host env
-      # (e.g. the gateway container's IP on pbl6-network) to enable it.
-      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-}
+      # bookstore/settings/base.py TRUSTED_PROXY_IPS). Pinned compose subnet
+      # 172.28.0.0/16 covers the gateway container so per-client lockout works.
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.28.0.0/16}
       - DEMO_ADMIN_PASSWORD=${DEMO_ADMIN_PASSWORD:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/api/v1/vulnerable/openapi.json')"]
       interval: 10s
@@ -73,7 +77,9 @@ services:
       - OMP_NUM_THREADS=1
       - DATABASE_URL=sqlite:////app/data/waf_security.db
       - TARGET_API_URL=${TARGET_API_URL:-http://vulnerable-api:5000}
+      - ALLOWED_INTERNAL_TARGET_HOSTS=${ALLOWED_INTERNAL_TARGET_HOSTS:-vulnerable-api:5000}
       - WAF_MODE=${WAF_MODE:-ACTIVE_BLOCKING}
+      - EXPOSE_DEBUG_HEADERS=${EXPOSE_DEBUG_HEADERS:-false}
       - ML_ENABLED=${ML_ENABLED:-true}
       - ANOMALY_ENABLED=${ANOMALY_ENABLED:-true}
       - RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED:-true}
@@ -136,11 +142,46 @@ services:
     networks:
       - pbl6-network
 
+  # Optional Bookie AI Chatbot LLM runtime (enable via: docker compose --profile chatbot up)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: pbl6-ollama
+    profiles: ["chatbot"]
+    restart: unless-stopped
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - pbl6-network
+
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: pbl6-ollama-init
+    profiles: ["chatbot"]
+    restart: "no"
+    depends_on:
+      - ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until ollama list >/dev/null 2>&1; do sleep 2; done
+        ollama pull "$${OLLAMA_MODEL:-qwen2.5:3b}"
+    networks:
+      - pbl6-network
+
 networks:
   pbl6-network:
     name: pbl6-network
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
 
 volumes:
   gateway-data:
     name: pbl6-gateway-data
+  ollama-data:
+    name: pbl6-ollama-data

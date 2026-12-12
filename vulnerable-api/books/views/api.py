@@ -179,7 +179,7 @@ def api_cart(request):
 @require_GET
 def api_orders(request):
     """REST API: list all orders of the authenticated user."""
-    orders = request.user.orders.all().order_by("-created_at")
+    orders = request.user.orders.prefetch_related("items").order_by("-created_at")
     orders_data = [
         {
             "id": o.pk,

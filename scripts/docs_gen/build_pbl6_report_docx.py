@@ -8,8 +8,8 @@ attack-lab/models/pentest_dqn_v2_metadata.json.
 
 from __future__ import annotations
 
-import json
 import re
+import sys
 from html import escape as _xml_escape
 from pathlib import Path
 from typing import Any
@@ -23,111 +23,59 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt, RGBColor
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-REPORTS_DIR = ROOT_DIR / "docs" / "reports"
-ARCHIVE_DIR = REPORTS_DIR / "_archive"
-FIGURES_DIR = REPORTS_DIR / "figures"
-OUT_DOCX = REPORTS_DIR / "PBL6_Bao_Cao.docx"
+_DOCS_GEN_DIR = Path(__file__).resolve().parent
+if str(_DOCS_GEN_DIR) not in sys.path:
+    sys.path.insert(0, str(_DOCS_GEN_DIR))
 
-NAVY_HEX = "1B365D"
-NAVY_RGB = RGBColor(0x1B, 0x36, 0x5D)
-BLACK_RGB = RGBColor(0x00, 0x00, 0x00)
-CAPTION_RGB = RGBColor(0x33, 0x41, 0x55)
-SUBTITLE_RGB = RGBColor(0x33, 0x33, 0x33)
+from docx_common import (  # noqa: E402,F401
+    ARCHIVE_DIR,
+    BLACK_RGB,
+    BODY_WIDTH_CM,
+    BODY_WIDTH_DXA,
+    CAPTION_RGB,
+    FIGURES_DIR,
+    HEADER_GRAY_RGB,
+    NAVY_HEX,
+    NAVY_RGB,
+    OUT_DOCX,
+    REPORTS_DIR,
+    ROOT_DIR,
+    SLATE_CODE_RGB,
+    SUBTITLE_RGB,
+    WHITE_RGB,
+    _apply_paragraph_box,
+    _apply_replacements_checked,
+    _enable_update_fields_on_open,
+    _fmt_vi,
+    _omml_acc,
+    _omml_delim,
+    _omml_frac,
+    _omml_nary,
+    _omml_sub,
+    _omml_subsup,
+    _omml_sup,
+    _parse_md_alignments,
+    _set_cell_margins,
+    _set_cell_shading,
+    _set_cell_valign,
+    _set_row_header_and_nosplit,
+    _set_section_borders,
+    _set_section_page_numbers,
+    _set_table_borders,
+    _set_table_fixed_width,
+    _split_md_row,
+    _split_soft_break_chunks,
+    build_matrix_md,
+    load_all_metrics,
+    normalize_authors,
+)
+
 MUTED_HEX = "666666"
-HEADER_GRAY_RGB = RGBColor(0x66, 0x66, 0x66)
-SLATE_CODE_RGB = RGBColor(0x0F, 0x17, 0x2A)
-WHITE_RGB = RGBColor(0xFF, 0xFF, 0xFF)
-
-BODY_WIDTH_CM = 15.5  # 21.0 - 3.5 - 2.0
-BODY_WIDTH_DXA = 8788  # ~15.5 cm in twentieths of a point
-
-
-# ---------------------------------------------------------------------------
-# 1. Ground-Truth JSON Loader & Chapter 4/5 Synchronizer
-# ---------------------------------------------------------------------------
-
-def load_all_metrics() -> dict[str, Any]:
-    """Load all verified JSON benchmark and metadata artifacts from disk."""
-    def _read(path: Path) -> dict[str, Any]:
-        return json.loads(path.read_text(encoding="utf-8"))
-
-    return {
-        "adv": _read(REPORTS_DIR / "adversarial_benchmark_3x3.json"),
-        "live": _read(REPORTS_DIR / "adversarial_benchmark_live_http.json"),
-        "dqn": _read(ROOT_DIR / "attack-lab" / "models" / "pentest_dqn_v2_metadata.json"),
-        "fp": _read(REPORTS_DIR / "fp_v3_measurement.json"),
-        "fpt": _read(REPORTS_DIR / "fp_v3_tuning_c3.json"),
-        "lat": _read(REPORTS_DIR / "latency_e2e_v3_csic.json"),
-        "abl": _read(REPORTS_DIR / "ablation_results.json"),
-        "csic": _read(REPORTS_DIR / "csic2010_benchmark_results.json"),
-        "leak": _read(REPORTS_DIR / "zero_leakage_v3_verification.json"),
-        "perf": _read(REPORTS_DIR / "performance_profile_results.json"),
-        "aug": _read(REPORTS_DIR / "phase_e_augmentation_manifest.json"),
-        "csic_tax": _read(REPORTS_DIR / "csic2010_taxonomy_breakdown.json"),
-        "csic_tienda1": _read(REPORTS_DIR / "csic2010_tienda1_schema_proof.json"),
-        "st33": _read(REPORTS_DIR / "strange_suite_v33_results.json"),
-        "bv2": _read(REPORTS_DIR / "blind_heldout_vault_v2_results.json"),
-        "bv2p": _read(REPORTS_DIR / "blind_heldout_vault_v2_postfix2_results.json"),
-        "st32": _read(REPORTS_DIR / "strange_suite_v32_full_episodes.json"),
-        "if_meta": _read(ROOT_DIR / "ml-engine" / "artifacts" / "iforest_v2_metadata.json"),
-        "xgb_meta": _read(ROOT_DIR / "ml-engine" / "artifacts" / "xgb_v2_metadata.json"),
-        "bench": _read(ROOT_DIR / "ml-engine" / "artifacts" / "models_benchmark_v2.json"),
-    }
 
 
 def _build_matrix_md(suite_matrix: dict[str, Any], tier2_label: str, lat_col_title: str) -> str:
     """Build a 3x3 adversarial benchmark markdown table from JSON."""
-    lines = [
-        f"| Chiến Lược Tác Tử Red Team | Cấp Độ Phòng Thủ Blue Team | Block Rate (%) | Evasion Rate (%) | Tổng Probes | {lat_col_title} |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: |",
-    ]
-    red_labels = [
-        ("Static Replay", "1. Static Replay (Baseline)"),
-        ("Random Mutator", "2. Random Mutator (Heuristic)"),
-        ("Dueling-DQN v2.0", "3. PyTorch Dueling-DQN (64-D)"),
-    ]
-    blue_labels = [
-        ("No WAF", "1. No WAF (Direct API)"),
-        ("Rules Only", tier2_label),
-        ("Hybrid v3.0", "3. Blue Team Hybrid"),
-    ]
-    for r_key, r_disp in red_labels:
-        for b_idx, (b_key, b_disp) in enumerate(blue_labels):
-            cell = suite_matrix[r_key][b_key]
-            tot = int(cell.get("total_rounds", cell.get("total_episodes", cell.get("total_cases", 0))))
-            blk_str = f"{cell['block_rate_pct']:.1f}% ({cell['blocked_count']}/{tot})"
-            eva_str = f"{cell['evasion_rate_pct']:.1f}%"
-            prb_str = str(cell.get("total_probes_dispatched", tot))
-            lat_str = f"{cell['avg_latency_ms']:.3f} ms"
-            lines.append(f"| {r_disp if b_idx == 0 else ''} | {b_disp} | {blk_str} | {eva_str} | {prb_str} | {lat_str} |")
-    return "\n".join(lines)
-
-
-def _fmt_vi(n: int) -> str:
-    return f"{n:,}".replace(",", ".")
-
-
-def _apply_replacements_checked(
-    txt: str,
-    replacements: list[tuple[str, str]],
-    *,
-    section: str,
-    required_absent: tuple[str, ...] = (),
-) -> str:
-    """Apply required replacements and fail closed if any rule is a no-op or stale literal survives."""
-    for old_s, new_s in replacements:
-        if old_s == new_s:
-            continue
-        if old_s not in txt:
-            raise AssertionError(f"[{section}] Replace rule no-op (target not found): {old_s!r}")
-        txt = txt.replace(old_s, new_s)
-        if old_s not in new_s and old_s in txt:
-            raise AssertionError(f"[{section}] Replace rule failed to eliminate target: {old_s!r}")
-    for tok in required_absent:
-        if tok in txt:
-            raise AssertionError(f"[{section}] Forbidden stale literal survived: {tok!r}")
-    return txt
+    return build_matrix_md(suite_matrix, tier2_label, lat_col_title)
 
 
 def prepare_chapter4_markdown(raw_md: str, m: dict[str, Any]) -> str:
@@ -560,7 +508,10 @@ Chương 4 đã cung cấp đầy đủ bằng chứng định lượng trung th
         ("26-D", f"{feat_dim}-D"),
         ("26 đặc trưng", f"{feat_dim} đặc trưng"),
         ("ML >= 90", "ML >= 93"),
-        ("(19 findings Blue Team v1.0->v2.0 và 7 findings Red Team/AI Arena)", "(19 findings phân hệ Blue Team và 7 findings phân hệ Red Team/AI Arena)"),
+        ("(19 findings Blue Team v1.0->v2.0 và 7 findings Red Team/AI Arena)", "(19 findings phân hệ Blue Team và 7 findings phân hệ Red Team)"),
+        ("- **Bảo mật Dashboard & Arena:** `0` chuỗi bí mật trong `.next/static/`; toàn bộ `/dashboard/*` và `/dashboard/arena/*` trả `401` khi thiếu `X-API-Key`; `0` telemetry giả lập trên toàn hệ thống.", "- **Bảo mật Dashboard & BFF Proxy:** `0` chuỗi bí mật trong `.next/static/`; toàn bộ `/dashboard/*` trả `401` khi thiếu `X-API-Key`; `0` telemetry giả lập trên toàn hệ thống."),
+        (", SOC Dashboard & AI Arena (Port 3000) và SQLite WAL.", ", SOC Dashboard (Port 3000) và SQLite WAL; Red Team tách riêng tại `attack-lab` (`:8080` / `:8081`)."),
+        ("trên giao diện **Attack Sessions Modal** cùng **Đấu Trường Pentest Tự Hành (`/arena`)**.", "trên giao diện **Kill Chain Sessions** của SOC Dashboard cùng **Red Team Console độc lập (`:8080`)**."),
         ("## 4.7. Thực Nghiệm Đối Kháng Trực Tiếp Red Team DQN vs Blue Team v2.0 & Cyber Kill Chain", "## 4.7. Thực Nghiệm Đối Kháng Trực Tiếp Red Team DQN vs Blue Team Hybrid & Cyber Kill Chain"),
         ("### 4.7.1. Kết quả đối đầu trực tiếp (`attack-lab/runner.py` vs WAF Gateway v2.0 + Bookie API)", "### 4.7.1. Kết quả đối đầu trực tiếp (`attack-lab/runner.py` vs WAF Gateway + Bookie API)"),
         ("**WAF Gateway v2.0 (:8000) -> Bookie Bookstore (:5000)**", "**WAF Gateway (:8000) -> Bookie Bookstore (:5000)**"),
@@ -633,6 +584,7 @@ def prepare_chapter1_markdown(raw_md: str, m: dict[str, Any] | None = None) -> s
             f"Thay vì ánh xạ tuyến tính thô (chỉ đạt Recall 5.88% trên cấu hình Isolation Forest chưa hiệu chuẩn), hệ thống **Blue Team Hybrid** áp dụng **Hiệu chuẩn phân vị thực nghiệm (Empirical Percentile Calibration)** trên tập lưu lượng Benign sạch (`p01`, `p05`, `p10`, `p25`, `p50`, `p95`) và trích xuất toàn bộ cấu trúc 300 cây sang định dạng **Zero-Pickle NumPy (`iforest_v2.npz`, {if_kb:.1f} KB, `allow_pickle=False`)**, đạt tốc độ xử lý `Anomaly Only` **`{if60_lat:.3f} ms/req`** (nhanh vượt trội so với mô hình scikit-learn truyền thống) và nâng Recall phát hiện dị biệt thực đo `@60.0` lên **{if60_rec:.2f}%** (gấp **{gain_60:.1f}x** so với ngưỡng tuyến tính cơ sở; mốc `50%` trước đây chỉ là mục tiêu phát triển nội bộ, không phải ngưỡng an toàn vận hành).",
         ),
         ("High-Concurrency Async WAF Gateway v2.0 (Port 8000)", "High-Concurrency Async WAF Gateway (Port 8000)"),
+        (" + SOC Command Center Dashboard & AI Arena (Port 3000).", " + SOC Command Center Dashboard (Port 3000, tách biệt hoàn toàn với Red Team Console `attack-lab` tại Port 8080)."),
         (
             "- **Không gian trạng thái & hành động tiến hóa qua các phiên bản:** Từ nguyên mẫu Task 10.2 (`40-D` state, `14` actions, `evasion_agent.pt`) mở rộng lên v3.0 (`64-D` state, `26` actions) và hoàn thiện ở **Phase E v3.3 (`pentest_dqn_v2.pt` / `.npz`) với `74` chiều trạng thái (`74-D`) và `36` hành động rời rạc (`36` actions)**",
             "- **Không gian trạng thái & hành động của tác tử Red Team (`pentest_dqn_v2.pt` / `.npz`):** Thiết lập không gian **`74` chiều trạng thái (`74-D`) và `36` hành động rời rạc (`36` actions)** (kèm các cấu hình đối chứng `40-D/14-A` và `64-D/26-A` phục vụ thực nghiệm)",
@@ -662,6 +614,14 @@ def prepare_chapter2_markdown(raw_md: str) -> str:
     txt = raw_md
     replacements = [
         ("2. **Hệ thống Phòng thủ Chủ động Blue Team (`gateway` + `ml-engine` + `dashboard` — tiến hóa v2.0 -> v3.3):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures** (tiến hóa từ 16 luật nền v2.0 -> 26 luật v3.2 -> 28 luật v3.3), bộ trích xuất thống nhất 26 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost v2.0 (UBJSON)** + **Calibrated Isolation Forest v2.0 (NPZ)**,", "2. **Hệ thống Phòng thủ Chủ động Blue Team Hybrid (`gateway` + `ml-engine` + `dashboard`):** Cổng WAF Reverse Proxy bất đồng bộ chịu tải cao (FastAPI, Port 8000), tích hợp Multi-Protocol Sniffer, Positive Security OpenAPI Schema Validator (chế độ `route_tiered`), **28 Hardened Signatures**, bộ trích xuất thống nhất 27 đặc trưng kèm **Per-Parameter Max-Pooling (`predict_http`)**, **Champion XGBoost (UBJSON)** + **Calibrated Isolation Forest (NPZ)**,"),
+        (", cùng Trung tâm Chỉ huy SOC & Đấu Trường AI (`dashboard`, Next.js 14, Port 3000) bảo vệ qua Server-Side BFF Proxy.", ", cùng Trung tâm Chỉ huy SOC (`dashboard`, Next.js 14, Port 3000) bảo vệ qua Server-Side BFF Proxy (tách biệt hoàn toàn khỏi Red Team Console `attack-lab`)."),
+        ("| **FR-08** | **SOC Command Center & AI Arena UI** | Next.js 14 giao tiếp 100% qua Server-Side BFF Proxy (`/api/gateway/*`, `0` secret trên trình duyệt): KPI thật, Real-Time 60s RPS, Topology phân tán, Protocol Distribution, Attack Sessions Kill Chain, Evidence Drawer 26-D, XAI Modal và màn hình Đấu Trường AI (`/arena`). | `dashboard` |", "| **FR-08** | **SOC Command Center UI** | Next.js 14 giao tiếp 100% qua Server-Side BFF Proxy (`/api/gateway/*`, `0` secret trên trình duyệt): KPI thật, Real-Time 60s RPS, Topology phân tán, Protocol Distribution, Attack Sessions Kill Chain, Evidence Drawer 27-D và XAI Modal (Red Team tách sang console riêng `attack-lab :8080`). | `dashboard` |"),
+        ("|  | SOC COMMAND CENTER & AI ARENA (Next.js 14, Port 3000)                     |  |", "|  | SOC COMMAND CENTER (Next.js 14, 127.0.0.1:3000)                           |  |"),
+        ("|  | [/arena] Live Red vs Blue Adversarial Combat Arena                        |  |", "|  | [Red Team Console Độc Lập] attack-lab/web_ui.py (:8080) & Proxy (:8081)   |  |"),
+        ("| **Vai trò chính** | Tech Lead / Blue Team Defender & ML/Platform Hardening | Red Team Lead / Offensive AI Agent & Arena UI |", "| **Vai trò chính** | Tech Lead / Blue Team Defender & ML/Platform Hardening | Red Team Lead / Offensive AI Agent & Pentest Console |"),
+        (", `gateway/app/api/arena.py`, `dashboard/src/app/arena/page.tsx`", ", Red Team Console `attack-lab/web_ui.py` (:8080) & Proxy (:8081)"),
+        ("## 2.5. Thiết Kế Hệ Thống Tác Tử Red Team & Đấu Trường AI (`attack-lab` + `/arena`)", "## 2.5. Thiết Kế Hệ Thống Tác Tử Red Team & Pentest Console Độc Lập (`attack-lab`)"),
+        ("4. **Đấu Trường AI Trực Quan (`gateway/app/api/arena.py` + `dashboard/src/app/arena/page.tsx`):** Cho phép điều phối trực tiếp trận đấu Red Team vs Blue Team v2.0 ngay trên SOC Dashboard (bảo vệ bằng `require_admin` qua BFF Proxy, đo độ trễ thực bằng `perf_counter`, dùng đúng pipeline 26-D và hiển thị lịch sử đối đầu theo thời gian thực).", "4. **Pentest Console & Intercepting Proxy Độc Lập (`attack-lab/web_ui.py` :8080 + `web_ui_capture.py` :8081):** Tách biệt hoàn toàn khỏi Blue Team, cho phép điều phối chiến dịch Red Team black-box qua luồng SSE thời gian thực, bắt gói HTTP/HAR và xuất bằng chứng SHA-256 kiểm chứng phòng thủ."),
         (
             "mô hình PyTorch Dueling Double-DQN (`pentest_dqn_v2.pt` 74-D/36-action kế thừa từ `evasion_agent.pt` 40-D/14-action)",
             "mô hình PyTorch Dueling Double-DQN (`pentest_dqn_v2.pt` 74-D/36-action cùng cấu hình đối chứng `evasion_agent.pt` 40-D/14-action)",
@@ -724,6 +684,12 @@ def prepare_chapter3_markdown(raw_md: str) -> str:
         ("26 đặc trưng", "27 đặc trưng"),
         ("26-D", "27-D"),
         ("extract_26_from_http", "extract_27_from_http"),
+        ("| **SOC Dashboard & AI Arena** | Next.js 14 (App Router), TypeScript, Tailwind CSS, Recharts, Lucide | 14.2.35 / Node 20 | Trung tâm SOC 100% dữ liệu thật + Đấu Trường AI `/arena`, xác thực qua Server-Side BFF Proxy `/api/gateway/*`. |", "| **SOC Command Center** | Next.js 14 (App Router), TypeScript, Tailwind CSS, Recharts, Lucide | 14.2.35 / Node 20 | Trung tâm SOC 100% dữ liệu thật (`/`), tách biệt hoàn toàn với Red Team, xác thực qua Server-Side BFF Proxy `/api/gateway/*`. |"),
+        ("(`proxy.py`, `arena.py`)", "(`proxy.py`)"),
+        ("## 3.4. Cài Đặt Hệ Thống Tác Tử Red Team & AI Arena (`attack-lab/` + `arena.py`)", "## 3.4. Cài Đặt Hệ Thống Tác Tử Red Team & Pentest Console (`attack-lab/`)"),
+        ("5. **`gateway/app/api/arena.py`:** Cung cấp 3 API `/dashboard/arena/battle`, `/live`, `/history` được bảo vệ bởi `require_admin`, thực thi trên threadpool (`anyio.to_thread.run_sync`), sử dụng đúng pipeline `extract_27_from_http` + `XGBoost` + `IForest`, đo độ trễ thực bằng `perf_counter` (loại bỏ 100% hằng số random giả).", "5. **`attack-lab/web_ui.py` (:8080) & `web_ui_capture.py` (:8081):** Cung cấp giao diện Red Team Black-Box Pentest Console tách biệt hoàn toàn với hạ tầng Blue Team, phát luồng SSE thời gian thực cho các chiến dịch `ai_agent`/`live`/`replay` qua HTTP bên ngoài vào WAF Gateway `:8000`, kèm Proxy thu lưu lượng (`RED_API_KEY`) và kiểm định HAR."),
+        ("(bao gồm cả `/arena/battle`, `/arena/live`, `/arena/history`).", "(chỉ gồm `/dashboard/stats`, `/dashboard/events`, `/dashboard/sessions`, `/dashboard/protocols`, `/dashboard/topology`, `/dashboard/toggle-waf-mode`, `/dashboard/reset-demo`)."),
+        ("- `dashboard/src/app/arena/page.tsx`: Giao diện **Đấu Trường AI (Red vs Blue Arena)** nối trực tiếp BFF thật (đã gỡ bỏ 100% `inMemoryBattleHistory` và `generateMockBattle()` giả lập), chuyển đổi mượt mà với trang SOC chính qua thanh điều hướng trên `Header.tsx`.", "- Cô lập Blue/Red (`dashboard/`): Giao diện SOC tập trung hoàn toàn cho Blue Team tại route `/` (`Header.tsx`, `LiveEventsTable.tsx`, `PayloadEvidenceDrawer.tsx`); toàn bộ chức năng điều phối tấn công được tách sang tiến trình độc lập `attack-lab/web_ui.py` (:8080)."),
     ]
     for old_s, new_s in replacements:
         txt = txt.replace(old_s, new_s)
@@ -780,7 +746,8 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
         ("3. **Chứng minh định lượng sức mạnh Phòng thủ Tiến hóa 4 Tầng (4-Tier Evolution & Defense-in-Depth):**", "3. **Chứng minh định lượng sức mạnh Phòng thủ Lai 4 Tầng (4-Tier Hybrid Defense-in-Depth):**"),
         ("**Hybrid Defense v3.3**", "**Hybrid Defense**"),
         ("hạ **FPR từ `29.60%` (v1.0) xuống `0.00%` (Operational T=80)**", "hạ **FPR từ `29.60%` (Baseline RF 17-D) xuống `0.00%` (Operational T=80)**"),
-        ("4. **Hoàn thiện Tác tử Pentest Tự Hành Dueling Double-DQN & Cockpit `/arena` (`v3.3`):** Nâng cấp từ nguyên mẫu `40-D/14-A` lên **`74-D` state, `36` actions,", "4. **Hoàn thiện Tác tử Pentest Tự Hành Dueling Double-DQN & Cockpit `/arena`:** Thiết lập không gian **`74-D` state, `36` actions,"),
+        ("loại bỏ 100% số liệu mô phỏng trên cả SOC Dashboard lẫn Đấu Trường AI.", "loại bỏ 100% số liệu mô phỏng trên cả SOC Dashboard lẫn Red Team Console."),
+        ("4. **Hoàn thiện Tác tử Pentest Tự Hành Dueling Double-DQN & Cockpit `/arena` (`v3.3`):** Nâng cấp từ nguyên mẫu `40-D/14-A` lên **`74-D` state, `36` actions,", "4. **Hoàn thiện Tác tử Pentest Tự Hành Dueling Double-DQN & Console Red Team Độc Lập (`:8080`):** Thiết lập không gian **`74-D` state, `36` actions,"),
         ("bị Hybrid v3.0 chặn `100.0% (45/45)`, **Hybrid v3.3 chặn `100.00% (114/114)` trên cả 6 ô `Strange Suite v3.3`**, và trên **`Blind Held-Out Vault v2`** đạt **`28/30` Static (`26/30` DQN)** ở lượt đo đơn khóa SHA-256 đầu tiên và **`30/30 (100.00%)` trên cả 6 ô Hybrid** sau kiểm chứng `postfix2`.", "bị **Hybrid Defense** chặn `100.0% (45/45)` (`Familiar`), chặn **`100.00% (114/114)` trên cả 6 ô `Strange Suite`**, và trên **`Blind Held-Out Vault`** đạt **`28/30` Static (`26/30` DQN)** ở lượt đo đơn khóa SHA-256 đầu tiên và **`30/30 (100.00%)` trên cả 6 ô Hybrid** sau khi hoàn thiện bộ luật."),
         ("WAF Blue Team v2.0: tự động thu thập các mẫu cận biên hoặc biến thể mới phát sinh để tái huấn luyện định kỳ XGBoost v2.0", "WAF Blue Team Hybrid: tự động thu thập các mẫu cận biên hoặc biến thể mới phát sinh để tái huấn luyện định kỳ XGBoost"),
         ("**Blue Team v2.0**", "**Blue Team Hybrid**"),
@@ -796,7 +763,7 @@ def prepare_chapter5_markdown(raw_md: str, m: dict[str, Any]) -> str:
             "1.465", "0.803", "4.138", "3.777", "47.372", "33.515", "32.330", "1.185",
             "6.928", "6.929", "98.86%", "97.75%", "0.9775", "97.50%", "95.12%",
             "16.40%", "17.27%", "66.54%", "71.47%", "253–340", "250–340",
-            "26-D", "26 đặc trưng", "extract_26",
+            "26-D", "26 đặc trưng", "extract_26", "arena", "Đấu Trường AI", "Đấu trường AI",
         ),
     )
 
@@ -808,7 +775,8 @@ def prepare_ref_appendix_markdown(raw_md: str) -> str:
         ("> **Giảng viên hướng dẫn:** TS. Nguyễn Thế Xuân Ly", "> **Giảng viên hướng dẫn:** TS. Nguyễn Năng Hùng Vân"),
         ("cho XGBoost v2.0 và Isolation Forest v2.0.", "cho XGBoost và Isolation Forest."),
         ("Mô hình Champion Cost-Sensitive Regularized GBDT v2.0 (`xgb_v2.ubj`).", "Mô hình Champion Cost-Sensitive Regularized GBDT (`xgb_v2.ubj`)."),
-        ("WAF Gateway v2.0, Bookie Target API (Django) & SOC Dashboard / AI Arena", "WAF Gateway, Bookie Target API (Django) & SOC Dashboard / AI Arena"),
+        ("WAF Gateway v2.0, Bookie Target API (Django) & SOC Dashboard / AI Arena", "WAF Gateway, Bookie Target API (Django) & SOC Dashboard"),
+        ("`3000` (SOC Dashboard & `/arena`),", "`3000` (SOC Dashboard),"),
         ("Cú pháp OWASP (v2.0)", "Cú pháp OWASP (CMD)"),
         ("Ngữ cảnh v2.0", "Ngữ cảnh & Cấu trúc"),
         ("Chống FP v2.0", "Chống FP (Ngữ cảnh)"),
@@ -839,40 +807,6 @@ def prepare_ref_appendix_markdown(raw_md: str) -> str:
     return txt
 
 
-def normalize_authors(text: str, is_ch2_diagram: bool = False) -> str:
-    """Normalize student names, roles, and remove MSSVs/handles/stale classes in body text."""
-    text = text.replace(
-        "Nguyễn Văn Công (Blue Team — Lớp `21T_DT`) & Nguyễn Minh (Red Team)",
-        "Ngô Văn Công (Blue Team) & Nguyễn Công Minh (Red Team)",
-    )
-    text = text.replace(
-        "Nguyễn Văn Công (Blue Team) & Nguyễn Minh (Red Team)",
-        "Ngô Văn Công (Blue Team) & Nguyễn Công Minh (Red Team)",
-    )
-    text = text.replace("Nguyễn Văn Công", "Ngô Văn Công")
-    text = text.replace("Nguyễn Minh", "Nguyễn Công Minh")
-    text = text.replace("vcongggggg", "")
-    text = text.replace("naocavang08", "")
-
-    if is_ch2_diagram:
-        new_lines: list[str] = []
-        for line in text.splitlines():
-            if "MÁY 2: RED TEAM HOST" in line:
-                inner = "MÁY 2: RED TEAM HOST (ATTACKER — Nguyễn Công Minh)"
-                line = "|" + inner.center(81) + "|"
-            elif "MÁY 1: BLUE TEAM HOST" in line:
-                inner = "MÁY 1: BLUE TEAM HOST (DEFENDER — Ngô Văn Công)"
-                line = "|" + inner.center(81) + "|"
-            elif line.startswith("|") and line.endswith("|") and len(line) > 83:
-                excess = len(line) - 83
-                body = line[1:-1]
-                if body.endswith(" " * excess):
-                    line = "|" + body[:-excess] + "|"
-            new_lines.append(line)
-        text = "\n".join(new_lines)
-    return text
-
-
 # ---------------------------------------------------------------------------
 # 2. OOXML Low-Level Formatting Helpers (MHMM Spec)
 # ---------------------------------------------------------------------------
@@ -901,43 +835,6 @@ def _set_run_font(run: Any, font_name: str = "Times New Roman", size_pt: float |
         rPr.append(OxmlElement("w:noProof"))
 
 
-def _set_section_borders(section: Any, double_black: bool) -> None:
-    sectPr = section._sectPr
-    existing = sectPr.find(qn("w:pgBorders"))
-    if existing is not None:
-        sectPr.remove(existing)
-    if double_black:
-        pgBdr = parse_xml(
-            f'<w:pgBorders {nsdecls("w")} w:offsetFrom="page">'
-            '<w:top w:val="double" w:color="000000" w:sz="18" w:space="24"/>'
-            '<w:left w:val="double" w:color="000000" w:sz="18" w:space="24"/>'
-            '<w:bottom w:val="double" w:color="000000" w:sz="18" w:space="24"/>'
-            '<w:right w:val="double" w:color="000000" w:sz="18" w:space="24"/>'
-            "</w:pgBorders>"
-        )
-    else:
-        pgBdr = parse_xml(
-            f'<w:pgBorders {nsdecls("w")} w:offsetFrom="page">'
-            '<w:top w:val="none" w:sz="0" w:space="0"/>'
-            '<w:left w:val="none" w:sz="0" w:space="0"/>'
-            '<w:bottom w:val="none" w:sz="0" w:space="0"/>'
-            '<w:right w:val="none" w:sz="0" w:space="0"/>'
-            "</w:pgBorders>"
-        )
-    sectPr.append(pgBdr)
-
-
-def _set_section_page_numbers(section: Any, fmt: str, start: int = 1) -> None:
-    sectPr = section._sectPr
-    existing = sectPr.find(qn("w:pgNumType"))
-    if existing is not None:
-        sectPr.remove(existing)
-    pg_num = OxmlElement("w:pgNumType")
-    pg_num.set(qn("w:fmt"), fmt)
-    pg_num.set(qn("w:start"), str(start))
-    sectPr.append(pg_num)
-
-
 def _add_page_number_field(paragraph: Any, italic: bool = False) -> None:
     paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     paragraph.paragraph_format.first_line_indent = Cm(0)
@@ -960,134 +857,6 @@ def _add_page_number_field(paragraph: Any, italic: bool = False) -> None:
     r_val = paragraph.add_run("1")
     _set_run_font(r_val, "Times New Roman", 12.0, bold=False, italic=italic, color=BLACK_RGB)
     _fld("end")
-
-
-def _enable_update_fields_on_open(doc: Document) -> None:
-    settings = doc.settings.element
-    if settings.find(qn("w:updateFields")) is None:
-        uf = OxmlElement("w:updateFields")
-        uf.set(qn("w:val"), "true")
-        settings.append(uf)
-    compat = settings.find(qn("w:compat"))
-    if compat is None:
-        compat = OxmlElement("w:compat")
-        settings.append(compat)
-    if compat.find(qn("w:doNotExpandShiftReturn")) is None:
-        compat.append(OxmlElement("w:doNotExpandShiftReturn"))
-
-
-def _apply_paragraph_box(p: Any, fill_hex: str, border_hex: str = NAVY_HEX,
-                         left_sz: str = "18", space_before: float = 6,
-                         space_after: float = 6, line_spacing: float = 1.25) -> None:
-    pPr = p._p.get_or_add_pPr()
-    pBdr = parse_xml(
-        f'<w:pBdr {nsdecls("w")}>'
-        f'<w:left w:val="single" w:color="{border_hex}" w:sz="{left_sz}" w:space="8"/>'
-        "</w:pBdr>"
-    )
-    shd = parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{fill_hex}"/>')
-    pPr.append(pBdr)
-    pPr.append(shd)
-    p.paragraph_format.first_line_indent = Cm(0)
-    p.paragraph_format.left_indent = Cm(0.3)
-    p.paragraph_format.right_indent = Cm(0.2)
-    p.paragraph_format.space_before = Pt(space_before)
-    p.paragraph_format.space_after = Pt(space_after)
-    p.paragraph_format.line_spacing = line_spacing
-
-
-def _set_cell_shading(cell: Any, fill_hex: str) -> None:
-    tcPr = cell._tc.get_or_add_tcPr()
-    existing = tcPr.find(qn("w:shd"))
-    if existing is not None:
-        tcPr.remove(existing)
-    tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{fill_hex}"/>'))
-
-
-def _set_cell_margins(cell: Any, top: int = 60, bottom: int = 60, left: int = 75, right: int = 75) -> None:
-    tcPr = cell._tc.get_or_add_tcPr()
-    existing = tcPr.find(qn("w:tcMar"))
-    if existing is not None:
-        tcPr.remove(existing)
-    tcMar = parse_xml(
-        f'<w:tcMar {nsdecls("w")}>'
-        f'<w:top w:w="{top}" w:type="dxa"/>'
-        f'<w:left w:w="{left}" w:type="dxa"/>'
-        f'<w:bottom w:w="{bottom}" w:type="dxa"/>'
-        f'<w:right w:w="{right}" w:type="dxa"/>'
-        "</w:tcMar>"
-    )
-    tcPr.append(tcMar)
-
-
-def _set_cell_valign(cell: Any, val: str = "center") -> None:
-    tcPr = cell._tc.get_or_add_tcPr()
-    existing = tcPr.find(qn("w:vAlign"))
-    if existing is not None:
-        tcPr.remove(existing)
-    tcPr.append(parse_xml(f'<w:vAlign {nsdecls("w")} w:val="{val}"/>'))
-
-
-def _set_table_borders(table: Any, color_hex: str = "CBD5E1", sz: str = "4") -> None:
-    tblPr = table._tbl.tblPr
-    existing = tblPr.find(qn("w:tblBorders"))
-    if existing is not None:
-        tblPr.remove(existing)
-    borders = parse_xml(
-        f'<w:tblBorders {nsdecls("w")}>'
-        f'<w:top w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        f'<w:left w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        f'<w:bottom w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        f'<w:right w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        f'<w:insideH w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        f'<w:insideV w:val="single" w:color="{color_hex}" w:sz="{sz}" w:space="0"/>'
-        "</w:tblBorders>"
-    )
-    tblPr.append(borders)
-
-
-def _set_table_fixed_width(table: Any, col_widths_cm: list[float]) -> None:
-    tblPr = table._tbl.tblPr
-    total_dxa = sum(int(round(w * 566.929)) for w in col_widths_cm)
-    existing_w = tblPr.find(qn("w:tblW"))
-    if existing_w is not None:
-        tblPr.remove(existing_w)
-    tblPr.append(parse_xml(f'<w:tblW {nsdecls("w")} w:w="{total_dxa}" w:type="dxa"/>'))
-
-    existing_layout = tblPr.find(qn("w:tblLayout"))
-    if existing_layout is not None:
-        tblPr.remove(existing_layout)
-    tblPr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
-
-    # Update tblGrid so Word honors exact column widths instead of equal splits
-    tblGrid = table._tbl.find(qn("w:tblGrid"))
-    if tblGrid is not None:
-        table._tbl.remove(tblGrid)
-    new_grid = OxmlElement("w:tblGrid")
-    for w_cm in col_widths_cm:
-        gc = OxmlElement("w:gridCol")
-        gc.set(qn("w:w"), str(int(round(w_cm * 566.929))))
-        new_grid.append(gc)
-    tblPr.addnext(new_grid)
-
-    table.autofit = False
-    for row in table.rows:
-        for idx, w_cm in enumerate(col_widths_cm):
-            if idx < len(row.cells):
-                dxa = int(round(w_cm * 566.929))
-                tcPr = row.cells[idx]._tc.get_or_add_tcPr()
-                old_w = tcPr.find(qn("w:tcW"))
-                if old_w is not None:
-                    tcPr.remove(old_w)
-                tcPr.append(parse_xml(f'<w:tcW {nsdecls("w")} w:w="{dxa}" w:type="dxa"/>'))
-
-
-def _set_row_header_and_nosplit(row: Any, is_header: bool = False) -> None:
-    trPr = row._tr.get_or_add_trPr()
-    if trPr.find(qn("w:cantSplit")) is None:
-        trPr.append(OxmlElement("w:cantSplit"))
-    if is_header and trPr.find(qn("w:tblHeader")) is None:
-        trPr.append(OxmlElement("w:tblHeader"))
 
 
 # ---------------------------------------------------------------------------
@@ -1202,38 +971,6 @@ _INLINE_TOKEN_RE = re.compile(
 
 def _strip_md_links(text: str) -> str:
     return re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
-
-
-_PROTECTED_EXACT_TOKENS = frozenset({"zero_leakage_verified"})
-
-
-def _split_soft_break_chunks(text: str) -> list[str]:
-    """Split text into chunks separated at safe break points inside long tokens (>= 16 chars)."""
-    if not text:
-        return []
-    parts = re.split(r"(\s+)", text)
-    chunks: list[str] = []
-    cur = ""
-    for part in parts:
-        if not part or part.isspace() or len(part) < 16:
-            cur += part
-            continue
-        if any(p in part for p in _PROTECTED_EXACT_TOKENS) or re.fullmatch(r"[\d.,/%()+\-±–]+", part):
-            cur += part
-            continue
-        tok = re.sub(r"/(?=[A-Za-z0-9_])", "/\u200b", part)
-        if len(part) >= 22:
-            tok = re.sub(r"_(?=[A-Za-z0-9])", "_\u200b", tok)
-        tok = re.sub(r"(?<=[A-Za-z0-9_])\.(?=[A-Za-z])", ".\u200b", tok)
-        tok = re.sub(r"([=,(])(?=\S)", "\\1\u200b", tok)
-        sub = tok.split("\u200b")
-        cur += sub[0]
-        for s in sub[1:]:
-            chunks.append(cur)
-            cur = s
-    if cur:
-        chunks.append(cur)
-    return chunks
 
 
 def _add_breakable_runs(
@@ -1424,30 +1161,6 @@ def add_styled_table(
     return tbl
 
 
-def _parse_md_alignments(sep_line: str) -> list[int]:
-    cells = [c.strip() for c in sep_line.strip().strip("|").split("|")]
-    aligns: list[int] = []
-    for c in cells:
-        if c.startswith(":") and c.endswith(":"):
-            aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
-        elif c.endswith(":"):
-            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
-        else:
-            aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
-    return aligns
-
-
-def _split_md_row(line: str) -> list[str]:
-    # Split on unescaped pipe '|'
-    raw = line.strip()
-    if raw.startswith("|"):
-        raw = raw[1:]
-    if raw.endswith("|"):
-        raw = raw[:-1]
-    parts = re.split(r"(?<!\\)\|", raw)
-    return [p.strip().replace(r"\|", "|") for p in parts]
-
-
 def _omml_r(text: str, upright: bool = False, sz_half: int = 26) -> str:
     """Build an OMML <m:r> math run using Cambria Math."""
     sty = "<m:rPr><m:sty m:val=\"p\"/></m:rPr>" if upright else ""
@@ -1456,40 +1169,6 @@ def _omml_r(text: str, upright: bool = False, sz_half: int = 26) -> str:
         f"<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/>"
         f"<w:sz w:val=\"{sz_half}\"/><w:szCs w:val=\"{sz_half}\"/></w:rPr>"
         f"<m:t xml:space=\"preserve\">{_xml_escape(text)}</m:t></m:r>"
-    )
-
-
-def _omml_sub(base: str, sub: str) -> str:
-    return f"<m:sSub><m:e>{base}</m:e><m:sub>{sub}</m:sub></m:sSub>"
-
-
-def _omml_sup(base: str, sup: str) -> str:
-    return f"<m:sSup><m:e>{base}</m:e><m:sup>{sup}</m:sup></m:sSup>"
-
-
-def _omml_subsup(base: str, sub: str, sup: str) -> str:
-    return f"<m:sSubSup><m:e>{base}</m:e><m:sub>{sub}</m:sub><m:sup>{sup}</m:sup></m:sSubSup>"
-
-
-def _omml_frac(num: str, den: str) -> str:
-    return f"<m:f><m:num>{num}</m:num><m:den>{den}</m:den></m:f>"
-
-
-def _omml_nary(sub: str, sup: str, body: str, op: str = "\u2211") -> str:
-    return (
-        f"<m:nary><m:naryPr><m:chr m:val=\"{op}\"/><m:limLoc m:val=\"undOvr\"/></m:naryPr>"
-        f"<m:sub>{sub}</m:sub><m:sup>{sup}</m:sup><m:e>{body}</m:e></m:nary>"
-    )
-
-
-def _omml_acc(base: str, chr_val: str = "\u0302") -> str:
-    return f"<m:acc><m:accPr><m:chr m:val=\"{chr_val}\"/></m:accPr><m:e>{base}</m:e></m:acc>"
-
-
-def _omml_delim(body: str, beg: str = "(", end: str = ")") -> str:
-    return (
-        f"<m:d><m:dPr><m:begChr m:val=\"{_xml_escape(beg)}\"/>"
-        f"<m:endChr m:val=\"{_xml_escape(end)}\"/></m:dPr><m:e>{body}</m:e></m:d>"
     )
 
 
@@ -1950,16 +1629,16 @@ def build_cover_page(doc: Document) -> None:
         size=12.0, italic=True, color=SUBTITLE_RGB, sb=0, sa=22, ls=1.18,
     )
 
-    # MHMM-style 4-column student table (ONLY place with MSSV and Class 23T_DT3)
-    tbl = doc.add_table(rows=3, cols=4)
+    # MHMM-style 3-column student table (ONLY place with MSSV and Class 23T_DT3)
+    tbl = doc.add_table(rows=3, cols=3)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     _set_table_borders(tbl, color_hex="000000", sz="6")
-    col_widths = [4.0, 2.5, 2.0, 6.0]  # 14.5 cm centered cleanly inside cover printable width (16.0 cm)
+    col_widths = [6.5, 4.0, 3.0]  # 13.5 cm centered cleanly inside cover printable width (16.0 cm)
     _set_table_fixed_width(tbl, col_widths)
     cover_rows = [
-        ["Họ tên sinh viên", "Mã sinh viên", "Lớp", "Phân hệ phụ trách"],
-        ["Ngô Văn Công", "102230284", "23T_DT3", "Blue Team (WAF Gateway, ML, SOC Dashboard)"],
-        ["Nguyễn Công Minh", "102230306", "23T_DT3", "Red Team (OpenAPI Recon, Dueling-DQN, Arena)"],
+        ["Họ tên sinh viên", "Mã sinh viên", "Lớp"],
+        ["Ngô Văn Công", "102230284", "23T_DT3"],
+        ["Nguyễn Công Minh", "102230306", "23T_DT3"],
     ]
     for r_i, r_vals in enumerate(cover_rows):
         _set_row_header_and_nosplit(tbl.rows[r_i], is_header=False)
@@ -2173,7 +1852,7 @@ def build_front_matter(doc: Document, m: dict[str, Any]) -> None:
         ["5", f"Xây dựng SOC Command Center & Server-Side BFF Proxy (Next.js 14, 100% số liệu thật, Kill Chain, {feat_dim}-D XAI, Docker Hardening & CI)", "Ngô Văn Công (Blue Team)"],
         ["6", "Xây dựng module trinh sát OpenAPI (recon.py có cycle guard) và môi trường Đồ thị Tấn công MDP (74-D state / 36 actions)", "Nguyễn Công Minh (Red Team)"],
         ["7", "Phát triển bộ biến dị bảo toàn ngữ nghĩa (evasion.py) & huấn luyện PyTorch Dueling Double-DQN 4 giai đoạn (800 episodes, SHA-256)", "Nguyễn Công Minh (Red Team)"],
-        ["8", "Phát triển Đấu Trường AI trực quan (/arena SSE Cockpit) & điều phối chiến dịch đối kháng 3x3 In-Process / Live HTTP", "Nguyễn Công Minh (Red Team)"],
+        ["8", "Phát triển Red Team Console độc lập (:8080 SSE) & Proxy (:8081) cùng chiến dịch đối kháng 3x3 In-Process / Live HTTP", "Nguyễn Công Minh (Red Team)"],
         ["9", "Thực nghiệm kiểm định độc lập (Ablation, CSIC Two-Tier, Strange Suite, Blind Held-Out Vault, C=50 Profiling) & hoàn thiện báo cáo", "Ngô Văn Công (Blue Team)\nNguyễn Công Minh (Red Team)"],
     ]
     add_styled_table(
@@ -2240,7 +1919,7 @@ def build_mo_dau(doc: Document, m: dict[str, Any]) -> None:
         f"Mô hình hóa bài toán thâm nhập Web API thành Đồ thị Tấn công MDP (`AttackGraph`) với không gian trạng thái **`{dqn['state_dim']}-D`** và **`{dqn['action_dim']}` hành động rời rạc** có mặt nạ hành động hợp lệ (Action Masking).",
         "Phát triển động cơ biến dị bảo toàn ngữ nghĩa (`evasion.py`) bao phủ 4 họ OWASP (`SQLi`, `XSS`, `Path Traversal`, `CMD Injection`) cùng kỹ thuật nested traversal, scientific-float, wildcard-globbing và JSON duplicate-key tamper.",
         f"Huấn luyện tác tử **PyTorch Dueling Double-DQN** qua giáo trình đa giai đoạn **`{dqn['episodes_trained']} episodes`** (gồm RAM và Live-HTTP `:8056/:8055`), nạp an toàn bằng `weights_only=True` + SHA-256 Fail-Closed.",
-        "Tích hợp **Đấu Trường AI (`/arena`)** phát trực tiếp luồng SSE thời gian thực Red vs Blue trên SOC Cockpit và kiểm chứng độ bền phòng thủ qua các bộ `Familiar`, `Strange Suite` và `Blind Held-Out Vault`.",
+        "Tách biệt hoàn toàn **Red Team Black-Box Pentest Console (`:8080` SSE & Proxy `:8081`)** khỏi Blue Team SOC và kiểm chứng độ bền phòng thủ qua các bộ `Familiar`, `Strange Suite` và `Blind Held-Out Vault`.",
     ]
     for idx, g in enumerate(red_goals, 1):
         pb = doc.add_paragraph(style="List Bullet")

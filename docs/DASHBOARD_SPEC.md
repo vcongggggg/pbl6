@@ -52,6 +52,6 @@ Tài liệu thiết kế kiến trúc, bảo mật BFF và các thành phần gi
    * `AttackDistributionChart`: Biểu đồ tỷ lệ phân bố động theo toàn bộ họ tấn công thực tế trong DB.
 4. **Live Security Events Table (`LiveEventsTable.tsx`) & Payload Evidence Drawer (`PayloadEvidenceDrawer.tsx`):**
    * Tìm kiếm theo IP / Request ID / Path; lọc `Severity` (`ALL`, `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`); lọc `Attack Type` đồng bộ chính xác với enum Gateway (`SQL_INJECTION`, `XSS`, `PATH_TRAVERSAL`, `COMMAND_INJECTION`, `BOLA_IDOR`, `SSRF`, `MASS_ASSIGNMENT`, `EXCESSIVE_DATA_EXPOSURE`, `NOSQL_INJECTION`, `ANOMALY_ZERO_DAY`, `SCHEMA_VIOLATION`, `RATE_LIMIT`).
-   * Drawer bên phải hiển thị đầy đủ Raw vs Canonical Input, `Rule Matches`, điểm đóng góp 3 tầng (Rule, XGBoost ML, Isolation Forest Anomaly), 26-D feature breakdown và thông tin `DLP`/`BOLA`.
+   * Drawer bên phải hiển thị đầy đủ Raw vs Canonical Input, `Rule Matches`, điểm đóng góp 3 tầng (Rule, XGBoost ML, Isolation Forest Anomaly), 27-D feature breakdown và thông tin `DLP`/`BOLA`.
 5. **Kill Chain Sessions View (`page.tsx`):**
    * Tương quan chuỗi tấn công theo từng phiên/IP (`client_ip`, `stage` filter debounced 300 ms), hiển thị tiến trình leo thang và điểm rủi ro tối đa an toàn trước giá trị null (`(s.max_risk_score ?? 0).toFixed(1)`).

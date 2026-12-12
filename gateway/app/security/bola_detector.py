@@ -95,7 +95,7 @@ class BOLADetector:
     def __init__(
         self,
         window_seconds: float = 60.0,
-        enumeration_threshold: int = 4,
+        enumeration_threshold: int = 10,
         max_keys: int = 10000,
     ) -> None:
         self.window_seconds = window_seconds
@@ -147,13 +147,15 @@ class BOLADetector:
         path: str,
         method: str = "GET",
         session_id: str | None = None,
+        target_slug: str = "default",
     ) -> BOLADetectionResult:
-        """Evaluates an incoming REST object access for BOLA/IDOR anomalies."""
+        """Evaluates an incoming REST object access for BOLA/IDOR anomalies scoped per target_slug."""
         extracted = extract_resource_object_id(path)
         if extracted is None:
             return BOLADetectionResult()
 
         resource_template, object_id = extracted
+        target_ns = (target_slug or "default").strip().lower() or "default"
 
         # 1. Immediate sentinel/negative object ID probe detection (e.g. /orders/0, /orders/-1)
         if _INT_SEGMENT_RE.match(object_id):
@@ -185,11 +187,11 @@ class BOLADetector:
             except ValueError:
                 pass
 
-        # 2. Sliding-window distinct object ID enumeration tracking (session + IP tier)
+        # 2. Sliding-window distinct object ID enumeration tracking (session + IP tier, scoped per target)
         ip_key = client_ip or "unknown"
-        actor = f"{ip_key}:{session_id or 'anon'}"
+        actor = f"{target_ns}::{ip_key}:{session_id or 'anon'}"
         bucket_key = (actor, resource_template)
-        ip_bucket_key = (ip_key, resource_template)
+        ip_bucket_key = (f"{target_ns}::{ip_key}", resource_template)
         now = time.monotonic()
         cutoff = now - self.window_seconds
 

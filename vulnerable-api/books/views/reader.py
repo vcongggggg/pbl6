@@ -168,7 +168,8 @@ def read_book(request, pk: int):
     reader_content_format = "text"
     pages = []
     if book.content_html:
-        pages = _split_reader_html_pages(book.content_html)
+        clean_html = _sanitize_reader_html(book.content_html)
+        pages = _split_reader_html_pages(clean_html)
         if pages:
             reader_content_format = "html"
     if not pages:
@@ -185,7 +186,7 @@ def read_book(request, pk: int):
         "books/reader.html",
         {
             "book": book,
-            "pages": json.dumps(pages, ensure_ascii=False),
+            "pages": pages,
             "total_pages": total_pages,
             "current_page": current_page,
             "progress": progress,
