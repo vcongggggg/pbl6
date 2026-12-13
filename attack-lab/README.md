@@ -135,7 +135,7 @@ print(f"Payload sau chuỗi biến dị: {chained}")
 | `--auth-login` | | `None` | Đường dẫn endpoint login (vd `/api/v1/vulnerable/auth/login/`); kèm `--auth-user`/`--auth-pass` để login trước campaign. |
 | `--auth-user` / `--auth-pass` | | `None` | Tài khoản / mật khẩu login trước campaign. |
 | `--auth-token` | | `None` | Token tĩnh (Bearer) dùng cho mọi request, không cần login. |
-| `--payload-variants` | | `1` | Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline). |
+| `--payload-variants` | | `3` | Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline). |
 | `--sqlmap` | | `False` | Quét sâu các case SQLi bằng sqlmapapi daemon (cần chạy `sqlmapapi -s` trước; daemon không chạy thì chỉ cảnh báo). |
 | `--sqlmap-url` / `--sqlmap-max-cases` / `--sqlmap-timeout` | | `http://127.0.0.1:8775` / `3` / `60` | URL daemon, số case SQLi tối đa, timeout mỗi scan (giây). |
 | `--sqlmap-user` / `--sqlmap-password` | | `None` / `None` | Username/password Basic auth của sqlmapapi daemon (sqlmap bản mới bắt buộc). |

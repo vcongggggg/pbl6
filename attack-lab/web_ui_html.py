@@ -193,7 +193,7 @@ CONSOLES_HTML = """<!doctype html>
     </div>
     <div>
       <label>Payload variants</label>
-      <input id="payload_variants" type="number" min="1" max="5" value="1" />
+      <input id="payload_variants" type="number" min="1" max="5" value="3" />
     </div>
   </section>
 
