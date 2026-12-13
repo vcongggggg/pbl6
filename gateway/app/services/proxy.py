@@ -32,10 +32,11 @@ SENSITIVE_GATEWAY_HEADERS = {
     "x-api-key",
 }
 
-# Gateway-managed headers a client must not spoof: the gateway sets its own
-# X-Request-ID on forward, so a client-sent one (any casing) is stripped here.
+# Gateway-managed headers a client must not spoof or advertise past httpx's codecs:
+# strip Accept-Encoding so httpx only negotiates gzip/deflate (no undecodable br/zstd breaking Response DLP).
 GATEWAY_MANAGED_HEADERS = {
     "x-request-id",
+    "accept-encoding",
 }
 
 # Response headers stripped before returning upstream responses to clients
@@ -94,6 +95,7 @@ class ProxyService:
         body_bytes: bytes,
         target_base_url: str | None = None,
         skip_ssrf_recheck: bool | None = None,
+        resolved_client_ip: str | None = None,
     ) -> tuple[Response, float, int]:
         """Forward an incoming HTTP request to the configured or resolved target API.
 
@@ -158,7 +160,7 @@ class ProxyService:
         # the lockout that fix #5 was meant to provide. The upstream only
         # trusts this header when the gateway IP is in its
         # TRUSTED_PROXY_IPS, so per-client rate-limit/lockout buckets work.
-        client_ip = request.client.host if request.client else None
+        client_ip = resolved_client_ip or (request.client.host if request.client else None)
         if client_ip:
             for _hdr_key in list(forward_headers):
                 if _hdr_key.lower() == "x-forwarded-for":

@@ -1,6 +1,6 @@
 # Liên kết Báo cáo & Slide PBL6 trên Cloud
 
-Cập nhật: `2026-12-06`
+Cập nhật: `2026-12-13`
 
 ## 1. Báo cáo (Google Docs)
 - **File nguồn local:** [PBL6_Bao_Cao.docx](file:///C:/Study/HocKy6/PBL6/docs/reports/PBL6_Bao_Cao.docx)

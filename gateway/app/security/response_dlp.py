@@ -72,13 +72,10 @@ class ResponseDLPGuard:
     def looks_like_json(body_bytes: bytes | None, content_type: str | None) -> bool:
         if not body_bytes:
             return False
-        ct_lower = (content_type or "").lower()
-        stripped = body_bytes.lstrip()
-        return (
-            "json" in ct_lower
-            or stripped.startswith((b"{", b"["))
-            or stripped.lstrip(b"\xef\xbb\xbf").lstrip().startswith((b"{", b"["))
-        )
+        if "json" in (content_type or "").lower():
+            return True
+        prefix = body_bytes[:256].lstrip(b" \t\r\n\xef\xbb\xbf")
+        return prefix.startswith((b"{", b"["))
 
     def inspect_and_redact(
         self,
@@ -89,6 +86,8 @@ class ResponseDLPGuard:
     ) -> DLPInspectionResult:
         if not body_bytes or not (200 <= status_code < 300):
             return DLPInspectionResult()
+        if not self.looks_like_json(body_bytes, content_type):
+            return DLPInspectionResult()
         if len(body_bytes) > self.MAX_INSPECT_BYTES:
             # Fix4 #19: fail-CLOSED on the size cap. A body too large to
             # inspect must not be reported clean — flag it uninspectable
@@ -98,9 +97,6 @@ class ResponseDLPGuard:
                 f"response body {len(body_bytes)} bytes exceeds "
                 f"{self.MAX_INSPECT_BYTES} byte inspect cap"
             )
-
-        if not self.looks_like_json(body_bytes, content_type):
-            return DLPInspectionResult()
 
         try:
             payload = json.loads(body_bytes.decode("utf-8", errors="replace"))

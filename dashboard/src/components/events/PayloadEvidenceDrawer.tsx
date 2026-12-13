@@ -80,12 +80,20 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
   const overrideNote =
     ruleRaw >= 85
       ? `Override applied: Rule >= 85 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
-      : mlRaw != null && Number(mlRaw) >= 90
-      ? `Override applied: ML >= 90 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
+      : mlRaw != null && Number(mlRaw) >= 93
+      ? `Override applied: ML >= 93 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
       : `Override/Penalty applied (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`;
 
   const evidence = event.evidence || primaryMatch?.evidence || primaryMatch?.raw_input || "N/A";
   const reason = details.reason || "Evaluated by Gateway Hybrid Risk & Decision Engine.";
+  const sanitizedBody =
+    typeof details.sanitized_body === "string" && details.sanitized_body.trim()
+      ? details.sanitized_body
+      : null;
+  const bodyTruncated = Boolean(details.body_truncated);
+  const redactedFields: string[] = Array.isArray(details.redacted_fields)
+    ? details.redacted_fields.map(String)
+    : [];
 
   const featureVector: number[] | null = Array.isArray(mlInf?.feature_vector) ? mlInf.feature_vector : null;
   const featureNames: string[] | null = Array.isArray(mlInf?.feature_names) ? mlInf.feature_names : null;
@@ -108,6 +116,8 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
       attack_type: event.attack_type,
       severity: event.severity,
       action: event.action,
+      request_method: event.request_method ?? null,
+      request_url: event.request_url ?? null,
       reason,
       risk_score: finalScore,
       breakdown: breakdown || {
@@ -121,6 +131,9 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
       ml_inference: mlInf ? { ...mlInf, feature_vector: undefined } : null,
       anomaly_inference: anomInf,
       evidence,
+      sanitized_body: sanitizedBody,
+      body_truncated: bodyTruncated,
+      redacted_fields: redactedFields,
     },
     null,
     2
@@ -141,7 +154,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
             <div>
               <h3 className="text-sm font-bold text-white font-mono">WAF Event Inspector</h3>
               <p className="text-[11px] text-slate-400 font-mono">
-                {event.timestamp ? new Date(event.timestamp).toLocaleString() : ""} •{" "}
+                {event.timestamp ? new Date(event.timestamp).toLocaleString("en-GB", { hour12: false }) : ""} •{" "}
                 <span className="text-cyan-400">#{event.request_id.slice(0, 10)}</span>
               </p>
             </div>
@@ -216,12 +229,83 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                     {event.location} • {event.rule_id}
                   </span>
                 </div>
+                {event.request_url && (
+                  <div className="pt-1.5 space-y-1 border-t border-slate-800/70">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>Request URL:</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copy(
+                            `${event.request_method ? `${event.request_method} ` : ""}${event.request_url}`,
+                            "request_url"
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        {copiedKey === "request_url" ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        Copy
+                      </button>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800/80 rounded p-2 text-[11px] text-emerald-300 break-all">
+                      {event.request_method && (
+                        <span className="text-slate-400 mr-1.5">{event.request_method}</span>
+                      )}
+                      {event.request_url}
+                    </div>
+                  </div>
+                )}
+                {sanitizedBody && (
+                  <div className="pt-1.5 space-y-1.5 border-t border-slate-800/70">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>Sanitized Request Body:</span>
+                        {bodyTruncated && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 text-[10px]">
+                            truncated
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copy(sanitizedBody, "sanitized_body")}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        {copiedKey === "sanitized_body" ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        Copy
+                      </button>
+                    </div>
+                    {redactedFields.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {redactedFields.map((field) => (
+                          <span
+                            key={field}
+                            className="px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/50 text-[10px]"
+                          >
+                            {field} ▸ REDACTED
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <pre className="bg-slate-950/70 border border-slate-800/80 rounded p-2 text-[11px] text-slate-200 max-h-36 overflow-y-auto break-all whitespace-pre-wrap">
+                      {sanitizedBody}
+                    </pre>
+                  </div>
+                )}
               </div>
 
               <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-400">
                   <span className="font-bold text-slate-200 uppercase">3-Layer Risk Breakdown</span>
-                  <span>Override: Rule ≥ 85 | ML ≥ 90 | Risk ≥ 80</span>
+                  <span>Override: Rule ≥ 85 | ML ≥ 93 | Risk ≥ 80</span>
                 </div>
 
                 {[
@@ -231,7 +315,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                     raw: ruleRaw,
                     contrib: ruleContrib,
                     bar: "bg-blue-500",
-                    sub: event.rule_id !== "UNKNOWN" ? event.rule_id : "No signature match",
+                    sub: primaryMatch?.rule_id ? String(primaryMatch.rule_id) : "No signature match",
                   },
                   {
                     label: "Layer 2: XGBoost ML",

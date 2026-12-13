@@ -42,6 +42,24 @@ export function deriveSlugFromUrl(rawUrl: string): string {
   }
 }
 
+export function buildTargetWafUrl(
+  item: Pick<UpstreamTargetItem, "match_host" | "proxy_path">,
+  loc?: { protocol: string; hostname: string } | null
+): string {
+  const rawMatchHost = item.match_host?.trim();
+  if (rawMatchHost) {
+    const host = rawMatchHost.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (host) {
+      const isLocalOrPort =
+        /:(?!443$)\d+$/.test(host) ||
+        /^(localhost|127(?:\.\d+){3}|\[?::1\]?|(?:\d{1,3}\.){3}\d{1,3})$/i.test(host) ||
+        /\.(local|lan|internal|localhost)$/i.test(host);
+      return `${isLocalOrPort ? "http:" : "https:"}//${host}/`;
+    }
+  }
+  return loc ? `${loc.protocol}//${loc.hostname}:8000${item.proxy_path}` : item.proxy_path;
+}
+
 export function handleTargetsModalKeyDown(
   e: { key: string; shiftKey?: boolean; preventDefault: () => void },
   container: { querySelectorAll: (selector: string) => Iterable<HTMLElement> } | null,
@@ -168,10 +186,10 @@ export const TargetsModal: React.FC<TargetsModalProps> = ({
   };
 
   const handleCopyGatewayPath = async (item: UpstreamTargetItem) => {
-    const gatewayHint =
-      typeof window !== "undefined"
-        ? `${window.location.protocol}//${window.location.hostname}:8000${item.proxy_path}`
-        : item.proxy_path;
+    const gatewayHint = buildTargetWafUrl(
+      item,
+      typeof window !== "undefined" ? window.location : null
+    );
     const ok = await copyTextSafely(gatewayHint);
     if (ok) {
       setCopiedSlug(item.slug);
@@ -397,7 +415,11 @@ export const TargetsModal: React.FC<TargetsModalProps> = ({
                     type="button"
                     onClick={() => handleCopyGatewayPath(item)}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] cursor-pointer"
-                    title="Copy WAF-protected Gateway URL for Red Team / clients"
+                    title={
+                      item.match_host
+                        ? `Copy WAF URL: ${buildTargetWafUrl(item)}`
+                        : "Copy WAF-protected Gateway URL for Red Team / clients"
+                    }
                   >
                     {copiedSlug === item.slug ? (
                       <Check className="w-3 h-3 text-emerald-400" />

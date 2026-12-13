@@ -15,6 +15,7 @@ from app.security.models import (
 )
 from app.security.normalizer import InputNormalizer
 from app.security.rules import BaseRule, get_all_rules
+from app.security.rules.ssrf import ssrf_request_dns_budget
 from app.security.scoring import RuleScorer
 
 logger = logging.getLogger("waf.gateway.security.engine")
@@ -238,101 +239,102 @@ class RuleEngine:
                     seen_keys.add(dedup_key)
                     matches.append(match)
 
-        # 1. Inspect URI Path
-        if path:
-            self._inspect_text(
-                text=path,
-                location=InspectionLocation.PATH,
-                location_key="path",
-                on_match=add_match,
-                scan_cache=scan_cache,
-            )
-
-        # 2. Inspect Query Parameters
-        if query_params:
-            if isinstance(query_params, str):
+        with ssrf_request_dns_budget():
+            # 1. Inspect URI Path
+            if path:
                 self._inspect_text(
-                    text=query_params,
-                    location=InspectionLocation.QUERY,
-                    location_key="raw_query",
+                    text=path,
+                    location=InspectionLocation.PATH,
+                    location_key="path",
                     on_match=add_match,
                     scan_cache=scan_cache,
                 )
-                try:
-                    parsed = parse_qs(query_params, keep_blank_values=True)
-                    for qk, qvals in parsed.items():
+
+            # 2. Inspect Query Parameters
+            if query_params:
+                if isinstance(query_params, str):
+                    self._inspect_text(
+                        text=query_params,
+                        location=InspectionLocation.QUERY,
+                        location_key="raw_query",
+                        on_match=add_match,
+                        scan_cache=scan_cache,
+                    )
+                    try:
+                        parsed = parse_qs(query_params, keep_blank_values=True)
+                        for qk, qvals in parsed.items():
+                            self._inspect_text(
+                                text=qk,
+                                location=InspectionLocation.QUERY,
+                                location_key=f"key:{qk}",
+                                on_match=add_match,
+                                scan_cache=scan_cache,
+                            )
+                            for qv in qvals:
+                                self._inspect_text(
+                                    text=qv,
+                                    location=InspectionLocation.QUERY,
+                                    location_key=qk,
+                                    on_match=add_match,
+                                    scan_cache=scan_cache,
+                                )
+                    except ValueError:
+                        # Exceeded max_num_fields or malformed query encoding; raw_query was already inspected
+                        pass
+                elif isinstance(query_params, dict):
+                    for qk, qv in query_params.items():
                         self._inspect_text(
-                            text=qk,
+                            text=str(qk),
                             location=InspectionLocation.QUERY,
                             location_key=f"key:{qk}",
                             on_match=add_match,
                             scan_cache=scan_cache,
                         )
-                        for qv in qvals:
-                            self._inspect_text(
-                                text=qv,
-                                location=InspectionLocation.QUERY,
-                                location_key=qk,
-                                on_match=add_match,
-                                scan_cache=scan_cache,
-                            )
-                except ValueError:
-                    # Exceeded max_num_fields or malformed query encoding; raw_query was already inspected
-                    pass
-            elif isinstance(query_params, dict):
-                for qk, qv in query_params.items():
-                    self._inspect_text(
-                        text=str(qk),
-                        location=InspectionLocation.QUERY,
-                        location_key=f"key:{qk}",
-                        on_match=add_match,
-                        scan_cache=scan_cache,
-                    )
-                    self._inspect_text(
-                        text=str(qv),
-                        location=InspectionLocation.QUERY,
-                        location_key=str(qk),
-                        on_match=add_match,
-                        scan_cache=scan_cache,
-                    )
+                        self._inspect_text(
+                            text=str(qv),
+                            location=InspectionLocation.QUERY,
+                            location_key=str(qk),
+                            on_match=add_match,
+                            scan_cache=scan_cache,
+                        )
 
-        # 3. Inspect Safe Headers
-        if headers:
-            for hk, hv in headers.items():
-                lower_hk = hk.lower()
-                if lower_hk in INSPECTABLE_HEADERS or lower_hk.startswith("x-custom"):
-                    self._inspect_text(
-                        text=str(hv),
-                        location=InspectionLocation.HEADER,
-                        location_key=hk,
-                        on_match=add_match,
-                        scan_cache=scan_cache,
-                    )
-
-        # 4. Inspect Request Body
-        if body_bytes:
-            content_type = None
+            # 3. Inspect Safe Headers
             if headers:
                 for hk, hv in headers.items():
-                    if hk.lower() == "content-type":
-                        content_type = str(hv)
-                        break
-            self._inspect_body(
-                body_bytes=body_bytes,
-                on_match=add_match,
-                scan_cache=scan_cache,
-                content_type=content_type,
-            )
+                    lower_hk = hk.lower()
+                    if lower_hk in INSPECTABLE_HEADERS or lower_hk.startswith("x-custom"):
+                        self._inspect_text(
+                            text=str(hv),
+                            location=InspectionLocation.HEADER,
+                            location_key=hk,
+                            on_match=add_match,
+                            scan_cache=scan_cache,
+                        )
 
-        # 5. Inspect Decapsulated Multi-Protocol Canonical Payload (LOGIC-PBL6-002)
-        if canonical_payload:
-            self._inspect_text(
-                text=canonical_payload,
-                location=InspectionLocation.BODY,
-                location_key="protocol_payload",
-                on_match=add_match,
-                scan_cache=scan_cache,
-            )
+            # 4. Inspect Request Body
+            if body_bytes:
+                content_type = None
+                if headers:
+                    for hk, hv in headers.items():
+                        if hk.lower() == "content-type":
+                            content_type = str(hv)
+                            break
+                self._inspect_body(
+                    body_bytes=body_bytes,
+                    on_match=add_match,
+                    scan_cache=scan_cache,
+                    content_type=content_type,
+                )
+
+            # 5. Inspect Decapsulated Multi-Protocol Canonical Payload (LOGIC-PBL6-002)
+            if canonical_payload:
+                self._inspect_text(
+                    text=canonical_payload,
+                    location=InspectionLocation.BODY,
+                    location_key="protocol_payload",
+                    on_match=add_match,
+                    scan_cache=scan_cache,
+                )
 
         duration_ms = (time.perf_counter() - start_time) * 1000.0
         is_attack = len(matches) > 0
@@ -420,13 +422,13 @@ class RuleEngine:
         text = body_bytes.decode("utf-8", errors="replace")
 
         # Attempt full JSON traversal with depth and node caps (object_pairs_hook preserves duplicate keys)
-        stripped_text = text.lstrip()
-        is_json_candidate = stripped_text.startswith(("{", "["))
+        json_text = text.lstrip("\ufeff \t\r\n")
+        is_json_candidate = json_text.startswith(("{", "["))
         parsed_data: Any = None
         json_parsed = False
         if is_json_candidate:
             try:
-                parsed_data = json.loads(text, object_pairs_hook=list)
+                parsed_data = json.loads(json_text, object_pairs_hook=list)
                 json_parsed = True
             except (json.JSONDecodeError, ValueError, RecursionError):
                 # Invalid JSON or C/Python parser depth overflow; fall through to raw body inspection

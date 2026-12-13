@@ -310,6 +310,26 @@ def get_dashboard_events(
         .all()
     )
 
+    req_ids = list({ev.request_id for ev in events if ev.request_id})
+    req_meta_by_id: dict[str, tuple[str | None, str | None]] = {}
+    if req_ids:
+        req_rows = (
+            db.query(
+                RequestLog.request_id,
+                RequestLog.method,
+                RequestLog.path,
+                RequestLog.query_params,
+                RequestLog.url,
+            )
+            .filter(RequestLog.request_id.in_(req_ids))
+            .all()
+        )
+        for r_id, r_method, r_path, r_query, r_url in req_rows:
+            base = (r_path or r_url or "").strip()
+            q_str = (r_query or "").strip()
+            display_url = f"{base}?{q_str}" if (base and q_str and "?" not in base) else (base or None)
+            req_meta_by_id.setdefault(str(r_id), (r_method, display_url))
+
     items = []
     for ev in events:
         details_obj = {}
@@ -319,20 +339,33 @@ def get_dashboard_events(
             except Exception:
                 details_obj = {"raw": ev.details}
 
-        # Extract primary rule match info if available
-        rule_id = "UNKNOWN"
-        location = "PAYLOAD"
+        # Extract primary rule match info or map a meaningful non-rule guard identifier
+        _FALLBACK_RULE_META = {
+            "EXCESSIVE_DATA_EXPOSURE": ("DLP-RESP", "response"),
+            "BOLA_IDOR": ("BOLA-GUARD", "path"),
+            "RATE_LIMIT_EXCEEDED": ("RATE-LIMIT", "rate_limit"),
+            "SCHEMA_VIOLATION": ("SCHEMA-GUARD", "schema"),
+            "ANOMALY_ZERO_DAY": ("ML-IF", "request"),
+            "SUSPICIOUS_ANOMALY": ("ML-IF", "request"),
+            "ML_PREDICTED_ATTACK": ("ML-XGB", "request"),
+        }
+        default_rule_id, default_location = _FALLBACK_RULE_META.get(
+            ev.attack_type, ("WAF-POLICY", "request")
+        )
+        rule_id = default_rule_id
+        location = default_location
         rule_name = ev.attack_type
         evidence_snippet = ""
 
         rule_matches = details_obj.get("rule_matches") or details_obj.get("matches") or []
         if rule_matches and isinstance(rule_matches, list):
             first_match = rule_matches[0]
-            rule_id = first_match.get("rule_id", "UNKNOWN")
-            location = first_match.get("location", "PAYLOAD")
+            rule_id = first_match.get("rule_id") or default_rule_id
+            location = first_match.get("location") or default_location
             rule_name = first_match.get("name") or first_match.get("description", ev.attack_type)
             evidence_snippet = first_match.get("evidence") or first_match.get("raw_input", "")
 
+        req_method, req_url = req_meta_by_id.get(ev.request_id, (None, None))
         items.append({
             "event_id": ev.event_id,
             "request_id": ev.request_id,
@@ -349,6 +382,8 @@ def get_dashboard_events(
             "rule_name": rule_name,
             "location": location,
             "evidence": evidence_snippet,
+            "request_method": req_method,
+            "request_url": req_url,
             "target_slug": ev.target_slug or "default",
             "details": details_obj,
         })
@@ -406,24 +441,36 @@ def get_dashboard_timeline(
     )
     sec_dict = {str(r.minute): int(r.cnt) for r in sec_rows}
 
-    # If no data in the time window, return an empty list
+    # If no data in the time window, return an empty list; otherwise zero-fill 1-minute buckets continuously.
     all_keys = sorted(set(list(req_dict.keys()) + list(sec_dict.keys())))
     if not all_keys:
         return []
 
+    first_dt = datetime.datetime.strptime(all_keys[0], "%Y-%m-%d %H:%M")
+    last_dt = datetime.datetime.strptime(all_keys[-1], "%Y-%m-%d %H:%M")
+    now_min = now.replace(second=0, microsecond=0)
+    cutoff_min = cutoff.replace(second=0, microsecond=0)
+    start_dt = max(
+        cutoff_min,
+        min(first_dt, now_min - datetime.timedelta(minutes=min(minutes - 1, 14))),
+    )
+    end_dt = max(now_min, last_dt)
+
     timeline = []
-    for k in all_keys:
+    cur_dt = start_dt
+    while cur_dt <= end_dt:
+        k = cur_dt.strftime("%Y-%m-%d %H:%M")
         total = req_dict.get(k, 0)
         attacks = sec_dict.get(k, 0)
         benign = max(0, total - attacks)
-        time_part = k.split(" ")[1] if " " in k else k
         timeline.append({
-            "time": time_part,
+            "time": cur_dt.strftime("%H:%M"),
             "bucket": k,
             "total_traffic": total,
             "benign_traffic": benign,
             "attacks": attacks,
         })
+        cur_dt += datetime.timedelta(minutes=1)
 
     return timeline
 

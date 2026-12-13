@@ -372,6 +372,19 @@ def test_filter_request_headers_strips_x_request_id_any_case():
     assert filtered["X-Custom-Client-Header"] == "keep"
 
 
+def test_filter_request_headers_strips_accept_encoding():
+    """Strip client Accept-Encoding so httpx only negotiates codecs it can decode (gzip/deflate)."""
+    filtered = filter_request_headers(
+        {
+            "Accept-Encoding": "gzip, deflate, br, zstd",
+            "accept-encoding": "br",
+            "Accept": "application/json",
+        }
+    )
+    assert not any(k.lower() == "accept-encoding" for k in filtered)
+    assert filtered["Accept"] == "application/json"
+
+
 @respx.mock
 def test_forward_sends_single_gateway_request_id(client: TestClient):
     """Client-sent x-request-id (either casing) must not be forwarded alongside the gateway's."""

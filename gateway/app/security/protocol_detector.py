@@ -153,7 +153,9 @@ class ApiProtocolDetector:
         # Inspect JSON body for GraphQL signatures
         if "application/json" in content_type and body_bytes:
             try:
-                raw_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                raw_json = json.loads(
+                    body_bytes.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n")
+                )
                 if isinstance(raw_json, dict):
                     # GraphQL requests contain 'query' or 'mutation' (as GraphQL string)
                     query_val = raw_json.get("query") or raw_json.get("mutation")
@@ -269,7 +271,7 @@ class UniversalPayloadExtractor:
 
         if body_bytes:
             try:
-                body_decoded = body_bytes.decode("utf-8", errors="replace").strip()
+                body_decoded = body_bytes.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").rstrip()
                 if (body_decoded.startswith("{") and body_decoded.endswith("}")) or (
                     body_decoded.startswith("[") and body_decoded.endswith("]")
                 ):

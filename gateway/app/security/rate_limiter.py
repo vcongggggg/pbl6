@@ -44,6 +44,27 @@ _STATIC_ASSET_NAMES = {
     "/manifest.json",
     "/service-worker.js",
 }
+_STATIC_ASSET_EXTENSIONS = (
+    ".css",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".map",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico",
+    ".avif",
+)
+_STATIC_BUNDLE_PREFIXES = ("/_next/static/", "/_nuxt/", "/static/", "/media/")
 
 
 class SlidingWindowRateLimiter:
@@ -88,19 +109,26 @@ class SlidingWindowRateLimiter:
         self._lock = threading.Lock()
 
     def resolve_scope(self, path: str) -> str:
-        """Determines rate limit scope based on exact path segments (avoids substring FPs)."""
-        clean_lower = path.lower().strip()
-        segments = {seg for seg in clean_lower.strip("/").split("/") if seg}
+        """Determines rate limit scope based on static prefixes, path segments, and asset extensions."""
+        path_only = path.lower().strip().split("?", 1)[0]
+        segments = {seg for seg in path_only.strip("/").split("/") if seg}
+        if (
+            path_only.startswith(_STATIC_BUNDLE_PREFIXES)
+            or path_only in ("/static", "/media")
+            or path_only in _STATIC_ASSET_NAMES
+        ):
+            # Keep files quota when an upload/download route sits under /static/files/.
+            if segments & {"files", "download", "upload"}:
+                return "files"
+            return "static"
         if segments & {"auth", "login", "token", "register", "oauth"}:
             return "auth"
         if segments & {"admin", "ping"}:
             return "admin"
         if segments & {"files", "download", "upload"}:
             return "files"
-        if (
-            clean_lower.startswith(("/static/", "/media/"))
-            or clean_lower in ("/static", "/media")
-            or clean_lower in _STATIC_ASSET_NAMES
+        if path_only.startswith("/assets/") or (
+            "api" not in segments and path_only.endswith(_STATIC_ASSET_EXTENSIONS)
         ):
             return "static"
         return "global"
@@ -147,7 +175,12 @@ class SlidingWindowRateLimiter:
 
         target_ns = (target_slug or "default").strip().lower() or "default"
         scope = self.resolve_scope(path)
-        base_limit = custom_limit if custom_limit is not None else self.sensitive_limits.get(scope, self.default_limit)
+        if custom_limit is not None:
+            base_limit = custom_limit
+        elif scope == "static":
+            base_limit = self.sensitive_limits.get("static", max(120, self.default_limit * 3))
+        else:
+            base_limit = self.sensitive_limits.get(scope, self.default_limit)
 
         if risk_penalty:
             effective_limit = max(1, base_limit // 2)

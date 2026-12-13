@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     # Target Web API (In-house Bookie / Vulnerable API)
     target_api_url: str = "http://vulnerable-api:5000"
     allowed_internal_target_hosts: Annotated[list[str], NoDecode] = []
+    # Reverse-proxy peers (e.g. Docker host NAT gateway for cloudflared) allowed to supply CF-Connecting-IP / X-Forwarded-For.
+    trusted_proxy_ips: Annotated[list[str], NoDecode] = []
 
     # Proxy Timeouts (in seconds)
     proxy_timeout_connect: float = 5.0
@@ -87,7 +89,7 @@ class Settings(BaseSettings):
     @classmethod
     def parse_cors_origins(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            for field_name in ("cors_origins", "allowed_internal_target_hosts"):
+            for field_name in ("cors_origins", "allowed_internal_target_hosts", "trusted_proxy_ips"):
                 val = data.get(field_name)
                 if isinstance(val, str):
                     stripped = val.strip()

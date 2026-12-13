@@ -17,8 +17,29 @@ interface ThreatTimelineChartProps {
   data: TimelinePoint[];
 }
 
+export function formatTimelineBucketLocal(
+  point: Pick<TimelinePoint, "time" | "bucket">
+): string {
+  const bucket = point.bucket?.trim();
+  if (bucket && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(bucket)) {
+    const parsed = new Date(`${bucket.replace(" ", "T")}Z`);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toLocaleTimeString("en-GB", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+    }
+  }
+  return point.time;
+}
+
 export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data }) => {
   const hasData = data && data.length > 0;
+  const chartData = (data || []).map((point) => ({
+    ...point,
+    time: formatTimelineBucketLocal(point),
+  }));
 
   return (
     <div className="w-full h-full flex flex-col min-h-0 overflow-hidden">
@@ -42,7 +63,7 @@ export const ThreatTimelineChart: React.FC<ThreatTimelineChartProps> = ({ data }
       <div className="flex-1 w-full min-h-0">
         {hasData ? (
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={data} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+            <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
               <defs>
                 <linearGradient id="colorBenign" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#06b6d4" stopOpacity={0.4} />

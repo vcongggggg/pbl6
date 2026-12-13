@@ -36,6 +36,8 @@ export interface SecurityEventItem {
   rule_name: string;
   location: string;
   evidence: string;
+  request_method?: string | null;
+  request_url?: string | null;
   target_slug?: string;
   session_id?: string | null;
   kill_chain_stage?: string | null;
@@ -51,6 +53,7 @@ export interface EventsResponse {
 
 export interface TimelinePoint {
   time: string;
+  bucket?: string;
   total_traffic: number;
   benign_traffic: number;
   attacks: number;

@@ -11,6 +11,9 @@ import socket
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Pattern
 from urllib.parse import urlparse
 
@@ -19,9 +22,21 @@ from app.security.rules.base import BaseRule, RegexRule, clean_evidence
 
 _DNS_CACHE_MAX_ENTRIES = 2048
 _DNS_CACHE_TTL_SEC = 60.0
+_DNS_NEGATIVE_TTL_SEC = 15.0
 _MAX_LIVE_DNS_LOOKUPS = 3
 _DNS_CACHE: OrderedDict[tuple[str, int], tuple[bool, float]] = OrderedDict()
 _DNS_CACHE_LOCK = threading.Lock()
+_REQUEST_DNS_BUDGET: ContextVar[list[int] | None] = ContextVar("ssrf_request_dns_budget", default=None)
+
+
+@contextmanager
+def ssrf_request_dns_budget() -> Iterator[None]:
+    """Share one per-request live DNS lookup budget across all inspected fields."""
+    token = _REQUEST_DNS_BUDGET.set([0])
+    try:
+        yield
+    finally:
+        _REQUEST_DNS_BUDGET.reset(token)
 
 
 class ParameterScopedRegexRule(RegexRule):
@@ -139,7 +154,9 @@ class NormalizedHostIPRule(BaseRule):
         if "//" not in input_text:
             return None
         seen_hosts: set[str] = set()
-        live_lookups_used = [0]
+        live_lookups_used = _REQUEST_DNS_BUDGET.get()
+        if live_lookups_used is None:
+            live_lookups_used = [0]
         for m in _URL_RE.finditer(input_text):
             url = m.group(0)
             try:
@@ -220,6 +237,11 @@ class NormalizedHostIPRule(BaseRule):
         try:
             addrinfos = socket.getaddrinfo(host, None)
         except OSError:
+            with _DNS_CACHE_LOCK:
+                if len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES and cache_key not in _DNS_CACHE:
+                    _DNS_CACHE.popitem(last=False)
+                _DNS_CACHE[cache_key] = (False, time.monotonic() + _DNS_NEGATIVE_TTL_SEC)
+                _DNS_CACHE.move_to_end(cache_key)
             return None
 
         is_blocked = False

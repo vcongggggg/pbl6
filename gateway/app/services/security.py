@@ -2,8 +2,10 @@ import datetime
 import hashlib
 import json
 import logging
+import re
 import uuid
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
 from sqlalchemy.orm import Session
 
@@ -11,6 +13,149 @@ from app.db.models import SecurityEvent
 from app.security.models import DetectionResult
 
 logger = logging.getLogger("waf.gateway.security_service")
+
+_BINARY_BODY_CT_PREFIXES = (
+    "image/",
+    "audio/",
+    "video/",
+    "application/octet-stream",
+    "application/pdf",
+    "multipart/form-data",
+)
+_SENSITIVE_EXACT_KEYS = {"pwd", "otp", "cvv", "ssn"}
+_SENSITIVE_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "session",
+    "credit_card",
+    "private_key",
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+_PLAIN_KV_RE = re.compile(
+    r'((?<![A-Za-z0-9_.-])(?:"|\')?[A-Za-z0-9_.-]{1,64}(?:"|\')?\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^&\s,;}\]]+)'
+)
+
+
+def _is_sensitive_field(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in _SENSITIVE_EXACT_KEYS or any(sub in low for sub in _SENSITIVE_SUBSTRINGS)
+
+
+def _scrub_sensitive_text(text: str) -> str:
+    if "PRIVATE KEY-----" in text and "-----END " in text:
+        text = _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _JWT_RE.sub("[REDACTED_JWT]", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", text)
+    return _CARD_RE.sub("[REDACTED_CARD]", text)
+
+
+def _redact_json_node(
+    node: Any,
+    path: str,
+    redacted_fields: list[str],
+    seen: set[str],
+    depth: int = 0,
+) -> Any:
+    if depth >= 16:
+        return "[DEPTH_CAPPED]"
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            key_str = str(k)
+            field_path = f"{path}.{key_str}" if path else key_str
+            if _is_sensitive_field(key_str):
+                if field_path not in seen and len(redacted_fields) < 16:
+                    seen.add(field_path)
+                    redacted_fields.append(field_path)
+                out[key_str] = "[REDACTED]"
+            else:
+                out[key_str] = _redact_json_node(v, field_path, redacted_fields, seen, depth + 1)
+        return out
+    if isinstance(node, list):
+        return [_redact_json_node(v, f"{path}[]", redacted_fields, seen, depth + 1) for v in node]
+    if isinstance(node, str):
+        return _scrub_sensitive_text(node)
+    return node
+
+
+def sanitize_request_body_snippet(
+    body_bytes: bytes | None,
+    content_type: str | None = None,
+    max_bytes: int = 1024,
+) -> dict[str, Any] | None:
+    """Redact credentials/tokens and truncate flagged request bodies before DB persistence."""
+    if not body_bytes or b"\x00" in body_bytes:
+        return None
+    ct_lower = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct_lower and any(ct_lower.startswith(prefix) for prefix in _BINARY_BODY_CT_PREFIXES):
+        return None
+
+    redacted_fields: list[str] = []
+    seen_fields: set[str] = set()
+    raw_text = body_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return None
+
+    sanitized_text: str | None = None
+    if ct_lower.endswith("json") or raw_text.startswith(("{", "[")):
+        try:
+            parsed = json.loads(raw_text)
+            redacted = _redact_json_node(parsed, "", redacted_fields, seen_fields)
+            sanitized_text = json.dumps(redacted, ensure_ascii=False)
+        except Exception:
+            sanitized_text = None
+
+    if sanitized_text is None and ct_lower == "application/x-www-form-urlencoded":
+        pairs = parse_qsl(raw_text, keep_blank_values=True)
+        out_pairs: list[tuple[str, str]] = []
+        for k, v in pairs:
+            if _is_sensitive_field(k):
+                if k not in seen_fields and len(redacted_fields) < 16:
+                    seen_fields.add(k)
+                    redacted_fields.append(k)
+                out_pairs.append((k, "[REDACTED]"))
+            else:
+                out_pairs.append((k, _scrub_sensitive_text(v)))
+        sanitized_text = urlencode(out_pairs)
+
+    if sanitized_text is None:
+        scan_text = raw_text[: max_bytes * 4]
+
+        def _repl_plain(m: re.Match[str]) -> str:
+            prefix = m.group(1)
+            raw_key = prefix.split(":", 1)[0].split("=", 1)[0].strip(" \"'\t")
+            if not _is_sensitive_field(raw_key):
+                return m.group(0)
+            if raw_key and raw_key not in seen_fields and len(redacted_fields) < 16:
+                seen_fields.add(raw_key)
+                redacted_fields.append(raw_key)
+            return f'{prefix}"[REDACTED]"' if prefix.rstrip().endswith(":") else f"{prefix}[REDACTED]"
+
+        sanitized_text = _scrub_sensitive_text(_PLAIN_KV_RE.sub(_repl_plain, scan_text))
+
+    encoded = sanitized_text.encode("utf-8")
+    truncated = len(raw_text.encode("utf-8")) > max_bytes or len(encoded) > max_bytes
+    if len(encoded) > max_bytes:
+        sanitized_text = encoded[:max_bytes].decode("utf-8", errors="ignore") + "…"
+    elif truncated and not sanitized_text.endswith("…"):
+        sanitized_text = sanitized_text + "…"
+
+    return {
+        "sanitized_body": sanitized_text,
+        "body_truncated": truncated,
+        "redacted_fields": redacted_fields,
+    }
 
 
 def derive_session_id(client_ip: str, timestamp: datetime.datetime | None = None) -> str:

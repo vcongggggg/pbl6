@@ -14,8 +14,10 @@ import {
 import DashboardError from "@/app/error";
 import SOCDashboard from "@/app/page";
 import { Header } from "@/components/Header";
+import { formatTimelineBucketLocal } from "@/components/ThreatTimelineChart";
 import {
   TargetsModal,
+  buildTargetWafUrl,
   confirmDeleteTarget,
   deriveSlugFromUrl,
   handleTargetsModalKeyDown,
@@ -1080,6 +1082,8 @@ test("#16: PayloadEvidenceDrawer explains override when risk_score differs from 
     rule_name: "SQL Injection",
     location: "query",
     action: "BLOCKED",
+    request_method: "GET",
+    request_url: "/api/search?q=1",
     risk_score: 95,
     rule_score: 90,
     ml_score: 10,
@@ -1102,6 +1106,8 @@ test("#16: PayloadEvidenceDrawer explains override when risk_score differs from 
     React.createElement(PayloadEvidenceDrawer, { event: baseEvent, onClose: () => {} })
   );
   assert.ok(htmlOv.includes("Override applied: Rule &gt;= 85 (weighted 41.5 -&gt; final 95.0)"));
+  assert.ok(htmlOv.includes("Request URL:"));
+  assert.ok(htmlOv.includes("/api/search?q=1"));
 
   const matchingEvent: SecurityEventItem = { ...baseEvent, risk_score: 41.5, action: "MONITOR" };
   const htmlNoOv = renderToStaticMarkup(
@@ -1115,4 +1121,142 @@ test("#17: deriveSlugFromUrl disambiguates hosts and ports without collapsing to
   assert.equal(deriveSlugFromUrl("http://192.168.1.20"), "192-168-1-20");
   assert.equal(deriveSlugFromUrl("http://localhost:5000"), "localhost-5000");
   assert.equal(deriveSlugFromUrl("https://api.example.com/v1"), "api-example-com");
+});
+
+test("buildTargetWafUrl prefers host-routed URL when match_host is set", () => {
+  assert.equal(
+    buildTargetWafUrl({ match_host: "lingual.vcong.ggff.net", proxy_path: "/t/lingual" }),
+    "https://lingual.vcong.ggff.net/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "lingual.vcong.ggff.net:443", proxy_path: "/t/lingual" }),
+    "https://lingual.vcong.ggff.net:443/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "app.local", proxy_path: "/t/app" }),
+    "http://app.local/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "bookie.local:8000", proxy_path: "/t/bookie" }),
+    "http://bookie.local:8000/"
+  );
+  assert.equal(
+    buildTargetWafUrl(
+      { match_host: null, proxy_path: "/t/lingual" },
+      { protocol: "http:", hostname: "127.0.0.1" }
+    ),
+    "http://127.0.0.1:8000/t/lingual"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: null, proxy_path: "/t/lingual" }, null),
+    "/t/lingual"
+  );
+});
+
+test("Package 1 UI: LiveEventsTable shows MONITOR badge and Drawer displays ML >= 93 without Layer 1 misattribution", () => {
+  const dlpMonitorEvent: SecurityEventItem = {
+    event_id: "evt-dlp-ui-1",
+    request_id: "req-dlp-ui-1",
+    timestamp: "2026-12-13T08:45:49Z",
+    client_ip: "203.0.113.5",
+    attack_type: "EXCESSIVE_DATA_EXPOSURE",
+    severity: "CRITICAL",
+    rule_id: "DLP-RESP",
+    rule_name: "EXCESSIVE_DATA_EXPOSURE",
+    location: "response",
+    action: "MONITOR",
+    risk_score: 88.0,
+    rule_score: 0,
+    ml_score: 94.0,
+    anomaly_score: 11.4,
+    evidence: "",
+    details: {
+      breakdown: {
+        rule_score: 0,
+        ml_score: 94.0,
+        anomaly_score: 11.4,
+        rule_contribution: 0,
+        ml_contribution: 32.9,
+        anomaly_contribution: 2.9,
+        weighted_score: 35.8,
+        normalized_weights: { rule: 0.4, ml: 0.35, anomaly: 0.25 },
+      },
+    },
+  };
+
+  const tableHtml = renderToStaticMarkup(
+    React.createElement(LiveEventsTable, {
+      events: [dlpMonitorEvent],
+      totalEvents: 1,
+      page: 1,
+      limit: 15,
+      searchQuery: "",
+      setSearchQuery: () => {},
+      severityFilter: "ALL",
+      setSeverityFilter: () => {},
+      attackTypeFilter: "ALL",
+      setAttackTypeFilter: () => {},
+      setPage: () => {},
+      selectedEventId: null,
+      onSelectEvent: () => {},
+    })
+  );
+  assert.ok(tableHtml.includes("MONITOR"));
+  assert.ok(tableHtml.includes("DLP-RESP"));
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: dlpMonitorEvent, onClose: () => {} })
+  );
+  assert.ok(drawerHtml.includes("ML ≥ 93"));
+  assert.ok(drawerHtml.includes("Override applied: ML &gt;= 93"));
+  assert.ok(drawerHtml.includes("No signature match"));
+  assert.ok(!drawerHtml.includes("ML ≥ 90"));
+});
+
+test("Package 2 UI: PayloadEvidenceDrawer renders Sanitized Request Body, redacted badges, and truncated flag", () => {
+  const xssBodyEvent: SecurityEventItem = {
+    event_id: "evt-body-ui-1",
+    request_id: "req-body-ui-1",
+    timestamp: "2026-12-13T10:15:00Z",
+    client_ip: "203.0.113.9",
+    attack_type: "XSS",
+    severity: "CRITICAL",
+    rule_id: "XSS-001",
+    rule_name: "XSS",
+    location: "body",
+    action: "BLOCKED",
+    request_method: "POST",
+    request_url: "/api/v1/vulnerable/reviews/",
+    risk_score: 94.2,
+    rule_score: 85.5,
+    ml_score: 100.0,
+    anomaly_score: 100.0,
+    evidence: "<script>",
+    details: {
+      sanitized_body: '{"author":"DemoUser","password":"[REDACTED]","comment":"<script>alert(1)</script>"}',
+      body_truncated: true,
+      redacted_fields: ["password"],
+    },
+  };
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: xssBodyEvent, onClose: () => {} })
+  );
+  assert.ok(drawerHtml.includes("Sanitized Request Body:"));
+  assert.ok(drawerHtml.includes("password ▸ REDACTED"));
+  assert.ok(drawerHtml.includes("truncated"));
+  assert.ok(drawerHtml.includes("alert(1)"));
+});
+
+test("ThreatTimelineChart converts UTC bucket timestamps to local 24h HH:mm", () => {
+  const expectedLocal = new Date("2026-12-13T07:05:00Z").toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  assert.equal(
+    formatTimelineBucketLocal({ time: "07:05", bucket: "2026-12-13 07:05" }),
+    expectedLocal
+  );
+  assert.equal(formatTimelineBucketLocal({ time: "07:05" }), "07:05");
 });

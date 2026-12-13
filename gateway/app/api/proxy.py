@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import logging
 import queue
@@ -46,7 +47,7 @@ from app.security.risk_engine import RiskEngine
 from app.security.schema_validator import SchemaValidator, SchemaViolation
 from app.security.scoring import RuleScorer
 from app.services.proxy import ProxyService
-from app.services.security import SecurityEventService
+from app.services.security import SecurityEventService, sanitize_request_body_snippet
 from app.services.targets import (
     get_cached_target_snapshot,
     load_target_snapshot_sync,
@@ -73,11 +74,14 @@ _response_dlp = ResponseDLPGuard()
 _WAF_MODE_CACHE: dict[int, tuple[str | None, float]] = {}
 _WAF_MODE_CACHE_TTL: float = 5.0
 _WAF_MODE_LOCK = threading.Lock()
+_WAF_MODE_GEN: int = 0
 
 
 def invalidate_waf_mode_cache() -> None:
     """Clears cached runtime WAF mode across all DB engine bindings."""
+    global _WAF_MODE_GEN
     with _WAF_MODE_LOCK:
+        _WAF_MODE_GEN += 1
         _WAF_MODE_CACHE.clear()
 
 
@@ -118,18 +122,28 @@ def _resolve_active_waf_mode(bind: Any, settings: Settings) -> str:
             cached_val, cached_at = cached
             if (now - cached_at) < _WAF_MODE_CACHE_TTL:
                 return cached_val if cached_val is not None else settings.waf_mode
+        gen = _WAF_MODE_GEN
 
-        db_mode: str | None = None
-        try:
-            with SessionLocal() as db:
-                cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
-                if cfg and cfg.value:
-                    db_mode = cfg.value
-        except Exception:
-            pass
+    db_mode: str | None = None
+    session_factory = (
+        SessionLocal
+        if (bind is None or bind is engine)
+        else _SESSION_FACTORY_CACHE.setdefault(
+            cache_key, sessionmaker(autocommit=False, autoflush=False, bind=bind)
+        )
+    )
+    try:
+        with session_factory() as db:
+            cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
+            if cfg and cfg.value:
+                db_mode = cfg.value
+    except Exception:
+        pass
 
-        _WAF_MODE_CACHE[cache_key] = (db_mode, time.monotonic())
-        return db_mode if db_mode is not None else settings.waf_mode
+    with _WAF_MODE_LOCK:
+        if _WAF_MODE_GEN == gen:
+            _WAF_MODE_CACHE[cache_key] = (db_mode, time.monotonic())
+    return db_mode if db_mode is not None else settings.waf_mode
 
 
 def _run_security_inspection(
@@ -485,6 +499,13 @@ def _persist_background_logs(
         det_payload: Any = [detection_kwargs, dlp_kwargs]
     else:
         det_payload = detection_kwargs or dlp_kwargs
+    if traffic_kwargs is not None and traffic_kwargs.get("body_bytes"):
+        raw_body = traffic_kwargs["body_bytes"]
+        traffic_kwargs = {
+            **traffic_kwargs,
+            "body_hash": traffic_kwargs.get("body_hash") or hashlib.sha256(raw_body).hexdigest(),
+            "body_bytes": b"",
+        }
     with _QUEUE_LOCK:
         _BIND_CACHE[bind_key] = bind
         # Keep 5-tuple item shape in _PENDING_WRITES so direct queue test callers remain compatible.
@@ -553,6 +574,72 @@ def get_schema_validator() -> SchemaValidator:
 def get_bola_detector() -> BOLADetector:
     """Dependency injecting the stateful BOLA/IDOR detector instance."""
     return _bola_detector
+
+
+def _ip_matches_trusted(ip_str: str, trusted_entries: list[str]) -> bool:
+    """Return True if ip_str matches any exact entry or CIDR range in trusted_entries."""
+    cleaned_ip = (ip_str or "").strip()
+    if not cleaned_ip or not trusted_entries:
+        return False
+    ip_obj = None
+    try:
+        parsed = ipaddress.ip_address(cleaned_ip)
+        ip_obj = getattr(parsed, "ipv4_mapped", None) or parsed
+    except ValueError:
+        ip_obj = None
+
+    for raw_entry in trusted_entries:
+        entry = (raw_entry or "").strip()
+        if not entry:
+            continue
+        if cleaned_ip.lower() == entry.lower():
+            return True
+        if ip_obj is None:
+            continue
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+            if ip_obj.version == net.version and ip_obj in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def resolve_client_ip(request: Request, trusted_proxy_ips: list[str]) -> str:
+    """Resolve real client IP from CF-Connecting-IP/X-Forwarded-For only when peer is a trusted proxy."""
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    if not trusted_proxy_ips or not _ip_matches_trusted(peer_ip, trusted_proxy_ips):
+        return peer_ip
+
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        try:
+            return str(ipaddress.ip_address(cf_ip))
+        except ValueError:
+            pass
+
+    xff = (
+        ",".join(request.headers.getlist("x-forwarded-for"))
+        if hasattr(request.headers, "getlist")
+        else (request.headers.get("x-forwarded-for") or "")
+    )
+    if xff:
+        valid_ips: list[str] = []
+        for part in xff.split(","):
+            cand = part.strip()
+            if not cand:
+                continue
+            try:
+                valid_ips.append(str(ipaddress.ip_address(cand)))
+            except ValueError:
+                continue
+        if valid_ips:
+            for cand in reversed(valid_ips):
+                if not _ip_matches_trusted(cand, trusted_proxy_ips):
+                    return cand
+            return valid_ips[0]
+
+    return peer_ip
 
 
 def get_proxy_service(
@@ -677,7 +764,7 @@ async def proxy_endpoint(
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
     user_agent = request.headers.get("user-agent")
     req_headers_dict = dict(request.headers)
     db_bind = engine
@@ -820,6 +907,7 @@ async def proxy_endpoint(
             body_bytes=body_bytes,
             target_base_url=effective_target_url,
             skip_ssrf_recheck=resolved_target.is_env_default,
+            resolved_client_ip=client_ip,
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
         if getattr(settings, "expose_debug_headers", False):
@@ -1028,6 +1116,20 @@ async def proxy_endpoint(
             }).encode("utf-8")
 
             elapsed_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
+            schema_body_meta = (
+                sanitize_request_body_snippet(body_bytes, content_type=request.headers.get("content-type"))
+                if body_bytes
+                else None
+            )
+            schema_details_extra: dict[str, Any] = {
+                "decision": "BLOCK",
+                "reason": "Request payload violated OpenAPI schema contract (schema_strict_mode active)",
+                "api_protocol": api_protocol.value,
+                "schema_violations": violation_details,
+                "target_slug": effective_target_slug,
+            }
+            if schema_body_meta is not None:
+                schema_details_extra.update(schema_body_meta)
             _schedule_background_logs(
                 background_tasks,
                 settings,
@@ -1041,13 +1143,7 @@ async def proxy_endpoint(
                     "risk_score": 100.0,
                     "ml_score": None,
                     "anomaly_score": None,
-                    "details_extra": {
-                        "decision": "BLOCK",
-                        "reason": "Request payload violated OpenAPI schema contract (schema_strict_mode active)",
-                        "api_protocol": api_protocol.value,
-                        "schema_violations": violation_details,
-                        "target_slug": effective_target_slug,
-                    },
+                    "details_extra": schema_details_extra,
                     "attack_type_override": "SCHEMA_VIOLATION",
                     "target_slug": effective_target_slug,
                 },
@@ -1193,6 +1289,48 @@ async def proxy_endpoint(
             elif not ml_is_available:
                 override_type = "ML_UNAVAILABLE"
 
+        body_meta = (
+            sanitize_request_body_snippet(body_bytes, content_type=request.headers.get("content-type"))
+            if body_bytes
+            else None
+        )
+        details_extra_payload: dict[str, Any] = {
+            "decision": decision.action.value,
+            "reason": decision.reason,
+            "rule_engine_failed": rule_failed,
+            "rule_engine_failure_reason": (
+                "Rule engine inspection raised an exception; fail-closed override forced "
+                "risk score to the block threshold."
+                if rule_failed
+                else None
+            ),
+            "api_protocol": api_protocol.value,
+            "protocol_alert": extracted_api.protocol_alert,
+            "is_protocol_anomaly": extracted_api.is_protocol_anomaly,
+            "schema_violations": [v.to_dict() for v in schema_violations] if schema_violations else [],
+            "breakdown": risk_breakdown.to_dict(),
+            "ml_inference": (
+                ml_result.to_dict()
+                if (ml_result and ml_result.model_loaded)
+                else (
+                    {"status": "disabled"}
+                    if not settings.ml_enabled
+                    else {
+                        "status": "unavailable",
+                        "fail_safe_penalty": settings.ml_unavailable_risk_penalty,
+                    }
+                )
+            ),
+            "anomaly_inference": (
+                anomaly_result.to_dict() if (anomaly_result and anomaly_result.model_loaded) else None
+            ),
+            "ml_available": ml_is_available,
+            "target_slug": effective_target_slug,
+            "target_url": effective_target_url,
+        }
+        if body_meta is not None:
+            details_extra_payload.update(body_meta)
+
         detection_kwargs = {
             "request_id": request_id,
             "client_ip": client_ip,
@@ -1201,40 +1339,7 @@ async def proxy_endpoint(
             "risk_score": decision.risk_score,
             "ml_score": risk_breakdown.ml_score,
             "anomaly_score": risk_breakdown.anomaly_score,
-            "details_extra": {
-                "decision": decision.action.value,
-                "reason": decision.reason,
-                "rule_engine_failed": rule_failed,
-                "rule_engine_failure_reason": (
-                    "Rule engine inspection raised an exception; fail-closed override forced "
-                    "risk score to the block threshold."
-                    if rule_failed
-                    else None
-                ),
-                "api_protocol": api_protocol.value,
-                "protocol_alert": extracted_api.protocol_alert,
-                "is_protocol_anomaly": extracted_api.is_protocol_anomaly,
-                "schema_violations": [v.to_dict() for v in schema_violations] if schema_violations else [],
-                "breakdown": risk_breakdown.to_dict(),
-                "ml_inference": (
-                    ml_result.to_dict()
-                    if (ml_result and ml_result.model_loaded)
-                    else (
-                        {"status": "disabled"}
-                        if not settings.ml_enabled
-                        else {
-                            "status": "unavailable",
-                            "fail_safe_penalty": settings.ml_unavailable_risk_penalty,
-                        }
-                    )
-                ),
-                "anomaly_inference": (
-                    anomaly_result.to_dict() if (anomaly_result and anomaly_result.model_loaded) else None
-                ),
-                "ml_available": ml_is_available,
-                "target_slug": effective_target_slug,
-                "target_url": effective_target_url,
-            },
+            "details_extra": details_extra_payload,
             "attack_type_override": override_type,
             "target_slug": effective_target_slug,
         }
@@ -1309,6 +1414,7 @@ async def proxy_endpoint(
             body_bytes=body_bytes,
             target_base_url=effective_target_url,
             skip_ssrf_recheck=resolved_target.is_env_default,
+            resolved_client_ip=client_ip,
         )
         # Outbound Response DLP Guard (OWASP API3:2023 Excessive Data Exposure)
         debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
@@ -1319,10 +1425,7 @@ async def proxy_endpoint(
             active_waf_mode != "OFF"
             and _resp_body
             and 200 <= _resp_status < 300
-            and (
-                len(_resp_body) > _response_dlp.MAX_INSPECT_BYTES
-                or _response_dlp.looks_like_json(_resp_body, _resp_ct)
-            )
+            and _response_dlp.looks_like_json(_resp_body, _resp_ct)
         ):
             dlp_res = await anyio.to_thread.run_sync(
                 _response_dlp.inspect_and_redact,
@@ -1440,6 +1543,8 @@ async def proxy_endpoint(
 _STATIC_PASSTHROUGH_PATHS = (
     "/static/{asset_path:path}",
     "/media/{asset_path:path}",
+    "/_next/static/{asset_path:path}",
+    "/assets/{asset_path:path}",
     "/favicon.ico",
     "/robots.txt",
     "/manifest.json",
@@ -1458,7 +1563,7 @@ async def _static_asset_passthrough(
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
     user_agent = request.headers.get("user-agent")
     req_headers_dict = dict(request.headers)
     path_norm = request.url.path or "/"
@@ -1664,6 +1769,7 @@ async def _static_asset_passthrough(
         body_bytes=b"",
         target_base_url=static_target.base_url,
         skip_ssrf_recheck=static_target.is_env_default,
+        resolved_client_ip=client_ip,
     )
     if static_rl_monitor and getattr(settings, "expose_debug_headers", False):
         response.headers["X-WAF-Action"] = "MONITOR"

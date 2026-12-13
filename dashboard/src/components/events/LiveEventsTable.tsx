@@ -267,7 +267,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
               events.map((ev) => {
                 const isSelected = selectedEventId === ev.event_id;
                 const timeStr = ev.timestamp
-                  ? new Date(ev.timestamp).toLocaleTimeString()
+                  ? new Date(ev.timestamp).toLocaleTimeString("en-GB", { hour12: false })
                   : "--:--:--";
                 const isLan = isLanIp(ev.client_ip);
 
@@ -282,7 +282,12 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     onClick={() => onSelectEvent(ev)}
                   >
                     {/* Timestamp */}
-                    <td className="py-3 px-3 text-slate-300 whitespace-nowrap">{timeStr}</td>
+                    <td
+                      className="py-3 px-3 text-slate-300 whitespace-nowrap"
+                      title={ev.timestamp || undefined}
+                    >
+                      {timeStr}
+                    </td>
 
                     {/* Client IP (Distinctive LAN vs Local) */}
                     <td className="py-3 px-3 whitespace-nowrap">
@@ -401,6 +406,14 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                             THROTTLED 429
                           </span>
                         )}
+                        {ev.action !== "BLOCKED" &&
+                          ev.action !== "BLOCK" &&
+                          ev.action !== "RATE_LIMIT" &&
+                          ev.action !== "RATE_LIMITED" && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-yellow-950/70 text-yellow-300 border border-yellow-800/70">
+                              {ev.action === "DETECTED" ? "DETECTED" : "MONITOR"}
+                            </span>
+                          )}
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
