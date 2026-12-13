@@ -207,6 +207,9 @@ def test_xxe_live_against_local_stub(tmp_path: Path) -> None:
         report = run_campaign(
             mode="live",
             campaign="xxe",
+            # Mặc định payload_variants=3 sinh thêm case biến thể;
+            # test này kiểm chứng đúng 1 case XXE qua stub.
+            payload_variants=1,
             target=f"http://127.0.0.1:{port}",
             surface=surface_path,
             output=tmp_path / "report.json",

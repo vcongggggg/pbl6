@@ -287,7 +287,7 @@ class ReconRequest(BaseModel):
     target_url: str = Field(..., min_length=1, max_length=512)
     spec_url: str | None = Field(default=None, max_length=512)
     campaign: str = Field(default="all", max_length=32)
-    payload_variants: int = Field(default=1, ge=1, le=5)
+    payload_variants: int = Field(default=3, ge=1, le=5)
     crawl: bool = Field(default=False)
     # Phiên đăng nhập tạo trước bằng POST /api/auth/login (trả session_id),
     # giống /api/attack/stream — để crawl trong recon dùng chung cookie/
@@ -743,7 +743,7 @@ class AttackTokenRequest(BaseModel):
     oob: bool = Field(default=False)
     oob_dns_domain: str | None = Field(default=None, max_length=253)
     oob_dns_port: int = Field(default=53, ge=1, le=65535)
-    payload_variants: int = Field(default=1, ge=1, le=5)
+    payload_variants: int = Field(default=3, ge=1, le=5)
     crawl: bool = Field(default=False)
     retries: int = Field(default=1, ge=0, le=3)
     concurrency: int = Field(default=1, ge=1, le=10)

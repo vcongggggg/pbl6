@@ -31,9 +31,11 @@ for _p in [str(_REPO_ROOT), str(_RUNNER_DIR)]:
         sys.path.insert(0, _p)
 
 try:
+    from agent.chain import run_post_exploitation
     from agent.crawler import Crawler
     from agent.evasion import EvasionEngine, suggest_chain
     from agent.exploits import LogicExploitEngine
+    from agent.feedback import extract_csrf_token, extract_secrets, is_csrf_failure, redact_secrets, repair_extra_fields
     from agent.oob import DELAY_PAYLOADS, BlindVerifier, DNSCallbackServer, OOBCallbackServer, build_dns_oob_payload
     from agent.pentest_advisor import PentestDQNAdvisor
     from agent.poc_generator import PoCGenerator
@@ -52,9 +54,17 @@ try:
     from environment.pentest_env import encode_pentest_state_64d, get_valid_actions_for_case
 except ImportError:
     # Direct fallback imports if executed inside attack-lab directory
+    from .agent.chain import run_post_exploitation  # type: ignore
     from .agent.crawler import Crawler  # type: ignore
     from .agent.evasion import EvasionEngine, suggest_chain  # type: ignore
     from .agent.exploits import LogicExploitEngine  # type: ignore
+    from .agent.feedback import (  # type: ignore
+        extract_csrf_token,
+        extract_secrets,
+        is_csrf_failure,
+        redact_secrets,
+        repair_extra_fields,
+    )
     from .agent.oob import (  # type: ignore
         DELAY_PAYLOADS,
         BlindVerifier,
@@ -496,6 +506,25 @@ def _locked_recommend(
         return advisor.recommend(state, specs, top_k=5, session_bias=session_bias)
 
 
+def _fetch_csrf_field(dispatcher: Any, endpoint: str) -> tuple[str, str] | None:
+    """GET trang form bằng client dùng chung (giữ cookie phiên) rồi trích
+    CSRF hidden token. Trả None khi dispatcher không có client thật
+    (dry-run/test giả) hoặc trang không có token."""
+    client = getattr(dispatcher, "client", None)
+    base_url = getattr(dispatcher, "base_url", None)
+    if client is None or not base_url:
+        return None
+    prefix = str(getattr(dispatcher, "proxy_prefix", "") or "").strip("/")
+    norm = str(endpoint).lstrip("/")
+    url = f"{str(base_url).rstrip('/')}/{prefix}/{norm}" if prefix else f"{str(base_url).rstrip('/')}/{norm}"
+    try:
+        resp = client.request("GET", url, timeout=getattr(dispatcher, "timeout", 5.0))
+    except Exception as exc:
+        logger.debug("CSRF fetch failed for %s: %s", url, exc)
+        return None
+    return extract_csrf_token(getattr(resp, "text", "") or "")
+
+
 def execute_endpoint_test(
     case: dict[str, Any],
     dispatcher: Any,
@@ -520,6 +549,16 @@ def execute_endpoint_test(
     baseline_payload = case["baseline_payload"]
     extra_fields = case.get("extra_fields", {})
     bypass_keywords = case.get("bypass_keywords", [])
+    # Bản sao mutable của case: vòng phản hồi lỗi vá extra_fields tại chỗ
+    # (thêm field thiếu, gắn CSRF token) mà không sửa case gốc dùng chung.
+    case = dict(case)
+    case["extra_fields"] = dict(extra_fields)
+    extra_fields = case["extra_fields"]
+    repairs_left = 3
+    csrf_retried = False
+    repaired_fields_all: list[str] = []
+    harvested_secrets: dict[str, Any] = {}
+    response_preview = ""
 
     rounds_telemetry: list[dict[str, Any]] = []
     used_techniques: list[str] = []
@@ -536,7 +575,21 @@ def execute_endpoint_test(
 
     effective_rounds = 1 if mode == "replay" else max_rounds
 
-    for attempt in range(1, effective_rounds + 1):
+    # Form POST trên web thật (Django...) luôn cần CSRF hidden token;
+    # lấy trước vòng đầu thay vì ăn 403 rồi mới biết.
+    if (
+        mode != "replay"
+        and request_type == "form"
+        and method in ("POST", "PUT", "PATCH")
+        and not any(k.lower() in ("csrfmiddlewaretoken", "_csrf", "csrf_token") for k in extra_fields)
+    ):
+        csrf_field = _fetch_csrf_field(dispatcher, endpoint)
+        if csrf_field:
+            extra_fields[csrf_field[0]] = csrf_field[1]
+            repaired_fields_all.append(csrf_field[0])
+
+    attempt = 1
+    while attempt <= effective_rounds:
         target_path, params, json_data, form_data, files, content, req_headers = _request_parts_for_payload(case, current_payload, technique=current_technique)
 
         try:
@@ -581,7 +634,7 @@ def execute_endpoint_test(
         )
         case_confirmed = case_confirmed or round_confirmed
         round_info = {
-            "round": attempt,
+            "round": len(rounds_telemetry) + 1,
             "technique": current_technique,
             "payload": current_payload,
             "status_code": dispatch_res.status_code,
@@ -612,6 +665,8 @@ def execute_endpoint_test(
 
         if dispatch_res.confirmed_bypass or (200 <= dispatch_res.status_code < 300 and not dispatch_res.is_blocked):
             bypassed = True
+            harvested_secrets = extract_secrets(dispatch_res.response_body)
+            response_preview = (dispatch_res.response_body or "")[:2000]
             poc_files = _save_poc_files(
                 method=method,
                 target_path=target_path,
@@ -632,6 +687,42 @@ def execute_endpoint_test(
         # differently — stop instead of burning all remaining rounds on it.
         if dispatch_res.status_code in (404, 405):
             break
+
+        # Vòng phản hồi lỗi: 400/422 = request chưa hợp lệ (thiếu/sai
+        # field), không phải WAF chặn. Đọc message lỗi, vá field rồi
+        # thử lại CÙNG payload — đột biến payload lúc này vô nghĩa vì
+        # payload chưa tới được logic đích. Không tính vào vòng né WAF.
+        if (
+            mode != "replay"
+            and dispatch_res.status_code in (400, 422)
+            and not dispatch_res.is_blocked
+            and repairs_left > 0
+        ):
+            new_fields, repaired = repair_extra_fields(
+                extra_fields, dispatch_res.response_body, exclude_field=param_name
+            )
+            if repaired:
+                repairs_left -= 1
+                extra_fields.clear()
+                extra_fields.update(new_fields)
+                repaired_fields_all.extend(repaired)
+                current_technique = f"error_repair:{','.join(repaired)}"
+                continue
+
+        # 403 do CSRF của app đích (không phải WAF): lấy token từ trang
+        # form rồi thử lại một lần với token gắn vào body.
+        if (
+            mode != "replay"
+            and not csrf_retried
+            and is_csrf_failure(dispatch_res.status_code, dispatch_res.response_body)
+        ):
+            csrf_retried = True
+            csrf_field = _fetch_csrf_field(dispatcher, endpoint)
+            if csrf_field:
+                extra_fields[csrf_field[0]] = csrf_field[1]
+                repaired_fields_all.append(csrf_field[0])
+                current_technique = f"csrf_token_injected:{csrf_field[0]}"
+                continue
 
         if dispatch_res.is_blocked:
             consecutive_blocks += 1
@@ -712,6 +803,7 @@ def execute_endpoint_test(
                     technique=selected_tech,
                     used_techniques=used_techniques,
                 )
+        attempt += 1
 
     # -- Kiểm chứng mù / ngoại băng (chỉ khi chưa bypass ở vòng chính) --------
     last_status_code = rounds_telemetry[-1]["status_code"] if rounds_telemetry else 0
@@ -870,6 +962,11 @@ def execute_endpoint_test(
         "blind_verification": blind_verification,
         "oob": oob_result,
         "dns_oob": dns_result,
+        "repaired_fields": repaired_fields_all,
+        # Token thô chỉ sống trong bộ nhớ: pha nối chuỗi dùng xong sẽ che
+        # trước khi report ghi ra đĩa (xem agent/chain.py).
+        "harvested_secrets": harvested_secrets,
+        "response_preview": response_preview,
     }
 
 
@@ -1048,7 +1145,7 @@ def run_campaign(
     auth_user: str | None = None,
     auth_pass: str | None = None,
     auth_token: str | None = None,
-    payload_variants: int = 1,
+    payload_variants: int = 3,
     sqlmap: bool = False,
     sqlmap_url: str = "http://127.0.0.1:8775",
     sqlmap_max_cases: int = 3,
@@ -1065,6 +1162,7 @@ def run_campaign(
     oob_dns_domain: str | None = None,
     oob_dns_port: int = 53,
     oob_dns_host: str = "127.0.0.1",
+    post_exploit: bool = True,
     **kwargs: Any,
 ) -> dict[str, Any]:
     target = kwargs.get("target_url", target)
@@ -1369,6 +1467,7 @@ def run_campaign(
         # endpoint thật từ attack surface — chạy sau vòng đột biến chính.
         logic_report: dict[str, Any] | None = None
         sqlmap_report: list[dict[str, Any]] | None = None
+        post_exploit_report: dict[str, Any] | None = None
         if logic and not dry_run:
             try:
                 # Dùng cùng proxy_prefix với dispatcher chính: logic probe phải đi
@@ -1429,6 +1528,21 @@ def run_campaign(
             except Exception as exc:
                 logger.warning("sqlmap step failed: %s", exc)
                 sqlmap_report = [{"error": str(exc)}]
+        # Nối chuỗi sau khai thác: token chiếm được -> identity/admin/list,
+        # SQLi -> dò số cột + fingerprint DB, CMD -> đào sâu lệnh. Chạy
+        # trước khi đóng dispatcher; token thô bị che trong pha này.
+        if post_exploit and not dry_run:
+            try:
+                post_exploit_report = run_post_exploitation(dispatcher, test_cases, results)
+            except Exception as exc:
+                logger.warning("Post-exploitation phase failed: %s", exc)
+                post_exploit_report = {"error": str(exc)}
+        else:
+            # Không chạy nối chuỗi thì vẫn phải che token trước khi ghi report.
+            for _res in results:
+                _secrets = _res.pop("harvested_secrets", None) or {}
+                if _secrets:
+                    _res["harvested_secrets"] = redact_secrets(_secrets)
         _run_completed = True
     finally:
         _cleanup_resources()
@@ -1487,6 +1601,7 @@ def run_campaign(
         "logic_tests": logic_report,
         "payload_variants": payload_variants,
         "sqlmap": sqlmap_report,
+        "post_exploitation": post_exploit_report,
         "crawl": crawl_report,
         "concurrency": concurrency,
         "retries": retries,
@@ -1821,7 +1936,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--payload-variants",
         type=int,
-        default=1,
+        default=3,
         help="Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline).",
     )
     parser.add_argument(
@@ -1899,6 +2014,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Resume run cũ: chạy tiếp chỉ các case chưa có kết quả (vd --resume a1b2c3d4e5f6).",
     )
     parser.add_argument(
+        "--no-post-exploit",
+        action="store_true",
+        default=False,
+        help="Tắt pha nối chuỗi sau khai thác (token chaining, dò ngữ cảnh SQLi, đào sâu CMD).",
+    )
+    parser.add_argument(
         "--list-runs",
         action="store_true",
         default=False,
@@ -1963,6 +2084,7 @@ def main(args: list[str] | None = None) -> int:
             auth_pass=parsed.auth_pass,
             auth_token=parsed.auth_token,
             payload_variants=parsed.payload_variants,
+            post_exploit=not parsed.no_post_exploit,
             sqlmap=parsed.sqlmap,
             sqlmap_url=parsed.sqlmap_url,
             sqlmap_max_cases=parsed.sqlmap_max_cases,

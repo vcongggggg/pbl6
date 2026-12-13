@@ -782,11 +782,15 @@ class _HTMLSurfaceParser(HTMLParser):
             method = (attr_map.get("method") or "GET").strip().upper()
             if method not in ("GET", "POST"):
                 method = "GET"
-            self._current_form = {"action": attr_map.get("action") or "", "method": method, "inputs": []}
+            self._current_form = {"action": attr_map.get("action") or "", "method": method, "inputs": [], "hidden": {}}
         elif t in ("input", "textarea", "select") and self._current_form is not None:
             in_type = attr_map.get("type", "text").lower()
             name = (attr_map.get("name") or "").strip()
-            if name and in_type not in self._SKIP_TYPES and name.lower() not in self._SKIP_NAMES:
+            if name and in_type == "hidden":
+                # Giữ giá trị hidden (gồm csrfmiddlewaretoken): runner cần
+                # token này để POST form trên web Django thật không bị 403.
+                self._current_form.setdefault("hidden", {})[name] = attr_map.get("value", "")
+            elif name and in_type not in self._SKIP_TYPES and name.lower() not in self._SKIP_NAMES:
                 self._current_form["inputs"].append(name)
         elif t == "a" and attr_map.get("href"):
             self.links.append(attr_map["href"])

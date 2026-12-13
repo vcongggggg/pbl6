@@ -244,6 +244,49 @@ python attack-lab/runner.py --list-runs
 python attack-lab/runner.py --resume a1b2c3d4e5f6
 ```
 
+
+## Nâng cấp red team — đợt 3 (14/12/2026)
+
+Bốn điểm yếu trong đánh giá mức ~2/5 (không đọc lỗi để sửa request,
+không nối chuỗi sau khai thác, payload nông + không dò ngữ cảnh/CSRF,
+DQN chỉ là AI né WAF) — ba điểm đầu đã triển khai, điểm cuối ghi rõ
+giới hạn:
+
+- **Vòng phản hồi lỗi (`agent/feedback.py`):** gặp 400/422 (thiếu/sai
+  field, không phải WAF chặn) runner đọc body lỗi validation của DRF/
+  Django, FastAPI/Pydantic, HTML errorlist và text thuần, sinh giá trị
+  lành theo tên field + message lỗi (email/password/số/ngày...), vá
+  `extra_fields` rồi thử lại CÙNG payload — tối đa 3 lần vá/case,
+  không tính vào vòng né WAF, không bao giờ vá field đang mang payload.
+  Technique ghi `error_repair:<fields>`, report có `repaired_fields`.
+- **CSRF token từ form thật:** parser recon giữ giá trị hidden input
+  (gồm `csrfmiddlewaretoken`) thay vì bỏ qua; runner lấy token chủ
+  động trước vòng đầu cho case form POST/PUT/PATCH (GET trang form
+  bằng client dùng chung giữ cookie), và phản ứng khi 403 do CSRF của
+  app đích (phân biệt với 403 WAF qua dấu hiệu trong body) bằng cách
+  lấy token rồi thử lại một lần.
+- **Nối chuỗi sau khai thác (`agent/chain.py`, mặc định bật, tắt bằng
+  `--no-post-exploit`):** token thu hoạch từ response bypass được mang
+  đi gọi endpoint identity/admin/list (so sánh có/không token để kết
+  luận `access_gained`/`privilege_escalation`); case SQLi/auth-bypass
+  thành công được dò ngữ cảnh kiểu sqlmap — ORDER BY tăng dần đếm số
+  cột, UNION SELECT marker xác nhận cột hiển thị, fingerprint
+  `@@version`/`version()`/`sqlite_version()` nhận diện DB; case CMD
+  đã xác nhận được đào sâu bằng `id; whoami; hostname`. Kết quả vào
+  `report["post_exploitation"]`; token thô chỉ sống trong bộ nhớ pha
+  này và bị che (`***` + 4 ký tự cuối) trước khi report ghi ra đĩa.
+- **Payload variants mặc định 1 → 3** (CLI, `run_campaign`, web
+  console): mỗi (endpoint, param, family) thử tối đa 3 biến thể từ thư
+  viện payload thay vì 1 mẫu cố định. Campaign dài hơn tương ứng;
+  `--payload-variants 1` khôi phục hành vi cũ.
+- **Giới hạn còn lại (nói thẳng):** DQN (`pentest_dqn_v2`) vẫn là bộ
+  chọn tamper khi bị WAF chặn, không phải AI tìm lỗ hổng mới; các lớp
+  feedback/chain ở trên là rule-based. Endpoint viết an toàn bằng ORM
+  thì không payload SQLi nào khai thác được — công cụ nay phân biệt
+  được "request chưa hợp lệ" (400, tự sửa) với "không có lỗ hổng"
+  (request hợp lệ nhưng không xác nhận được khai thác) thay vì bắn
+  lặp vô ích.
+
 ---
 
 ## Nguyên tắc an toàn:
