@@ -242,6 +242,16 @@ class Crawler:
                 if name and name not in entry["params"]:
                     entry["params"].append(name)
 
+        def _register_hidden(
+            method: str, raw_path: str, hidden: dict[str, str], base: str | None = None
+        ) -> None:
+            parsed = urlparse(urljoin(base or (self.base_url + "/"), raw_path))
+            if parsed.netloc and parsed.netloc.lower() != self.base_netloc:
+                return
+            path = parsed.path or "/"
+            entry = candidates.setdefault((method.upper(), path), {"params": [], "sources": set()})
+            entry.setdefault("hidden", {}).update(hidden)
+
         def _register_api_routes(text: str, source: str) -> None:
             for match in _API_ROUTE_RE.findall(text):
                 parsed = urlparse(match)
@@ -306,6 +316,11 @@ class Crawler:
             for form in parser.forms:
                 if form["inputs"]:
                     _register(form["method"], form["action"], form["inputs"], "html_form", base=page_url)
+                    # Giữ hidden field (gồm csrfmiddlewaretoken) theo endpoint:
+                    # synthesizer/runner dùng làm extra_fields khởi điểm thay
+                    # vì vứt bỏ rồi phải fetch lại trang form.
+                    if form.get("hidden"):
+                        _register_hidden(form["method"], form["action"], form["hidden"], base=page_url)
             for href in parser.links:
                 self.stats.links_found += 1
                 parsed = urlparse(urljoin(page_url, href))
@@ -373,6 +388,7 @@ class Crawler:
                     request_body=req_body,
                     potential_vulnerabilities=indicators,
                     primary_category=primary_category,
+                    hidden_fields=dict(meta.get("hidden") or {}),
                 )
             )
             category_counts[primary_category] = category_counts.get(primary_category, 0) + 1

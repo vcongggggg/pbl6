@@ -119,6 +119,8 @@ class EndpointProfile:
     responses: dict[str, str] = field(default_factory=dict)
     potential_vulnerabilities: list[VulnerabilityIndicator] = field(default_factory=list)
     primary_category: str = "GENERAL"
+    # Hidden input của form HTML (gồm csrfmiddlewaretoken) thu từ crawler.
+    hidden_fields: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

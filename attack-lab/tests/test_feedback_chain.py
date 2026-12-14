@@ -246,3 +246,130 @@ def test_run_post_exploitation_redacts_token_in_results():
     assert report["cases_chained"] >= 1
     assert results[0]["harvested_secrets"]["token"] == "***en99"
     assert "supersecrettoken99" not in json.dumps(report)
+
+
+# --- review 07:42 fixes --------------------------------------------------
+
+class _SafeDispatcher:
+    """Endpoint an toàn/ORM: ORDER BY không bao giờ lỗi."""
+
+    def dispatch(self, method, path, params=None, json_data=None, data=None,
+                 headers=None, bypass_detection_keywords=None, files=None, content=None):
+        return _res(200, "results page, app version 1.2.3")
+
+
+def test_sqli_probe_safe_endpoint_indeterminate_not_12():
+    case = {
+        "endpoint": "/search/", "method": "GET", "family": "SQL_INJECTION",
+        "param_name": "q", "request_type": "query", "extra_fields": {},
+    }
+    result = probe_sqli_context(_SafeDispatcher(), case)
+    assert result["column_count"] is None
+    assert "indeterminate" in result
+    assert result["union_marker_visible"] is False
+
+
+class _SqliteEmbeddedDispatcher(_SqliDispatcher):
+    def dispatch(self, method, path, params=None, json_data=None, data=None,
+                 headers=None, bypass_detection_keywords=None, files=None, content=None):
+        payload = str((params or {}).get("q", ""))
+        if "sqlite_version()" in payload:
+            return _res(200, "<html><td>3.45.1</td></html>")
+        return super().dispatch(method, path, params, json_data, data, headers,
+                                bypass_detection_keywords, files, content)
+
+
+def test_sqlite_fingerprint_embedded_in_html():
+    case = {
+        "endpoint": "/search/", "method": "GET", "family": "SQL_INJECTION",
+        "param_name": "q", "request_type": "query", "extra_fields": {},
+    }
+    result = probe_sqli_context(_SqliteEmbeddedDispatcher(), case)
+    assert result["db_fingerprint"]["db"] == "sqlite"
+
+
+def test_post_exploitation_uses_repaired_extra_fields():
+    seen = {}
+
+    class _D(_ChainDispatcher):
+        def dispatch(self, method, path, params=None, json_data=None, data=None,
+                     headers=None, bypass_detection_keywords=None, files=None, content=None):
+            if "ORDER BY" in str((params or {}).get("q", "")) or (json_data and "ORDER BY" in str(json_data)):
+                seen["json"] = dict(json_data or {})
+            return _res(200, "ok")
+
+    cases = [{
+        "endpoint": "/search/", "method": "POST", "family": "SQL_INJECTION",
+        "param_name": "q", "request_type": "json", "extra_fields": {},
+    }]
+    results = [{
+        "endpoint": "/search/", "method": "POST", "family": "SQL_INJECTION",
+        "target_param": "q", "success": True, "exploitation_confirmed": True,
+        "harvested_secrets": {},
+        "final_extra_fields": {"email": "redteam@example.com", "csrfmiddlewaretoken": "tok"},
+    }]
+    run_post_exploitation(_D(), cases, results)
+    assert seen["json"].get("email") == "redteam@example.com"
+    assert seen["json"].get("csrfmiddlewaretoken") == "tok"
+
+
+def test_token_chain_anon_uses_separate_dispatcher():
+    calls = []
+
+    class _Authed:
+        base_url = "http://lab"
+        proxy_prefix = ""
+        timeout = 5.0
+
+        def dispatch(self, method, path, params=None, json_data=None, data=None,
+                     headers=None, bypass_detection_keywords=None, files=None, content=None):
+            calls.append(("main", path, bool((headers or {}).get("Authorization"))))
+            return _res(200, '{"username": "victim"}')
+
+    # HttpDispatcher thật sẽ được tạo cho anon; monkeypatch qua subclass
+    # không tiện nên kiểm chứng gián tiếp: anon không đi qua dispatcher
+    # chính (calls chỉ chứa request authed có Authorization).
+    import agent.chain as chain_mod
+    orig = chain_mod._anonymous_dispatcher
+
+    class _Anon:
+        def dispatch(self, method, path, **kw):
+            calls.append(("anon", path, False))
+            return _res(401, "unauthorized")
+
+        def close(self):
+            pass
+
+    chain_mod._anonymous_dispatcher = lambda d: (_Anon(), True)
+    try:
+        steps = probe_token_chain(_Authed(), "tok123", ["/users/me/"])
+    finally:
+        chain_mod._anonymous_dispatcher = orig
+    assert any(c[0] == "anon" for c in calls)
+    assert all(c[2] for c in calls if c[0] == "main")
+    assert any(s.get("access_gained") for s in steps)
+
+
+def test_crawler_hidden_fields_reach_synthesizer_extra():
+    from agent.synthesizer import OpenAPIPayloadSynthesizer
+
+    surface = {
+        "endpoints": [{
+            "path": "/users/profile/update/", "method": "POST",
+            "parameters": [],
+            "request_body": {
+                "content_type": "application/x-www-form-urlencoded",
+                "fields": [{"name": "display_name", "field_type": "string", "required": True}],
+            },
+            "potential_vulnerabilities": [{
+                "vuln_type": "XSS", "target_params": ["display_name"],
+            }],
+            "hidden_fields": {"csrfmiddlewaretoken": "tok123abc"},
+            "primary_category": "GENERAL",
+        }]
+    }
+    cases = OpenAPIPayloadSynthesizer(attack_surface_source=surface).synthesize_test_cases(
+        campaign="xss", payload_variants=1
+    )
+    assert cases
+    assert cases[0]["extra_fields"].get("csrfmiddlewaretoken") == "tok123abc"

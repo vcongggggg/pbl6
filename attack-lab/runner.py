@@ -963,6 +963,7 @@ def execute_endpoint_test(
         "oob": oob_result,
         "dns_oob": dns_result,
         "repaired_fields": repaired_fields_all,
+        "final_extra_fields": dict(extra_fields),
         # Token thô chỉ sống trong bộ nhớ: pha nối chuỗi dùng xong sẽ che
         # trước khi report ghi ra đĩa (xem agent/chain.py).
         "harvested_secrets": harvested_secrets,

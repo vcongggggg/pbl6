@@ -245,7 +245,9 @@ def test_html_js_crawl_fallback_when_openapi_absent() -> None:
     assert req_url == "https://target.example/login"
     assert params is None and json_data is None and files_data is None
     assert content_data is None and header_data is None
-    assert form_data == {"username": "' OR 1=1--"}
+    # Hidden csrfmiddlewaretoken của form được giữ vào extra_fields
+    # (đợt 3) nên form_data mang kèm token như trình duyệt thật.
+    assert form_data == {"username": "' OR 1=1--", "csrfmiddlewaretoken": "tok123"}
 
 
 def test_recon_endpoint_and_invalid_url_rejection() -> None:
