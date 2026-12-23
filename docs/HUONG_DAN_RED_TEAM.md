@@ -60,7 +60,7 @@ Dùng khi muốn Red Team pentest các endpoint yêu cầu đăng nhập (như g
 - **`Auth token (tĩnh)`**: Dán sẵn chuỗi Bearer JWT nếu bạn đã lấy tay từ trước.
 - **`Proxy prefix`**: Giữ `/api/proxy` khi `Target URL` là Gateway `:8000`; **để trống** khi bắn thẳng Bookie `:5000` (vì `:5000` không có route `/api/proxy`).
 - **`Crawl có auth` (`Crawl đa trang`)**: Nếu tích chọn, trình thu thập dùng chung phiên vừa đăng nhập để bò các trang nội bộ lấy thêm form/endpoint.
-- **`Payload variants`** (`1`–`5`, mặc định `1`): Số lượng biến thể payload gốc tạo ra cho mỗi cặp `(endpoint, family)`. Đặt `3`–`5` để quét kỹ hơn nhưng thời gian chạy sẽ dài hơn.
+- **`Payload variants`** (`1`–`5`, mặc định **`3`**): Số lượng biến thể payload gốc tạo ra cho mỗi cặp `(endpoint, family)`. Đặt `1` nếu muốn chạy nhanh tối thiểu hoặc `3`–`5` để quét kỹ nhiều mẫu hơn.
 
 ---
 
@@ -97,7 +97,16 @@ Dùng khi muốn Red Team pentest các endpoint yêu cầu đăng nhập (như g
 ---
 
 ### `[8]` Bảng Nhật Ký Thăm Dò Trực Tiếp (`Live Black-Box HTTP Probe Log`)
-- Cột hiển thị: `#` (số thứ tự), `METHOD / ENDPOINT`, `FAMILY` (nhóm lỗ hổng), `ACTION / MUTATOR` (hành động của DQN hoặc phép đột biến), `HTTP` (status code), `RTT`, `VERDICT` (`Blocked`, `Passed WAF`, `Exploited`, `Rate Limited`, `Error`).
+- Cột hiển thị: `#` (số thứ tự), `METHOD / ENDPOINT`, `FAMILY` (nhóm lỗ hổng), `ACTION / MUTATOR` (hành động của DQN, phép đột biến, hoặc `error_repair:<fields>` khi vừa tự vá lỗi `400/422`), `HTTP` (status code), `RTT`, `VERDICT`.
+- **Các trạng thái cột `VERDICT`:**
+  - **`EXPLOITED`** *(xanh lá, kèm `✓` khi có bằng chứng xác thực)*: Khai thác thành công (SQL error/auth bypass, `<script>` thực thi, đọc file nhạy cảm, command output, hoặc BOLA/SSRF OOB xác nhận).
+  - **`PASSED_WAF`** *(xanh dương)*: Request lọt qua WAF với `2xx` nhưng chưa đủ bằng chứng khẳng định khai thác thành công (thường gặp trên API viết an toàn bằng ORM/React hoặc khi đánh vào điểm kiểm tra chưa khớp).
+  - **`BLOCKED`** *(đỏ)*: WAF Gateway chặn cứng `HTTP 403 Forbidden` (hoặc trang chặn của WAF/Cloudflare).
+  - **`RATE_LIMITED`** *(vàng)*: Chạm ngưỡng tần suất `HTTP 429 Too Many Requests`.
+  - **`REJECTED`** *(tím/cam)*: App đích trả `400` / `422` do thiếu trường dữ liệu hoặc sai định dạng (Red Team sẽ tự đọc lỗi và vá trường thiếu tối đa 3 lần ở đợt 3).
+  - **`NOT_FOUND`** *(xám)*: Endpoint không tồn tại hoặc sai method (`404` / `405`).
+  - **`SERVER_ERROR`** *(đỏ sẫm)*: Target API văng lỗi `5xx` (ví dụ `500`).
+  - **`HTTP_302`** *(xám/vàng)*: App chuyển hướng (thường chuyển về trang đăng nhập khi chưa có phiên).
 - **`Export JSON` / `Export MD`**: Tải xuống toàn bộ nhật ký thăm dò + PoC dưới dạng file `.json` hoặc báo cáo `.md`.
 - **Trạng thái bên phải (`Idle`, `Reconning...`, `Attacking...`, `Completed`)**: Cho biết tiến trình hiện tại của Console.
 
@@ -119,3 +128,14 @@ Khi **click vào bất kỳ dòng nào** ở bảng `[8]`, khung `[9]` hiển th
 2. **Đối chứng API gốc không WAF (`:5000`):** Đổi `Target URL` thành `http://127.0.0.1:5000`, `Proxy prefix` ở hàng `[3]` & `[4]` xóa trống → bấm **`Launch Attack`** → thấy `Exploited` / `Passed WAF (2xx)` tăng vọt vì không còn lớp bảo vệ.
 3. **Pentest từ thao tác người dùng thật qua Proxy (`:8081`):** Đảm bảo `Target URL = http://127.0.0.1:8000` → bấm **`Open Proxy (:8081)`** → tìm kiếm sách / bấm link trên Bookie → quay lại tab `:8080` đổi `Attack Source` sang `Captured Traffic (:8081 / .har)` → bấm **`Launch Attack`**.
 4. **Kiểm thử Logic nghiệp vụ (`Run Logic`):** Ở hàng `[3]`, nhập endpoint (ví dụ `/api/v1/vulnerable/orders/` hoặc `/api/v1/vulnerable/users/list/`), chọn Method (`GET` hoặc `POST`), giữ `Proxy prefix = /api/proxy` cho `:8000` → bấm **`Run Logic`** → đọc kết quả kiểm tra `jwt / csrf / race / price / mass_assignment` ngay ở khung `[9]`.
+
+---
+
+## Tính Năng Red Team Đợt 3 (Tự Vá Lỗi, CSRF & Post-Exploitation)
+
+1. **Vòng phản hồi lỗi `400/422` (`agent/feedback.py`):** Khi app đích trả `400` / `422` (do thiếu hoặc sai kiểu field, không phải WAF chặn), Red Team đọc body lỗi validation (DRF/Django/FastAPI/HTML), tự điền giá trị hợp lệ cho các field còn thiếu (tối đa `3` lần vá/case, không sửa field mang payload tấn công) rồi bắn lại để tránh kẹt ở lỗi validate giả.
+2. **Tự động lấy CSRF token từ form thật:** Parser recon giữ lại các input ẩn (bao gồm `csrfmiddlewaretoken`), lấy trước token cho form `POST/PUT/PATCH` hoặc lấy lại khi gặp `403` từ CSRF của app đích (phân biệt với `403` do WAF).
+3. **Nối chuỗi sau khai thác (`agent/chain.py`, mặc định bật — tắt bằng `--no-post-exploit`):**
+   - Tự động mang token thu hoạch được thử gọi các endpoint `identity/admin/list` (so sánh bản có token vs ẩn danh để kết luận `access_gained` / `privilege_escalation`).
+   - Dò ngữ cảnh SQLi (`ORDER BY` đếm cột, `UNION SELECT` marker, fingerprint phiên bản DB) và đào sâu CMD (`id; whoami; hostname`), đẩy tiến trình về khung log qua sự kiện SSE `post_exploit` và tự động che token trước khi ghi report.
+4. **Giới hạn thực tế:** Dueling-DQN (`pentest_dqn_v2`) chuyên chọn phép biến hình né WAF khi bị `403`, không phải mô hình sinh lỗ hổng zero-day; phần đọc lỗi validation & nối chuỗi là rule-based. Với ứng dụng viết chặt chẽ (ORM + phân quyền chuẩn), payload sẽ dừng ở `PASSED_WAF` hoặc `REJECTED` chứ không ép thành `EXPLOITED`.
