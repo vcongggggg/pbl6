@@ -9,6 +9,7 @@ các case chưa có kết quả (campaign bị ngắt giữa chừng), rồi g�
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -102,7 +103,24 @@ def redact_secrets(value: Any, _depth: int = 0) -> Any:
         return out
     if isinstance(value, list):
         return [redact_secrets(item, _depth + 1) for item in value]
+    if isinstance(value, str):
+        return redact_text(value)
     return value
+
+
+_SECRET_TEXT_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"]+"),
+    re.compile(r"(?i)((?:password|passwd|api[_-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
+    re.compile(r"(?i)(cookie\s*:\s*)[^\r\n'\"]+"),
+)
+
+
+def redact_text(text: str) -> str:
+    """Che secret trong chuỗi tự do (PoC curl, command, log) trước khi lưu/xuất."""
+    out = str(text or "")
+    for pat in _SECRET_TEXT_PATTERNS:
+        out = pat.sub(r"\1<redacted>", out)
+    return out
 
 
 def severity_for_family(family: str, confirmed: bool) -> str:
@@ -358,7 +376,7 @@ class RunStore:
                     1 if finding.get("confirmed") else 0,
                     str(finding.get("title", "")),
                     json.dumps(redact_secrets(finding.get("evidence") or {}), ensure_ascii=False),
-                    str(finding.get("poc_curl", "")),
+                    redact_text(str(finding.get("poc_curl", ""))),
                     str(finding.get("remediation") or remediation_for_family(str(finding.get("family", "")))),
                 ),
             )
@@ -393,7 +411,8 @@ class RunStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT finding_id, family, severity, endpoint, method, verdict, confirmed, title, evidence_json, poc_curl, remediation"
-                " FROM findings WHERE run_id = ? ORDER BY confirmed DESC, severity, family, endpoint",
+                " FROM findings WHERE run_id = ? ORDER BY confirmed DESC, "
+                "CASE UPPER(severity) WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END, family, endpoint",
                 (run_id,),
             ).fetchall()
         return [
@@ -536,7 +555,7 @@ def generate_pentest_report_md(run_data: dict[str, Any]) -> str:
             ev = f.get("evidence") or {}
             if ev:
                 lines.append(f"- **Bằng chứng:** `{json.dumps(redact_secrets(ev), ensure_ascii=False)[:600]}`")
-            poc_curl = f.get("poc_curl") or ""
+            poc_curl = redact_text(str(f.get("poc_curl") or ""))
             if poc_curl:
                 lines.extend(["", "```bash", poc_curl, "```"])
             lines.append("")

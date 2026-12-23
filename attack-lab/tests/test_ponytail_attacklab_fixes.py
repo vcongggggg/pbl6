@@ -445,7 +445,7 @@ def test_csrf_valid_token_accepted_is_still_protected() -> None:
 
 def test_btn_logic_sends_auth_token() -> None:
     html = web_ui._CONSOLES_HTML
-    idx = html.find("btn-logic")
+    idx = html.find('document.getElementById("btn-logic").onclick')
     assert idx != -1
     segment = html[idx:idx + 2000]
     assert "auth_token" in segment

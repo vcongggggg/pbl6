@@ -74,7 +74,7 @@ def test_proxy_502_escapes_html_and_console_showdetail_escapes_fields(monkeypatc
 
     html_src = web_ui_html.CONSOLES_HTML
     assert "&quot;" in html_src and "&#39;" in html_src
-    for expr in ("${esc(p.method)}", "${esc(p.endpoint)}", "${esc(p.status_code)}", "${esc(p.verdict)}", "${esc(p.latency_ms)}", "${esc(p.transformation)}"):
+    for expr in ("${esc(p.method)}", "${esc(p.endpoint)}", "${esc(p.status_code)}", "${esc(p.verdict)}", "${esc(p.latency_ms)}", "${esc(p.action_id || p.action)}", "${esc(p.payload_sent || \"\")}", "${esc(p.body_preview || \"(rỗng)\")}"):
         assert expr in html_src
 
 

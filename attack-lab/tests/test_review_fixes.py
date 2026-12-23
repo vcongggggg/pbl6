@@ -473,16 +473,10 @@ def test_blind_oob_results_persist_into_export() -> None:
     assert 'innerHTML += `<div><b>OOB callback</b>' in script
     assert "blind_oob: blindOobResults" in script
     assert "## Blind / OOB verification" in script
-    # Dòng tóm tắt trong bảng #probe-rows để kết quả blind/oob còn xem được
-    # trực tiếp trên màn hình dù showDetail() của probe sau thay #inspector.
-    blind_block = script[script.index('addEventListener("blind"'):]
-    blind_block = blind_block[:blind_block.index('addEventListener("oob"')]
-    assert 'document.getElementById("probe-rows").appendChild(tr)' in blind_block
-    assert "<td>blind</td>" in blind_block
-    oob_block = script[script.index('addEventListener("oob"'):]
-    oob_block = oob_block[:oob_block.index('addEventListener("done"')]
-    assert 'document.getElementById("probe-rows").appendChild(tr)' in oob_block
-    assert "<td>oob</td>" in oob_block
+    # Studio: kết quả blind/oob hiện qua step timeline (event "step" từ
+    # server) + inspector append, và vẫn vào export qua blindOobResults.
+    assert 'addEventListener("step"' in script
+    assert "renderStepList" in script
 
 
 # ---------------------------------------------------------------------------

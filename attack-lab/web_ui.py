@@ -42,6 +42,7 @@ from agent.chain import run_post_exploitation  # noqa: E402
 from agent.crawler import Crawler, merge_endpoint_dicts  # noqa: E402
 from agent.evasion import EvasionEngine, suggest_chain  # noqa: E402
 from agent.exploits import LogicExploitEngine  # noqa: E402
+from agent.external_tools import run_external_tool, tool_statuses  # noqa: E402
 from agent.feedback import extract_csrf_token, extract_secrets, is_csrf_failure, repair_extra_fields  # noqa: E402
 from agent.oob import (  # noqa: E402
     DELAY_PAYLOADS,
@@ -56,6 +57,7 @@ from agent.recon import APIReconAgent  # noqa: E402
 from agent.store import (  # noqa: E402
     RunStore,
     generate_pentest_report_md,
+    redact_secrets,
     remediation_for_family,
     save_report_files,
     severity_for_family,
@@ -580,6 +582,7 @@ async def get_run_detail(run_id: str, request: Request) -> dict[str, Any]:
             store.close()
     if run_data is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy vòng chạy {run_id}.")
+    run_data = redact_secrets(run_data)
     report_dir = _ATTACK_LAB_DIR / "artifacts" / "reports" / run_id
     run_data["report_files"] = {
         "dir": str(report_dir),
@@ -610,6 +613,7 @@ async def download_run_report(
             store.close()
     if run_data is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy vòng chạy {run_id}.")
+    run_data = redact_secrets(run_data)
     if format == "json":
         return JSONResponse(
             content=run_data,
@@ -817,6 +821,65 @@ class AttackTokenRequest(BaseModel):
     retries: int = Field(default=1, ge=0, le=3)
     concurrency: int = Field(default=1, ge=1, le=10)
     auth_session_id: str | None = Field(default=None, max_length=64)
+    external_tools: list[str] = Field(default_factory=list, max_length=8)
+    external_profile: str = Field(default="safe", pattern="^(safe|full)$")
+    external_wordlist: str | None = Field(default=None, max_length=512)
+    external_timeout_s: int = Field(default=180, ge=10, le=600)
+
+
+class ToolsRunRequest(BaseModel):
+    target_url: str = Field(..., min_length=1, max_length=512)
+    tools: list[str] = Field(..., min_length=1, max_length=8)
+    profile: str = Field(default="safe", pattern="^(safe|full)$")
+    wordlist: str | None = Field(default=None, max_length=512)
+    timeout_s: int = Field(default=180, ge=10, le=600)
+    auth_session_id: str | None = Field(default=None, max_length=64)
+
+
+def _external_headers(auth_session: AuthSession | None) -> dict[str, str]:
+    return auth_session.auth_headers() if auth_session is not None else {}
+
+
+def _default_wordlist() -> str:
+    return str(_ATTACK_LAB_DIR / "wordlists" / "api-common.txt")
+
+
+def _default_spec_path() -> str:
+    return str(_ATTACK_LAB_DIR / "scenarios" / "vulnerable_openapi_spec.json")
+
+
+@app.get("/api/tools/status")
+async def external_tools_status(request: Request) -> dict[str, Any]:
+    """Trạng thái cài đặt công cụ ngoài cho panel Studio."""
+    _check_red_api_access(request, check_csrf=False)
+    tools = await asyncio.to_thread(tool_statuses)
+    return {"count": len(tools), "tools": tools, "default_wordlist": _default_wordlist()}
+
+
+@app.post("/api/tools/run")
+async def run_external_tools(req: ToolsRunRequest, request: Request) -> dict[str, Any]:
+    """Chạy độc lập các công cụ ngoài đã chọn (demo từng công cụ trong Studio)."""
+    _check_red_api_access(request)
+    target = validate_http_url(req.target_url)
+    auth_session: AuthSession | None = None
+    if req.auth_session_id:
+        _prune_auth_sessions()
+        with _AUTH_SESSIONS_LOCK:
+            sess = _AUTH_SESSIONS.get(req.auth_session_id)
+        if sess is None:
+            raise HTTPException(status_code=401, detail="auth_session_id không tồn tại hoặc đã hết hạn.")
+        auth_session = sess["auth"]
+    headers = _external_headers(auth_session)
+    wordlist = (req.wordlist or "").strip() or _default_wordlist()
+    results = []
+    for tool in req.tools:
+        result = await asyncio.to_thread(
+            run_external_tool, tool, target,
+            profile=req.profile, wordlist=wordlist, headers=headers,
+            spec_path=_default_spec_path(), timeout_s=req.timeout_s,
+        )
+        results.append(result)
+    return {"target_url": target, "results": results}
 
 
 @app.post("/api/attack/token")
@@ -916,6 +979,10 @@ async def attack_stream(
         retries = int(p.get("retries", 1))
         concurrency = int(p.get("concurrency", 1))
         auth_session_id = p.get("auth_session_id")
+        external_tools = [str(t).lower() for t in (p.get("external_tools") or [])]
+        external_profile = p.get("external_profile", "safe")
+        external_wordlist = (p.get("external_wordlist") or "").strip() or _default_wordlist()
+        external_timeout_s = int(p.get("external_timeout_s", 180))
     else:
         # Wave 7 #9: /api/attack/stream bắt buộc stream_token (single-use,
         # cấp qua POST /api/attack/token). Không còn nhánh chạy trực tiếp
@@ -1109,6 +1176,66 @@ async def attack_stream(
                 },
             ),
         )
+
+        # ---- Công cụ chuẩn ngành bên ngoài (Nuclei/ffuf/Katana/Dalfox/...) ----
+        _ext_headers = _external_headers(auth_session)
+        _case_endpoints: list[str] = []
+        for _c in selected_cases:
+            _ep = str(_c.get("endpoint") or "")
+            _param = str(_c.get("param_name") or "")
+            if _ep and _param and str(_c.get("request_type") or "query") == "query" and "?" not in _ep:
+                _ep = f"{_ep}?{_param}=test"
+            if _ep:
+                _case_endpoints.append(_ep)
+
+        async def _external_phase(tool_names: list[str]):
+            """Chạy từng công cụ ngoài, phát step SSE + gom finding vào report."""
+            for _tool in tool_names:
+                if _tool not in external_tools:
+                    continue
+                _stage = "recon" if _tool in ("ffuf", "katana") else ("verify" if _tool == "interactsh" else "scan")
+                yield _sse_frame("step", _make_step(
+                    _stage, _tool, f"Công cụ ngoài: {_tool}", "running",
+                    step_key=f"external-{_tool}",
+                    reasoning=f"Đang chạy {_tool} trên {target} (profile {external_profile})...",
+                    input_data={"target_url": target, "profile": external_profile},
+                ))
+                _scan_target = target
+                if _tool == "schemathesis":
+                    _prefix = auth_session.proxy_prefix if auth_session is not None else ("/api/proxy" if ":8000" in target else "")
+                    _scan_target = target.rstrip("/") + ("/" + _prefix.strip("/") if _prefix else "")
+                _result = await asyncio.to_thread(
+                    run_external_tool, _tool, _scan_target,
+                    profile=external_profile, wordlist=external_wordlist,
+                    headers=_ext_headers, endpoints=_case_endpoints,
+                    spec_path=_default_spec_path(), timeout_s=external_timeout_s,
+                )
+                _findings = _result.get("findings") or []
+                studio_findings.extend(_findings)
+                _eps = _result.get("endpoints") or []
+                _status = str(_result.get("status") or "error")
+                _step_status = "finding" if _findings else ("done" if _status == "ok" else "error")
+                _reason = (
+                    f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới."
+                    if _status == "ok" else str(_result.get("error") or _status)
+                )
+                yield _sse_frame("external_tool", _result)
+                yield _sse_frame("step", _make_step(
+                    _stage, _tool, f"Công cụ ngoài: {_tool}", _step_status,
+                    step_key=f"external-{_tool}",
+                    duration_ms=float(_result.get("duration_ms") or 0.0),
+                    reasoning=_reason,
+                    input_data={"target_url": _scan_target, "profile": external_profile,
+                                "command": " ".join(_result.get("command_redacted") or [])},
+                    output_data={"status": _status, "findings": _findings, "endpoints": _eps[:100],
+                                 "payload_url": _result.get("payload_url", ""),
+                                 "raw_tail": _result.get("raw_tail", ""), "error": _result.get("error", "")},
+                    finding_count=len(_findings),
+                ))
+
+        async for _frame in _external_phase(["katana", "ffuf"]):
+            yield _frame
+
         # Bộ đếm tổng dùng chung cho mọi case (stream song song cập nhật
         # trực tiếp — mỗi phép += là một biểu thức sync nên an toàn trong asyncio).
         totals: dict[str, Any] = {
@@ -1723,7 +1850,8 @@ async def attack_stream(
                     reason = f"Hoàn tất {len(probe_evs)} lượt thử với trạng thái cuối {verdict_final}."
 
                 if finalize and is_finding:
-                    confirmed_flag = verdict_final in ("EXPLOITED", "BYPASSED_REDACTED")
+                    # BYPASSED_REDACTED = qua được nhưng WAF đã che nội dung, chưa xác nhận khai thác.
+                    confirmed_flag = verdict_final == "EXPLOITED"
                     studio_findings.append({
                         "finding_id": f"{family_c[:6].lower()}-{len(studio_findings) + 1}",
                         "family": family_c,
@@ -1736,8 +1864,8 @@ async def attack_stream(
                         "evidence": {
                             "status_code": last.get("status_code"),
                             "action": last.get("action"),
-                            "payload": last.get("payload"),
-                            "response_preview": str(last.get("response_preview") or "")[:400],
+                            "payload": last.get("payload_sent"),
+                            "response_preview": str(last.get("body_preview") or "")[:400],
                         },
                         "poc_curl": str(last.get("poc_curl") or ""),
                         "remediation": remediation_for_family(family_c),
@@ -1762,13 +1890,13 @@ async def attack_stream(
                             {
                                 "round": p.get("round"),
                                 "attempt": p.get("attempt"),
-                                "action": p.get("action"),
-                                "payload": p.get("payload"),
+                                "action": p.get("action_id"),
+                                "payload": p.get("payload_sent"),
                                 "status_code": p.get("status_code"),
                                 "verdict": p.get("verdict"),
                                 "latency_ms": p.get("latency_ms"),
-                                "dqn_rankings": p.get("dqn_rankings") or [],
-                                "response_preview": str(p.get("response_preview") or "")[:300],
+                                "dqn_rankings": p.get("q_ranking") or [],
+                                "response_preview": str(p.get("body_preview") or "")[:300],
                                 "poc_curl": str(p.get("poc_curl") or ""),
                             }
                             for p in probe_evs
@@ -1778,6 +1906,26 @@ async def attack_stream(
                 )
 
             def _collect_aux_step(ev_name: str, ev_data: dict[str, Any]) -> dict[str, Any] | None:
+                _aux_hit = (
+                    (ev_name == "blind" and bool(ev_data.get("confirmed")))
+                    or (ev_name in ("oob", "dns_oob") and bool(ev_data.get("hit")))
+                    or (ev_name == "post_exploit" and bool(ev_data.get("access_gained")))
+                )
+                if _aux_hit:
+                    _fam = str(ev_data.get("family") or {"blind": "SQLI_BLIND", "oob": "SSRF_OOB", "dns_oob": "OOB_DNS", "post_exploit": "POST_EXPLOIT"}.get(ev_name, ev_name)).upper()
+                    studio_findings.append({
+                        "finding_id": f"{ev_name}-{len(studio_findings) + 1}",
+                        "family": _fam,
+                        "severity": severity_for_family(_fam, True),
+                        "endpoint": str(ev_data.get("endpoint") or ""),
+                        "method": "GET",
+                        "verdict": "EXPLOITED",
+                        "confirmed": True,
+                        "title": f"{_fam} xác nhận qua {ev_name} tại {ev_data.get('endpoint', '')}",
+                        "evidence": {k: v for k, v in ev_data.items() if k not in ("access_gained",)},
+                        "poc_curl": "",
+                        "remediation": remediation_for_family(_fam),
+                    })
                 if ev_name == "blind":
                     hit = bool(ev_data.get("confirmed"))
                     return _make_step(
@@ -1897,6 +2045,10 @@ async def attack_stream(
                         _t.cancel()
                     if pending and not isinstance(sys.exception(), GeneratorExit):
                         await asyncio.gather(*_tasks, return_exceptions=True)
+
+
+        async for _frame in _external_phase(["nuclei", "dalfox", "schemathesis", "interactsh"]):
+            yield _frame
 
         avg_lat_final = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
         final_summary: dict[str, Any] = {

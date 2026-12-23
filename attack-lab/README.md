@@ -287,6 +287,45 @@ giới hạn:
   (request hợp lệ nhưng không xác nhận được khai thác) thay vì bắn
   lặp vô ích.
 
+
+## Công cụ chuẩn ngành trong Red Team Studio (External Tools)
+
+Studio (`web_ui.py` :8080) gọi trực tiếp các công cụ kiểm thử chuẩn ngành
+qua lớp adapter `agent/external_tools.py`: **Nuclei** (template
+CVE/misconfig/exposure), **ffuf** + **Katana** (dò endpoint/crawl),
+**Dalfox** (XSS), **Schemathesis** (fuzz OpenAPI), **Interactsh**
+(callback OOB). ZAP mới hiển thị trạng thái cài đặt; Burp/Caido dùng thủ
+công rồi export `.har` import vào Studio; sqlmap đã tích hợp sẵn qua
+`sqlmapapi` như mô tả ở trên.
+
+- **Cài trên Windows:** chạy
+  `powershell -ExecutionPolicy Bypass -File attack-lab\tools\install-tools.ps1`
+  (Go + Nuclei/Katana/Interactsh + ffuf + Dalfox + Schemathesis + ZAP,
+  tự thêm `%USERPROFILE%\go\bin` vào PATH, cập nhật template Nuclei).
+- **Dùng trong Studio:** panel "Công cụ chuẩn ngành" hiện trạng thái
+  đã/chưa cài từng công cụ. Tick công cụ rồi bấm **Bắt đầu vòng chạy**
+  để chạy kèm campaign (Katana/ffuf ở pha recon, Nuclei/Dalfox/
+  Schemathesis/Interactsh sau pha probe), hoặc **Chạy riêng công cụ đã
+  chọn** để demo từng công cụ. Kết quả hiện thành step trong timeline,
+  finding vào báo cáo pentest (Markdown/JSON) của vòng chạy.
+- **API:** `GET /api/tools/status`, `POST /api/tools/run`
+  (`{target_url, tools, profile, wordlist, timeout_s, auth_session_id}`),
+  và `external_tools/external_profile/external_wordlist/external_timeout_s`
+  trong `POST /api/attack/token`.
+- **Đo đúng cách khi demo:** chạy hai lượt — qua WAF
+  `http://127.0.0.1:8000` (403 là bằng chứng WAF chặn) và thẳng API gốc
+  `http://127.0.0.1:5000` (lỗ hổng thật của app) — rồi so sánh. ffuf nên
+  discovery thẳng `:5000` để tránh nhiễu 403 của WAF. Wordlist mặc định
+  `attack-lab/wordlists/api-common.txt`; có thể trỏ SecLists ngoài repo.
+- **An toàn vận hành:** subprocess list argv không shell, timeout cứng,
+  kẹp trần rate/concurrency, header xác thực bị che trong command/report,
+  công cụ chưa cài chỉ báo `missing` kèm lệnh cài chứ không làm sập
+  campaign. Đường dẫn binary ghi đè bằng env `RED_TOOL_<TÊN>_PATH`.
+  Finding của công cụ ngoài không tự tính là bypass WAF — verdict vẫn do
+  telemetry WAF + xác nhận khai thác của nhóm quyết định. Interactsh dùng
+  server công khai nên callback rời khỏi lab; hôm bảo vệ ưu tiên OOB
+  local (`agent/oob.py`) cho demo chính.
+
 ---
 
 ## Nguyên tắc an toàn:

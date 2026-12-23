@@ -573,6 +573,36 @@ CONSOLES_HTML = """<!doctype html>
             </div>
           </details>
 
+
+          <details class="acc" open>
+            <summary>Công cụ chuẩn ngành (External Tools)</summary>
+            <div class="acc-body">
+              <div id="tools-list" style="font-size:12px;color:var(--fg-muted)">Đang kiểm tra công cụ đã cài...</div>
+              <div class="row-2" style="margin-top:8px">
+                <div class="field">
+                  <label for="external_profile">Profile</label>
+                  <select id="external_profile">
+                    <option value="safe">An toàn (demo)</option>
+                    <option value="full">Đầy đủ (+CVE)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="external_timeout">Timeout (giây)</label>
+                  <input id="external_timeout" type="number" min="10" max="600" value="180" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="external_wordlist">Wordlist ffuf (trống = mặc định)</label>
+                <input id="external_wordlist" placeholder="attack-lab/wordlists/api-common.txt" />
+              </div>
+              <button id="btn-tools-run" class="btn btn-sm" style="width:100%">Chạy riêng công cụ đã chọn</button>
+              <div style="font-size:11px;color:var(--fg-muted);margin-top:6px">
+                Tick công cụ rồi bấm <b>Bắt đầu vòng chạy</b> để chạy kèm campaign, hoặc chạy riêng tại đây.
+                Chưa cài thì xem lệnh cài trong tooltip. Cài nhanh: <span class="mono">attack-lab/tools/install-tools.ps1</span>
+              </div>
+            </div>
+          </details>
+
           <details class="acc">
             <summary>Proxy bắt gói &amp; Nâng cao</summary>
             <div class="acc-body">
@@ -823,6 +853,7 @@ CONSOLES_HTML = """<!doctype html>
       probe: "Kiểm thử",
       verify: "Kiểm chứng",
       chain: "Nối chuỗi",
+      scan: "Quét công cụ ngoài",
       report: "Báo cáo",
     };
 
@@ -845,6 +876,69 @@ CONSOLES_HTML = """<!doctype html>
       }
     }
     loadStatus();
+
+    function selectedExternalTools() {
+      return Array.from(document.querySelectorAll(".ext-tool:checked")).map(el => el.value);
+    }
+
+    async function loadToolsStatus() {
+      const box = document.getElementById("tools-list");
+      try {
+        const res = await apiFetch("/api/tools/status");
+        const d = await res.json();
+        box.innerHTML = (d.tools || []).map(t => `
+          <label class="check-row" title="${esc(t.installed ? (t.path + " " + (t.version || "")) : ("Cài: " + t.install_hint))}">
+            <input type="checkbox" class="ext-tool" value="${esc(t.tool)}" ${t.runnable ? "" : "disabled"} />
+            <span>${esc(t.label)}</span>
+            <span class="badge ${t.installed ? "b-done" : "b-error"}" style="margin-left:auto">${t.installed ? "đã cài" : "chưa cài"}</span>
+          </label>`).join("");
+      } catch {
+        box.textContent = "Không đọc được trạng thái công cụ.";
+      }
+    }
+    loadToolsStatus();
+
+    document.getElementById("btn-tools-run").onclick = async () => {
+      const tools = selectedExternalTools();
+      if (!tools.length) { document.getElementById("run-state").textContent = "Tick ít nhất 1 công cụ"; return; }
+      const target_url = document.getElementById("target_url").value.trim();
+      document.getElementById("run-state").textContent = "Đang chạy công cụ ngoài...";
+      try {
+        const authResult = await loginIfNeeded(target_url);
+        const res = await apiFetch("/api/tools/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_url, tools,
+            profile: document.getElementById("external_profile").value,
+            wordlist: document.getElementById("external_wordlist").value.trim() || null,
+            timeout_s: Number(document.getElementById("external_timeout").value) || 180,
+            auth_session_id: authResult.ok ? authResult.session_id : null,
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) { document.getElementById("run-state").textContent = d.detail || "Lỗi chạy công cụ"; return; }
+        (d.results || []).forEach(r => {
+          const findings = r.findings || [];
+          currentFindings.push(...findings);
+          stepList.push({
+            step_index: stepList.length + 1,
+            stage: "scan", tool: r.tool,
+            title: `Công cụ ngoài: ${r.tool}`,
+            status: findings.length ? "finding" : (r.status === "ok" ? "done" : "error"),
+            duration_ms: r.duration_ms || 0,
+            reasoning: r.status === "ok" ? `${r.tool}: ${findings.length} finding, ${(r.endpoints || []).length} endpoint.` : (r.error || r.status),
+            input: { target_url, command: (r.command_redacted || []).join(" ") },
+            output: r, finding_count: findings.length,
+          });
+        });
+        selectedStepIdx = stepList.length - 1;
+        renderStepList(); updateProgress(true); selectStep(selectedStepIdx); renderReportTab();
+        document.getElementById("run-state").textContent = "Công cụ ngoài xong";
+      } catch (err) {
+        document.getElementById("run-state").textContent = "Lỗi chạy công cụ";
+      }
+    };
 
     async function refreshCaptureCount() {
       try {
@@ -1080,12 +1174,12 @@ CONSOLES_HTML = """<!doctype html>
         </div>
       `;
       document.getElementById("inspector-exec").innerHTML = `
-        <div class="card"><div class="card-title">Payload</div><pre>${esc(p.payload || "")}</pre></div>
+        <div class="card"><div class="card-title">Payload</div><pre>${esc(p.payload_sent || "")}</pre></div>
         ${p.poc_curl ? `<div class="card"><div class="card-title">curl</div><pre>${esc(p.poc_curl)}</pre></div>` : ""}
       `;
-      const ranks = (p.dqn_rankings || []).map(r => `${r.selected ? "▸" : "·"} ${r.action} (Q=${r.q_value})`).join("\\n");
+      const ranks = (p.q_ranking || []).map(r => `${r.selected ? "▸" : "·"} ${r.action} (Q=${r.q_value})`).join("\\n");
       document.getElementById("inspector-result").innerHTML = `
-        <div class="card"><div class="card-title">Phản hồi</div><pre>${esc(p.response_preview || "(rỗng)")}</pre></div>
+        <div class="card"><div class="card-title">Phản hồi</div><pre>${esc(p.body_preview || "(rỗng)")}</pre></div>
         ${ranks ? `<div class="card"><div class="card-title">Xếp hạng AI (DQN)</div><pre>${esc(ranks)}</pre></div>` : ""}
       `;
       switchInsTab("overview");
@@ -1242,6 +1336,10 @@ CONSOLES_HTML = """<!doctype html>
         jitter_ms: Number(jitter_ms) || 0,
         blind, oob, auth_session_id, crawl,
         payload_variants, retries, concurrency, oob_dns_domain, oob_dns_port,
+        external_tools: selectedExternalTools(),
+        external_profile: document.getElementById("external_profile").value,
+        external_wordlist: document.getElementById("external_wordlist").value.trim() || null,
+        external_timeout_s: Number(document.getElementById("external_timeout").value) || 180,
       };
       if (spec_url) tokenBody.spec_url = spec_url;
 

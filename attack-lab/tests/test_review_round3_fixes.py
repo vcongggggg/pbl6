@@ -456,7 +456,7 @@ def test_console_html_wires_round2_features() -> None:
     assert "/api/runs" in html
     # Mật khẩu/token không còn đi qua URL stream: khối streamPayload gửi qua
     # POST /api/attack/token (stream_token=...) và không chứa auth_pass/auth_token.
-    qs_block = re.search(r"const streamPayload = \{(.*?)\};", html, re.S)
+    qs_block = re.search(r"const tokenBody = \{(.*?)\};", html, re.S)
     assert qs_block is not None
     assert "auth_pass" not in qs_block.group(1)
     assert "auth_token" not in qs_block.group(1)

@@ -1,0 +1,160 @@
+"""Test adapter công cụ ngoài của Red Team Studio (parser, missing, redaction,
+fake binary end-to-end, API status/run, store report redaction)."""
+
+from __future__ import annotations
+
+import json
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+_ATTACK_LAB = Path(__file__).resolve().parents[1]
+if str(_ATTACK_LAB) not in sys.path:
+    sys.path.insert(0, str(_ATTACK_LAB))
+
+import web_ui  # noqa: E402
+from agent import external_tools as ext  # noqa: E402
+from agent.store import RunStore, save_report_files  # noqa: E402
+
+
+def test_parse_nuclei_jsonl() -> None:
+    text = json.dumps({
+        "template-id": "exposed-panel",
+        "info": {"name": "Exposed Panel", "severity": "medium", "tags": ["exposure"]},
+        "matched-at": "http://127.0.0.1:8000/api/proxy/admin",
+        "type": "http",
+    })
+    findings = ext.parse_nuclei_jsonl(text + "\nnot-json\n")
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "MEDIUM"
+    assert findings[0]["endpoint"] == "/api/proxy/admin"
+    assert findings[0]["confirmed"] is False  # finding ngoài không tự tính bypass
+
+
+def test_parse_ffuf_and_katana_endpoints() -> None:
+    ffuf = json.dumps({"results": [
+        {"url": "http://127.0.0.1:5000/api/users", "status": 200},
+        {"url": "http://127.0.0.1:5000/admin", "status": 403},
+    ]})
+    assert ext.parse_ffuf_json(ffuf) == ["/admin", "/api/users"]
+    katana = "\n".join([
+        json.dumps({"request": {"endpoint": "http://127.0.0.1:5000/api/books/search/?q=a"}}),
+        "http://127.0.0.1:5000/login",
+    ])
+    assert ext.parse_katana_jsonl(katana) == ["/api/books/search/?q=a", "/login"]
+
+
+def test_parse_dalfox_and_interactsh() -> None:
+    dalfox = json.dumps({"url": "http://127.0.0.1:8000/search?q=x", "param": "q",
+                         "payload": "<svg onload=alert(1)>", "severity": "high"})
+    findings = ext.parse_dalfox_output(dalfox)
+    assert findings[0]["family"] == "XSS"
+    assert findings[0]["evidence"]["param"] == "q"
+    oob = json.dumps({"protocol": "dns", "remote-address": "127.0.0.1", "timestamp": "t"})
+    hits = ext.parse_interactsh_jsonl(oob)
+    assert hits[0]["confirmed"] is True
+    assert hits[0]["family"] == "OOB_DNS"
+
+
+def test_missing_tool_returns_hint_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RED_TOOL_NUCLEI_PATH", "/nonexistent/nuclei-xyz")
+    result = ext.run_external_tool("nuclei", "http://127.0.0.1:8000")
+    assert result["status"] == "missing"
+    assert "go install" in result["error"]
+
+
+def test_redact_text_hides_secrets() -> None:
+    raw = "curl -H 'Authorization: Bearer abcdef123456' -d password=hunter2secret http://x"
+    out = ext.redact_text(raw)
+    assert "abcdef123456" not in out
+    assert "hunter2secret" not in out
+
+
+def _fake_binary(tmp_path: Path, name: str, body: str) -> Path:
+    path = tmp_path / name
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+def test_run_nuclei_with_fake_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Binary giả: ghi 1 finding JSONL vào file sau cờ -o, in version khi -version.
+    script = (
+        'if [ "$1" = "-version" ]; then echo "nuclei 3.0.0-fake"; exit 0; fi\n'
+        'out=""; prev=""\n'
+        'for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done\n'
+        'printf \'%s\\n\' \'{"template-id":"t1","info":{"name":"Fake","severity":"high","tags":["misconfig"]},"matched-at":"http://127.0.0.1:8000/admin"}\' > "$out"\n'
+    )
+    fake = _fake_binary(tmp_path, "nuclei", script)
+    monkeypatch.setenv("RED_TOOL_NUCLEI_PATH", str(fake))
+    result = ext.run_external_tool(
+        "nuclei", "http://127.0.0.1:8000",
+        endpoints=["/api/v1/vulnerable/users/list/"],
+        headers={"Authorization": "Bearer abcdef123456"},
+    )
+    assert result["status"] == "ok"
+    assert len(result["findings"]) == 1
+    assert "abcdef123456" not in " ".join(result["command_redacted"])
+
+
+def test_tools_status_and_run_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RED_API_KEY", raising=False)
+    monkeypatch.setenv("RED_WEB_HOST", "127.0.0.1")
+    client = TestClient(web_ui.app)
+    resp = client.get("/api/tools/status")
+    assert resp.status_code == 200
+    tools = {t["tool"] for t in resp.json()["tools"]}
+    assert {"nuclei", "ffuf", "katana", "dalfox", "schemathesis", "interactsh"} <= tools
+
+    monkeypatch.setenv("RED_TOOL_FFUF_PATH", "/nonexistent/ffuf-xyz")
+    resp = client.post("/api/tools/run", json={
+        "target_url": "http://127.0.0.1:5000", "tools": ["ffuf"],
+    })
+    assert resp.status_code == 200
+    assert resp.json()["results"][0]["status"] == "missing"
+
+
+def test_studio_html_has_external_tools_panel() -> None:
+    html = web_ui._CONSOLES_HTML
+    assert "Công cụ chuẩn ngành" in html
+    assert 'id="btn-tools-run"' in html
+    assert "/api/tools/status" in html
+    assert "external_tools: selectedExternalTools()" in html
+    # Inspector đọc đúng tên trường probe_event của server.
+    assert "p.payload_sent" in html
+    assert "p.body_preview" in html
+    assert "p.q_ranking" in html
+
+
+def test_store_report_redacts_poc_and_cases(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    run_id = store.create_run(
+        {"campaign": "all", "mode": "dqn", "target_url": "http://127.0.0.1:8000"},
+        [{"endpoint": "/x", "extra_fields": {"password": "hunter2secret"}}],
+    )
+    store.save_finding(run_id, {
+        "finding_id": "f1", "family": "SQLI", "severity": "MEDIUM",
+        "endpoint": "/x", "method": "GET", "verdict": "PASSED_WAF",
+        "confirmed": False, "title": "t",
+        "evidence": {"authorization": "Bearer abcdef123456"},
+        "poc_curl": "curl -d password=hunter2secret http://x",
+    })
+    store.save_finding(run_id, {
+        "finding_id": "f2", "family": "XSS", "severity": "CRITICAL",
+        "endpoint": "/y", "method": "GET", "verdict": "EXPLOITED",
+        "confirmed": True, "title": "t2", "evidence": {}, "poc_curl": "",
+    })
+    doc = store.load_run(run_id)
+    store.close()
+    assert doc is not None
+    # Severity cao nhất đứng trước (không xếp theo alphabet).
+    assert doc["findings"][0]["severity"] == "CRITICAL"
+    paths = save_report_files(doc, tmp_path / "reports")
+    md = Path(paths["md"]).read_text(encoding="utf-8")
+    js = Path(paths["json"]).read_text(encoding="utf-8")
+    assert "hunter2secret" not in md
+    assert "hunter2secret" not in js
+    assert "abcdef123456" not in js
