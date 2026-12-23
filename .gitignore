@@ -97,6 +97,8 @@ Thumbs.db
 scratch/
 issue_*_body.txt
 *.tmp
+~$*
+attack-lab/artifacts/reports/
 
 # Benchmark temp datasets
 data/benchmark_*.csv
