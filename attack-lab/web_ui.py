@@ -31,7 +31,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 _ATTACK_LAB_DIR = Path(__file__).resolve().parent
@@ -53,7 +53,13 @@ from agent.oob import (  # noqa: E402
 from agent.pentest_advisor import PentestDQNAdvisor  # noqa: E402
 from agent.poc_generator import PoCGenerator  # noqa: E402
 from agent.recon import APIReconAgent  # noqa: E402
-from agent.store import RunStore  # noqa: E402
+from agent.store import (  # noqa: E402
+    RunStore,
+    generate_pentest_report_md,
+    remediation_for_family,
+    save_report_files,
+    severity_for_family,
+)
 from agent.synthesizer import FALLBACK_TEST_CASES, OpenAPIPayloadSynthesizer  # noqa: E402
 from agent.tools import (  # noqa: E402
     AuthSession,
@@ -557,6 +563,66 @@ async def list_runs(request: Request, limit: int = Query(default=20, ge=1, le=10
     return {"count": len(runs), "runs": runs}
 
 
+@app.get("/api/runs/{run_id}")
+async def get_run_detail(run_id: str, request: Request) -> dict[str, Any]:
+    """Xem chi tiết 1 vòng chạy (timeline các bước + lỗ hổng + đường dẫn báo cáo)."""
+    _check_red_api_access(request, check_csrf=False)
+    if not run_id or any(c not in "0123456789abcdefABCDEF-_" for c in run_id):
+        raise HTTPException(status_code=400, detail="run_id không hợp lệ.")
+    store: RunStore | None = None
+    try:
+        store = RunStore()
+        run_data = store.load_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Không đọc được runs.db: {exc}") from exc
+    finally:
+        if store is not None:
+            store.close()
+    if run_data is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy vòng chạy {run_id}.")
+    report_dir = _ATTACK_LAB_DIR / "artifacts" / "reports" / run_id
+    run_data["report_files"] = {
+        "dir": str(report_dir),
+        "md": str(report_dir / "report.md") if (report_dir / "report.md").exists() else None,
+        "json": str(report_dir / "report.json") if (report_dir / "report.json").exists() else None,
+    }
+    return run_data
+
+
+@app.get("/api/runs/{run_id}/report")
+async def download_run_report(
+    run_id: str,
+    request: Request,
+    format: str = Query(default="md", pattern="^(md|json)$"),
+):
+    """Tải hoặc xem báo cáo pentest của một vòng chạy (Markdown hoặc JSON)."""
+    _check_red_api_access(request, check_csrf=False)
+    if not run_id or any(c not in "0123456789abcdefABCDEF-_" for c in run_id):
+        raise HTTPException(status_code=400, detail="run_id không hợp lệ.")
+    store: RunStore | None = None
+    try:
+        store = RunStore()
+        run_data = store.load_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Không đọc được runs.db: {exc}") from exc
+    finally:
+        if store is not None:
+            store.close()
+    if run_data is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy vòng chạy {run_id}.")
+    if format == "json":
+        return JSONResponse(
+            content=run_data,
+            headers={"Content-Disposition": f'attachment; filename="redteam-report-{run_id}.json"'},
+        )
+    md_text = generate_pentest_report_md(run_data)
+    return PlainTextResponse(
+        content=md_text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="redteam-report-{run_id}.md"'},
+    )
+
+
 class WsProbeRequest(BaseModel):
     ws_url: str = Field(..., min_length=1, max_length=512)
     payload: str = Field(default="PBL6_WS_PROBE", max_length=4096)
@@ -882,6 +948,72 @@ async def attack_stream(
     async def event_gen():
         stream_bias: dict[str, float] = {}
         advisor_lock = asyncio.Lock()
+        studio_steps: list[dict[str, Any]] = []
+        studio_findings: list[dict[str, Any]] = []
+        step_seq = [0]
+        _run_started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        def _make_step(
+            stage: str,
+            tool: str,
+            title: str,
+            status: str,
+            *,
+            step_key: str | None = None,
+            duration_ms: float = 0.0,
+            reasoning: str = "",
+            input_data: dict[str, Any] | None = None,
+            output_data: dict[str, Any] | None = None,
+            finding_count: int = 0,
+        ) -> dict[str, Any]:
+            if step_key:
+                for existing in studio_steps:
+                    if existing.get("step_key") == step_key:
+                        existing.update({
+                            "stage": stage,
+                            "tool": tool,
+                            "title": title,
+                            "status": status,
+                            "duration_ms": round(float(duration_ms), 2),
+                            "reasoning": reasoning,
+                            "input": input_data if input_data is not None else existing.get("input", {}),
+                            "output": output_data if output_data is not None else existing.get("output", {}),
+                            "finding_count": int(finding_count),
+                        })
+                        return existing
+            step_seq[0] += 1
+            step_obj: dict[str, Any] = {
+                "step_key": step_key or f"{stage}-{step_seq[0]}",
+                "step_index": step_seq[0],
+                "stage": stage,
+                "tool": tool,
+                "title": title,
+                "status": status,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "duration_ms": round(float(duration_ms), 2),
+                "reasoning": reasoning,
+                "input": input_data or {},
+                "output": output_data or {},
+                "finding_count": int(finding_count),
+            }
+            studio_steps.append(step_obj)
+            return step_obj
+
+        _recon_tool_init = "TrafficCaptureStore" if source == "captured" else ("Crawler + APIReconAgent" if crawl else "APIReconAgent")
+        yield _sse_frame(
+            "step",
+            _make_step(
+                "recon",
+                _recon_tool_init,
+                "Quét bản đồ API mục tiêu",
+                "running",
+                step_key="recon",
+                reasoning="Đang dò OpenAPI / crawl giao diện mục tiêu...",
+                input_data={"target_url": target, "source": source, "crawl": crawl},
+            ),
+        )
+
+        _t_recon = time.perf_counter()
         if source == "captured":
             captured_cases = _CAPTURE_STORE.to_test_cases(target, campaign=campaign)
             if captured_cases:
@@ -896,6 +1028,7 @@ async def attack_stream(
                 recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
         else:
             recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
+        _recon_ms = (time.perf_counter() - _t_recon) * 1000.0
         selected_cases = _order_cases_deterministically(cases)[:max_cases]
 
         yield _sse_frame(
@@ -923,6 +1056,59 @@ async def attack_stream(
                 "auth",
                 {"logged_in": auth_ok, "has_token": bool(auth_session.token)},
             )
+            yield _sse_frame(
+                "step",
+                _make_step(
+                    "auth",
+                    "AuthSession",
+                    "Đăng nhập & tạo phiên làm việc",
+                    "done" if auth_ok else "error",
+                    step_key="auth",
+                    reasoning="Xác thực trước khi quét để kiểm tra cả các API yêu cầu đăng nhập.",
+                    input_data={"target_url": target, "login_path": auth_session.login_path},
+                    output_data={"logged_in": auth_ok, "has_token": bool(auth_session.token)},
+                ),
+            )
+
+        _recon_tool = "TrafficCaptureStore" if recon_meta.get("spec_source") == "captured_traffic" else ("Crawler + APIReconAgent" if crawl else "APIReconAgent")
+        yield _sse_frame(
+            "step",
+            _make_step(
+                "recon",
+                _recon_tool,
+                "Quét bản đồ API mục tiêu",
+                "done",
+                step_key="recon",
+                duration_ms=_recon_ms,
+                reasoning=(
+                    "Không thấy OpenAPI nên AI dùng danh sách endpoint dự phòng."
+                    if recon_meta.get("used_fallback")
+                    else "Phát hiện danh sách endpoint từ nguồn thực tế để làm đầu vào kiểm thử."
+                ),
+                input_data={"target_url": target, "source": source, "crawl": crawl},
+                output_data={
+                    "spec_source": recon_meta["spec_source"],
+                    "endpoints_discovered": recon_meta["endpoints_discovered"],
+                    "used_fallback": recon_meta["used_fallback"],
+                },
+            ),
+        )
+        yield _sse_frame(
+            "step",
+            _make_step(
+                "plan",
+                "OpenAPIPayloadSynthesizer + PentestDQNAdvisor" if strategy == "dqn" else "OpenAPIPayloadSynthesizer",
+                "AI lập kế hoạch kiểm thử",
+                "done",
+                reasoning=f"Chọn {len(selected_cases)} kịch bản cho chiến dịch '{campaign}' theo chiến lược '{strategy}'.",
+                input_data={"campaign": campaign, "strategy": strategy, "max_cases": max_cases, "payload_variants": payload_variants},
+                output_data={
+                    "cases_synthesized": len(cases),
+                    "cases_selected": len(selected_cases),
+                    "endpoints": [f"{str(c.get('method') or 'GET').upper()} {c.get('endpoint', '')} ({c.get('family', '')})" for c in selected_cases],
+                },
+            ),
+        )
         # Bộ đếm tổng dùng chung cho mọi case (stream song song cập nhật
         # trực tiếp — mỗi phép += là một biểu thức sync nên an toàn trong asyncio).
         totals: dict[str, Any] = {
@@ -1508,13 +1694,176 @@ async def attack_stream(
                     }
                 return ev_data
 
+            def _collect_case_step(case_events: list[tuple[str, dict[str, Any]]], *, step_key: str | None = None, finalize: bool = True) -> dict[str, Any] | None:
+                probe_evs = [d for n, d in case_events if n == "probe"]
+                if not probe_evs:
+                    return None
+                last = probe_evs[-1]
+                first = probe_evs[0]
+                ep = str(first.get("endpoint") or "")
+                method_c = str(first.get("method") or "GET").upper()
+                family_c = str(first.get("family") or "")
+                verdict_final = str(last.get("verdict") or "")
+                total_ms = sum(float(p.get("latency_ms") or 0.0) for p in probe_evs)
+                is_finding = verdict_final in ("EXPLOITED", "BYPASSED_REDACTED", "PASSED_WAF")
+                if not finalize:
+                    step_status = "running"
+                    reason = f"Đang chạy — lượt {len(probe_evs)}: HTTP {last.get('status_code')} ({verdict_final})."
+                elif verdict_final in ("EXPLOITED", "BYPASSED_REDACTED"):
+                    step_status = "finding"
+                    reason = f"Xác nhận vượt WAF / khai thác ({verdict_final}) sau {len(probe_evs)} lượt thử."
+                elif verdict_final == "PASSED_WAF":
+                    step_status = "bypassed"
+                    reason = f"Request đi qua WAF (2xx) sau {len(probe_evs)} lượt thử nhưng chưa có bằng chứng khai thác trực tiếp."
+                elif verdict_final == "BLOCKED":
+                    step_status = "blocked"
+                    reason = f"WAF chặn toàn bộ {len(probe_evs)} lượt thử (403)."
+                else:
+                    step_status = "done"
+                    reason = f"Hoàn tất {len(probe_evs)} lượt thử với trạng thái cuối {verdict_final}."
+
+                if finalize and is_finding:
+                    confirmed_flag = verdict_final in ("EXPLOITED", "BYPASSED_REDACTED")
+                    studio_findings.append({
+                        "finding_id": f"{family_c[:6].lower()}-{len(studio_findings) + 1}",
+                        "family": family_c,
+                        "severity": severity_for_family(family_c, confirmed_flag),
+                        "endpoint": ep,
+                        "method": method_c,
+                        "verdict": verdict_final,
+                        "confirmed": confirmed_flag,
+                        "title": f"{family_c} tại {method_c} {ep}",
+                        "evidence": {
+                            "status_code": last.get("status_code"),
+                            "action": last.get("action"),
+                            "payload": last.get("payload"),
+                            "response_preview": str(last.get("response_preview") or "")[:400],
+                        },
+                        "poc_curl": str(last.get("poc_curl") or ""),
+                        "remediation": remediation_for_family(family_c),
+                    })
+
+                tool_name = "EvasionEngine + PentestDQNAdvisor" if strategy == "dqn" else ("EvasionEngine" if strategy == "random" else "HttpDispatcher (Static)")
+                return _make_step(
+                    "probe",
+                    tool_name,
+                    f"Kiểm thử {family_c}: {method_c} {ep}",
+                    step_status,
+                    step_key=step_key,
+                    duration_ms=total_ms,
+                    reasoning=reason,
+                    input_data={"endpoint": ep, "method": method_c, "family": family_c, "strategy": strategy, "attempts": len(probe_evs)},
+                    output_data={
+                        "verdict": verdict_final,
+                        "status_code": last.get("status_code"),
+                        "confirmed": bool(last.get("confirmed")),
+                        "poc_curl": str(last.get("poc_curl") or ""),
+                        "attempts": [
+                            {
+                                "round": p.get("round"),
+                                "attempt": p.get("attempt"),
+                                "action": p.get("action"),
+                                "payload": p.get("payload"),
+                                "status_code": p.get("status_code"),
+                                "verdict": p.get("verdict"),
+                                "latency_ms": p.get("latency_ms"),
+                                "dqn_rankings": p.get("dqn_rankings") or [],
+                                "response_preview": str(p.get("response_preview") or "")[:300],
+                                "poc_curl": str(p.get("poc_curl") or ""),
+                            }
+                            for p in probe_evs
+                        ],
+                    },
+                    finding_count=1 if is_finding else 0,
+                )
+
+            def _collect_aux_step(ev_name: str, ev_data: dict[str, Any]) -> dict[str, Any] | None:
+                if ev_name == "blind":
+                    hit = bool(ev_data.get("confirmed"))
+                    return _make_step(
+                        "verify",
+                        "BlindVerifier",
+                        f"Kiểm chứng mù (time-based): {ev_data.get('endpoint', '')}",
+                        "finding" if hit else "done",
+                        reasoning="Phát hiện độ trễ bất thường khớp SQLi time-based." if hit else "Không thấy độ trễ bất thường khi thử payload SLEEP.",
+                        input_data={"endpoint": ev_data.get("endpoint"), "delay_s": ev_data.get("delay_s")},
+                        output_data=ev_data,
+                        finding_count=1 if hit else 0,
+                    )
+                if ev_name == "oob":
+                    hit = bool(ev_data.get("hit"))
+                    return _make_step(
+                        "verify",
+                        "OOBCallbackServer",
+                        f"Kiểm chứng ngoại băng HTTP (SSRF): {ev_data.get('endpoint', '')}",
+                        "finding" if hit else "done",
+                        reasoning="Server mục tiêu đã gọi ngược về callback HTTP!" if hit else "Không nhận được callback HTTP trong thời gian chờ.",
+                        input_data={"endpoint": ev_data.get("endpoint"), "callback_url": ev_data.get("callback_url")},
+                        output_data=ev_data,
+                        finding_count=1 if hit else 0,
+                    )
+                if ev_name == "dns_oob":
+                    hit = bool(ev_data.get("hit"))
+                    return _make_step(
+                        "verify",
+                        "DNSCallbackServer",
+                        f"Kiểm chứng ngoại băng DNS ({ev_data.get('family', '')}): {ev_data.get('endpoint', '')}",
+                        "finding" if hit else "done",
+                        reasoning="Nhận được truy vấn DNS ngược từ mục tiêu!" if hit else "Không nhận được truy vấn DNS trong thời gian chờ.",
+                        input_data={"endpoint": ev_data.get("endpoint"), "dns_name": ev_data.get("dns_name")},
+                        output_data=ev_data,
+                        finding_count=1 if hit else 0,
+                    )
+                if ev_name == "post_exploit":
+                    return _make_step(
+                        "chain",
+                        "PostExploitChain",
+                        f"Khai thác nối tiếp: {ev_data.get('endpoint', '')}",
+                        "finding" if ev_data.get("access_gained") else "done",
+                        reasoning="Đã thử dùng kết quả vượt WAF để dò thêm ngữ cảnh / quyền truy cập.",
+                        input_data={"endpoint": ev_data.get("endpoint"), "family": ev_data.get("family")},
+                        output_data=ev_data,
+                        finding_count=len(ev_data.get("access_gained") or []),
+                    )
+                return None
+
             # Dispatch cac case: concurrency=1 chay tuan tu nhu truoc;
             # concurrency>1 chay song song qua semaphore và stamp summary tai
             # thoi diem yield SSE de KPI luon don dieu (A-26).
             if concurrency <= 1:
+                _tool_live = "EvasionEngine + PentestDQNAdvisor" if strategy == "dqn" else ("EvasionEngine" if strategy == "random" else "HttpDispatcher (Static)")
                 for idx_case, case in enumerate(selected_cases):
+                    _case_key = f"case-{idx_case}"
+                    _case_ep = str(case.get("endpoint") or "")
+                    _case_m = str(case.get("method") or "GET").upper()
+                    _case_fam = str(case.get("family") or "")
+                    yield _sse_frame(
+                        "step",
+                        _make_step(
+                            "probe",
+                            _tool_live,
+                            f"Kiểm thử {_case_fam}: {_case_m} {_case_ep}",
+                            "running",
+                            step_key=_case_key,
+                            reasoning="Đang gửi request kiểm thử đầu tiên...",
+                            input_data={"endpoint": _case_ep, "method": _case_m, "family": _case_fam, "strategy": strategy},
+                        ),
+                    )
+                    _case_evs: list[tuple[str, dict[str, Any]]] = []
                     async for ev_name, ev_data in _run_one_case(idx_case, case, totals, round_counter):
-                        yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
+                        stamped = _stamp_event(ev_name, ev_data)
+                        _case_evs.append((ev_name, stamped))
+                        yield _sse_frame(ev_name, stamped)
+                        if ev_name == "probe":
+                            live_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=False)
+                            if live_step is not None:
+                                yield _sse_frame("step", live_step)
+                        aux_step = _collect_aux_step(ev_name, stamped)
+                        if aux_step is not None:
+                            yield _sse_frame("step", aux_step)
+                    case_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=True)
+                    if case_step is not None:
+                        yield _sse_frame("step", case_step)
             else:
                 sem = asyncio.Semaphore(concurrency)
 
@@ -1525,8 +1874,17 @@ async def attack_stream(
                 _tasks = [asyncio.create_task(_run_guarded(i, c)) for i, c in enumerate(selected_cases)]
                 try:
                     for _finished in asyncio.as_completed(_tasks):
+                        _case_evs = []
                         for ev_name, ev_data in await _finished:
-                            yield _sse_frame(ev_name, _stamp_event(ev_name, ev_data))
+                            stamped = _stamp_event(ev_name, ev_data)
+                            _case_evs.append((ev_name, stamped))
+                            yield _sse_frame(ev_name, stamped)
+                            aux_step = _collect_aux_step(ev_name, stamped)
+                            if aux_step is not None:
+                                yield _sse_frame("step", aux_step)
+                        case_step = _collect_case_step(_case_evs)
+                        if case_step is not None:
+                            yield _sse_frame("step", case_step)
                 finally:
                     # Wave 7 #9: hủy task còn chạy trước khi thoát
                     # `async with httpx.AsyncClient` — nếu không, task mồ côi
@@ -1539,17 +1897,69 @@ async def attack_stream(
                         _t.cancel()
                     if pending and not isinstance(sys.exception(), GeneratorExit):
                         await asyncio.gather(*_tasks, return_exceptions=True)
+
+        avg_lat_final = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
+        final_summary: dict[str, Any] = {
+            "sent": totals["sent"],
+            "exploited": totals["exploited"],
+            "passed_waf": totals["passed_waf"],
+            "bypassed": totals["bypassed"],
+            "blocked": totals["blocked"],
+            "rate_limited": totals["rate_limited"],
+            "other": totals["other"],
+            "avg_latency_ms": avg_lat_final,
+        }
+        saved_run_id: str | None = None
+        report_files: dict[str, str] = {}
+        try:
+            _store = RunStore()
+            try:
+                saved_run_id = _store.create_run(
+                    {
+                        "timestamp": _run_started_iso,
+                        "campaign": campaign,
+                        "mode": strategy,
+                        "target_url": target,
+                    },
+                    selected_cases,
+                )
+                for _s in studio_steps:
+                    _store.save_step(saved_run_id, _s)
+                for _f in studio_findings:
+                    _store.save_finding(saved_run_id, _f)
+                _store.update_summary(saved_run_id, final_summary)
+                _run_doc = _store.load_run(saved_run_id)
+                if _run_doc is not None:
+                    report_files = save_report_files(_run_doc)
+            finally:
+                _store.close()
+        except Exception as exc:
+            logger.warning("Không lưu được báo cáo studio vào runs.db: %s", exc)
+
+        yield _sse_frame(
+            "step",
+            _make_step(
+                "report",
+                "RunStore",
+                "Xuất & lưu báo cáo pentest",
+                "done" if saved_run_id else "error",
+                reasoning=(
+                    f"Đã lưu vòng chạy {saved_run_id} ({len(studio_findings)} finding) và xuất report.md / report.json."
+                    if saved_run_id
+                    else "Không thể ghi báo cáo xuống ổ đĩa."
+                ),
+                input_data={"run_id": saved_run_id, "findings": len(studio_findings)},
+                output_data={"run_id": saved_run_id, "report_files": report_files, "summary": final_summary},
+                finding_count=len(studio_findings),
+            ),
+        )
         yield _sse_frame(
             "done",
             {
-                "sent": totals["sent"],
-                "exploited": totals["exploited"],
-                "passed_waf": totals["passed_waf"],
-                "bypassed": totals["bypassed"],
-                "blocked": totals["blocked"],
-                "rate_limited": totals["rate_limited"],
-                "other": totals["other"],
-                "avg_latency_ms": round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0,
+                **final_summary,
+                "run_id": saved_run_id,
+                "findings_count": len(studio_findings),
+                "report_files": report_files,
                 "auth": {
                     "used": auth_session is not None,
                     "logged_in": auth_ok,
@@ -1561,7 +1971,7 @@ async def attack_stream(
     return StreamingResponse(
         event_gen(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 
