@@ -6,11 +6,20 @@ $ErrorActionPreference = "Continue"
 
 function Have($name) { return [bool](Get-Command $name -ErrorAction SilentlyContinue) }
 
-Write-Host "== 1. Go (nen cho Nuclei/Katana/Interactsh) ==" -ForegroundColor Cyan
+Write-Host "== 1. Go (nen cho Nuclei/Katana/Interactsh/ffuf) ==" -ForegroundColor Cyan
 if (-not (Have go)) {
-    winget install --id GoLang.Go -e --accept-source-agreements --accept-package-agreements
-    Write-Host "Da cai Go. Dong va mo lai PowerShell roi chay lai script nay." -ForegroundColor Yellow
-    exit 0
+    if (Have winget) {
+        winget install --id GoLang.Go -e --accept-source-agreements --accept-package-agreements
+    }
+    # Nap lai PATH tu registry roi kiem tra lai that su
+    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+                [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not (Have go)) {
+        Write-Host "Chua cai duoc Go (winget co the dang hong tren may nay)." -ForegroundColor Red
+        Write-Host "Cai tay: tai ban windows-amd64.msi tu https://go.dev/dl/ , cai xong mo lai" -ForegroundColor Yellow
+        Write-Host "PowerShell, kiem tra 'go version' roi chay lai script nay." -ForegroundColor Yellow
+        exit 1
+    }
 }
 go version
 
@@ -29,7 +38,7 @@ go install github.com/projectdiscovery/katana/cmd/katana@latest
 go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest
 
 Write-Host "== 3. ffuf ==" -ForegroundColor Cyan
-if (-not (Have ffuf)) { winget install ffuf.ffuf --accept-source-agreements --accept-package-agreements }
+if (-not (Have ffuf)) { go install github.com/ffuf/ffuf/v2@latest }
 
 Write-Host "== 4. Dalfox (XSS, ban v3) ==" -ForegroundColor Cyan
 if (-not (Have dalfox)) {
@@ -48,7 +57,12 @@ if (-not (Have st)) {
 }
 
 Write-Host "== 6. Tuy chon: OWASP ZAP ==" -ForegroundColor Cyan
-if (-not (Have zap.bat)) { winget install --id ZAP.ZAP -e --accept-source-agreements --accept-package-agreements }
+if (-not (Have zap.bat)) {
+    $wgOk = $false
+    if (Have winget) { winget --version > $null 2>&1; $wgOk = ($LASTEXITCODE -eq 0) }
+    if ($wgOk) { winget install --id ZAP.ZAP -e --accept-source-agreements --accept-package-agreements }
+    else { Write-Host "Bo qua ZAP (winget khong dung duoc tren may nay). ZAP chi la tuy chon, Studio van chay." -ForegroundColor Yellow }
+}
 
 Write-Host "== 7. Cap nhat template Nuclei + kiem tra phien ban ==" -ForegroundColor Cyan
 if (Have nuclei) { nuclei -update-templates; nuclei -version }
