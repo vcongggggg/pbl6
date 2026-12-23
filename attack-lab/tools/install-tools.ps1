@@ -51,9 +51,20 @@ if (-not (Have dalfox)) {
 
 Write-Host "== 5. Schemathesis (fuzz OpenAPI, qua pipx) ==" -ForegroundColor Cyan
 if (-not (Have st)) {
-    py -m pip install --user pipx
-    py -m pipx ensurepath
-    pipx install schemathesis
+    $pyCmd = $null
+    foreach ($cand in @("py", "python", "python3")) {
+        if (Have $cand) { $pyCmd = $cand; break }
+    }
+    if ($pyCmd) {
+        & $pyCmd -m pip install --user pipx
+        & $pyCmd -m pipx ensurepath
+        & $pyCmd -m pipx install schemathesis
+        $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+                    [Environment]::GetEnvironmentVariable("Path", "User") + ";" + $goBin
+    } else {
+        Write-Host "Khong tim thay Python trong PATH (py/python/python3). Cai Python tu python.org" -ForegroundColor Yellow
+        Write-Host "(tick 'Add python.exe to PATH') roi chay lai script nay." -ForegroundColor Yellow
+    }
 }
 
 Write-Host "== 6. Tuy chon: OWASP ZAP ==" -ForegroundColor Cyan
@@ -73,6 +84,15 @@ if (Have st) { st --version }
 if (Have interactsh-client) { interactsh-client -version }
 
 Write-Host ""
+$missing = @()
+foreach ($t in @("nuclei", "katana", "ffuf", "dalfox", "st", "interactsh-client")) {
+    if (-not (Have $t)) { $missing += $t }
+}
+if ($missing.Count -gt 0) {
+    Write-Host ("Con thieu: " + ($missing -join ", ") + " - xem huong dan o cac muc tren, cai xong chay lai script.") -ForegroundColor Yellow
+} else {
+    Write-Host "Du 6 cong cu." -ForegroundColor Green
+}
 Write-Host "Xong. Mo lai PowerShell, chay Studio:  python attack-lab\web_ui.py" -ForegroundColor Green
 Write-Host "Roi mo http://127.0.0.1:8080 - panel 'Cong cu chuan nganh' se hien trang thai tung cong cu."
 Write-Host "Luu y demo: ban qua WAF dung target http://127.0.0.1:8000, ban thang API goc dung http://127.0.0.1:5000 de doi chieu."
