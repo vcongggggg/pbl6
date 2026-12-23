@@ -67,7 +67,17 @@ if (-not (Have st)) {
     }
 }
 
-Write-Host "== 6. Tuy chon: OWASP ZAP ==" -ForegroundColor Cyan
+Write-Host "== 6. sqlmap (qua pip) ==" -ForegroundColor Cyan
+if (-not (Have sqlmap)) {
+    $pyCmd = $null
+    foreach ($cand in @("py", "python", "python3")) {
+        if (Have $cand) { $pyCmd = $cand; break }
+    }
+    if ($pyCmd) { & $pyCmd -m pip install --user sqlmap }
+    else { Write-Host "Khong tim thay Python trong PATH de cai sqlmap." -ForegroundColor Yellow }
+}
+
+Write-Host "== 7. Tuy chon: OWASP ZAP ==" -ForegroundColor Cyan
 if (-not (Have zap.bat)) {
     $wgOk = $false
     if (Have winget) { winget --version > $null 2>&1; $wgOk = ($LASTEXITCODE -eq 0) }
@@ -75,23 +85,24 @@ if (-not (Have zap.bat)) {
     else { Write-Host "Bo qua ZAP (winget khong dung duoc tren may nay). ZAP chi la tuy chon, Studio van chay." -ForegroundColor Yellow }
 }
 
-Write-Host "== 7. Cap nhat template Nuclei + kiem tra phien ban ==" -ForegroundColor Cyan
+Write-Host "== 8. Cap nhat template Nuclei + kiem tra phien ban ==" -ForegroundColor Cyan
 if (Have nuclei) { nuclei -update-templates; nuclei -version }
 if (Have katana) { katana -version }
 if (Have ffuf) { ffuf -V }
 if (Have dalfox) { dalfox --version }
 if (Have st) { st --version }
 if (Have interactsh-client) { interactsh-client -version }
+if (Have sqlmap) { sqlmap --version }
 
 Write-Host ""
 $missing = @()
-foreach ($t in @("nuclei", "katana", "ffuf", "dalfox", "st", "interactsh-client")) {
+foreach ($t in @("nuclei", "katana", "ffuf", "dalfox", "st", "interactsh-client", "sqlmap")) {
     if (-not (Have $t)) { $missing += $t }
 }
 if ($missing.Count -gt 0) {
     Write-Host ("Con thieu: " + ($missing -join ", ") + " - xem huong dan o cac muc tren, cai xong chay lai script.") -ForegroundColor Yellow
 } else {
-    Write-Host "Du 6 cong cu." -ForegroundColor Green
+    Write-Host "Du 7 cong cu." -ForegroundColor Green
 }
 Write-Host "Xong. Mo lai PowerShell, chay Studio:  python attack-lab\web_ui.py" -ForegroundColor Green
 Write-Host "Roi mo http://127.0.0.1:8080 - panel 'Cong cu chuan nganh' se hien trang thai tung cong cu."

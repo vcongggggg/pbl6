@@ -71,6 +71,13 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
         "install_hint": "go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest",
         "stage": "verify",
     },
+    "sqlmap": {
+        "label": "sqlmap — kiểm chứng sâu SQL Injection",
+        "binaries": ["sqlmap"],
+        "version_args": ["--version"],
+        "install_hint": "python -m pip install sqlmap",
+        "stage": "scan",
+    },
     "zap": {
         "label": "OWASP ZAP — proxy/scanner (daemon API, đợt sau)",
         "binaries": ["zap.bat", "zap.sh", "zaproxy"],
@@ -609,12 +616,102 @@ def run_interactsh(*, wait_s: int = 20, timeout_s: int = DEFAULT_TIMEOUT_S) -> d
         return _finish(result, started, 0, stdout or "", stderr or "", False)
 
 
+def parse_sqlmap_output(text: str, url: str = "") -> list[dict[str, Any]]:
+    """Parse output sqlmap: moi diem tiem xac nhan thanh mot finding SQLI."""
+    findings: list[dict[str, Any]] = []
+    dbms = ""
+    m = re.search(r"back-end DBMS:\s*(.+)", text or "")
+    if m:
+        dbms = m.group(1).strip()
+    blocks = re.split(r"Parameter:\s*", text or "")
+    for block in blocks[1:]:
+        head = block.splitlines()[0].strip() if block.splitlines() else ""
+        pm = re.match(r"([^\s(]+)\s*\((\w+)\)", head)
+        param = pm.group(1) if pm else head
+        method = pm.group(2).upper() if pm else "GET"
+        types = re.findall(r"Type:\s*(.+)", block)
+        titles = re.findall(r"Title:\s*(.+)", block)
+        payloads = re.findall(r"Payload:\s*(.+)", block)
+        if not types and not titles:
+            continue
+        findings.append({
+            "finding_id": f"sqlmap-{param}-{len(findings) + 1}",
+            "family": "SQLI",
+            "severity": "HIGH",
+            "endpoint": _path_of(url),
+            "method": method,
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": True,
+            "title": f"[sqlmap] SQL Injection tai tham so '{param}'",
+            "evidence": {
+                "param": param,
+                "types": [t.strip() for t in types],
+                "titles": [t.strip() for t in titles],
+                "payloads": [pl.strip()[:300] for pl in payloads],
+                "dbms": dbms,
+                "url": url,
+            },
+            "poc_curl": "",
+            "remediation": "Dung parameterized query/ORM, khong noi chuoi SQL tu input nguoi dung.",
+        })
+    return findings
+
+
+def run_sqlmap(
+    target_url: str,
+    *,
+    endpoints: list[str] | None = None,
+    headers: dict[str, str] | None = None,
+    profile: str = "safe",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Chay sqlmap CLI truc tiep (khong can daemon sqlmapapi) tren toi da 3 URL co tham so."""
+    binary = find_tool("sqlmap")
+    if not binary:
+        return _missing_result("sqlmap")
+    base = target_url.rstrip("/")
+    urls = []
+    for ep in endpoints or []:
+        if "?" in ep:
+            urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
+    if not urls:
+        prefix = "/api/proxy" if ":8000" in base else ""
+        urls = [base + prefix + "/api/v1/vulnerable/books/search/?q=test"]
+    urls = sorted(set(urls))[:3]
+    level, risk = ("2", "2") if profile == "full" else ("1", "1")
+    per_url_timeout = max(30, int(timeout_s) // max(1, len(urls)))
+    all_findings: list[dict[str, Any]] = []
+    last_argv: list[str] = [binary]
+    outputs: list[str] = []
+    started = time.perf_counter()
+    rc, timed_out = 0, False
+    with tempfile.TemporaryDirectory(prefix="pbl6-sqlmap-") as td:
+        for url in urls:
+            argv = [binary, "-u", url, "--batch", "--disable-coloring",
+                    "--level", level, "--risk", risk, "--threads", "4",
+                    "--timeout", "10", "--retries", "1",
+                    "--output-dir", td, "--flush-session"]
+            header_blob = "\n".join(f"{k}: {v}" for k, v in (headers or {}).items() if v)
+            if header_blob:
+                argv += ["--headers", header_blob]
+            last_argv = argv
+            rc, stdout, stderr, to = _run_argv(argv, per_url_timeout)
+            timed_out = timed_out or to
+            outputs.append(stdout + "\n" + stderr)
+            all_findings += parse_sqlmap_output(stdout + "\n" + stderr, url)
+    result = _base_result("sqlmap", last_argv)
+    result["findings"] = all_findings
+    result["endpoints"] = [_path_of(u) for u in urls]
+    return _finish(result, started, rc, "\n".join(outputs), "", timed_out)
+
+
 _RUNNERS = {
     "nuclei": run_nuclei,
     "ffuf": run_ffuf,
     "katana": run_katana,
     "dalfox": run_dalfox,
     "schemathesis": run_schemathesis,
+    "sqlmap": run_sqlmap,
 }
 
 
@@ -649,6 +746,8 @@ def run_external_tool(
             return run_katana(target_url, headers=headers, timeout_s=timeout_s)
         if tool == "dalfox":
             return run_dalfox(target_url, endpoints=endpoints, headers=headers, blind_url=blind_url, timeout_s=timeout_s)
+        if tool == "sqlmap":
+            return run_sqlmap(target_url, endpoints=endpoints, headers=headers, profile=profile, timeout_s=timeout_s)
         return run_schemathesis(target_url, spec_path=spec_path, headers=headers, timeout_s=timeout_s)
     except Exception as exc:  # adapter không được làm sập campaign
         return {

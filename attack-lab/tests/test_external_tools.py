@@ -107,7 +107,7 @@ def test_tools_status_and_run_api(monkeypatch: pytest.MonkeyPatch) -> None:
     resp = client.get("/api/tools/status")
     assert resp.status_code == 200
     tools = {t["tool"] for t in resp.json()["tools"]}
-    assert {"nuclei", "ffuf", "katana", "dalfox", "schemathesis", "interactsh"} <= tools
+    assert {"nuclei", "ffuf", "katana", "dalfox", "schemathesis", "interactsh", "sqlmap"} <= tools
 
     monkeypatch.setenv("RED_TOOL_FFUF_PATH", "/nonexistent/ffuf-xyz")
     resp = client.post("/api/tools/run", json={
@@ -158,3 +158,23 @@ def test_store_report_redacts_poc_and_cases(tmp_path: Path) -> None:
     assert "hunter2secret" not in md
     assert "hunter2secret" not in js
     assert "abcdef123456" not in js
+
+
+def test_parse_sqlmap_output() -> None:
+    text = """
+Parameter: q (GET)
+    Type: boolean-based blind
+    Title: AND boolean-based blind - WHERE or HAVING clause
+    Payload: q=test' AND 1234=1234 AND 'x'='x
+    Type: UNION query
+    Title: Generic UNION query (NULL) - 3 columns
+    Payload: q=test' UNION ALL SELECT NULL,NULL,CONCAT(0x71)--
+back-end DBMS: PostgreSQL
+"""
+    findings = ext.parse_sqlmap_output(text, "http://127.0.0.1:5000/api/books/search/?q=test")
+    assert len(findings) == 1
+    assert findings[0]["family"] == "SQLI"
+    assert findings[0]["confirmed"] is True
+    assert findings[0]["evidence"]["param"] == "q"
+    assert findings[0]["evidence"]["dbms"] == "PostgreSQL"
+    assert ext.parse_sqlmap_output("all tested parameters do not appear to be injectable") == []

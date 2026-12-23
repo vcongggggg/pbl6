@@ -293,10 +293,10 @@ giới hạn:
 Studio (`web_ui.py` :8080) gọi trực tiếp các công cụ kiểm thử chuẩn ngành
 qua lớp adapter `agent/external_tools.py`: **Nuclei** (template
 CVE/misconfig/exposure), **ffuf** + **Katana** (dò endpoint/crawl),
-**Dalfox** (XSS), **Schemathesis** (fuzz OpenAPI), **Interactsh**
+**Dalfox** (XSS), **Schemathesis** (fuzz OpenAPI), **sqlmap** (kiểm chứng sâu SQLi,
+chạy CLI trực tiếp trong panel, không cần daemon), **Interactsh**
 (callback OOB). ZAP mới hiển thị trạng thái cài đặt; Burp/Caido dùng thủ
-công rồi export `.har` import vào Studio; sqlmap đã tích hợp sẵn qua
-`sqlmapapi` như mô tả ở trên.
+công rồi export `.har` import vào Studio.
 
 - **Cài trên Windows:** chạy
   `powershell -ExecutionPolicy Bypass -File attack-lab\tools\install-tools.ps1`
