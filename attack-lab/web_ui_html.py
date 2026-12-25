@@ -600,6 +600,13 @@ CONSOLES_HTML = """<!doctype html>
                 <label for="external_wordlist">Wordlist ffuf (trống = mặc định)</label>
                 <input id="external_wordlist" placeholder="attack-lab/wordlists/api-common.txt" />
               </div>
+              <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin:6px 0">
+                <input type="checkbox" id="external_compare_waf" /> Đối chiếu trinh sát qua WAF vs thẳng origin (Katana/ffuf)
+              </label>
+              <div class="field">
+                <label for="external_origin_url">URL origin để đối chiếu (vd http://127.0.0.1:5000)</label>
+                <input id="external_origin_url" placeholder="http://127.0.0.1:5000" />
+              </div>
               <button id="btn-tools-run" class="btn btn-sm" style="width:100%">Chạy riêng công cụ đã chọn</button>
               <div style="font-size:11px;color:var(--fg-muted);margin-top:6px">
                 Tick công cụ rồi bấm <b>Bắt đầu vòng chạy</b> để chạy kèm campaign, hoặc chạy riêng tại đây.
@@ -1348,6 +1355,8 @@ CONSOLES_HTML = """<!doctype html>
         external_profile: document.getElementById("external_profile").value,
         external_wordlist: document.getElementById("external_wordlist").value.trim() || null,
         external_timeout_s: Number(document.getElementById("external_timeout").value) || 180,
+        external_compare_waf: document.getElementById("external_compare_waf").checked,
+        external_origin_url: document.getElementById("external_origin_url").value.trim() || null,
       };
       if (spec_url) tokenBody.spec_url = spec_url;
 

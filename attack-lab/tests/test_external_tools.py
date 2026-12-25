@@ -253,3 +253,91 @@ def test_run_zap_daemon_fail_and_timeout() -> None:
 def test_zap_runnable_in_statuses() -> None:
     zap = [t for t in ext.tool_statuses(probe_versions=False) if t["tool"] == "zap"][0]
     assert zap["runnable"] is True and zap["stage"] == "scan"
+
+
+def test_nuclei_profile_templates_and_argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ext.nuclei_templates("safe") == [
+        "http/exposures/", "http/misconfiguration/", "http/technologies/",
+    ]
+    full = ext.nuclei_templates("full")
+    assert "http/vulnerabilities/" in full and "http/cves/" in full
+    argv_file = tmp_path / "argv.txt"
+    script = f'printf "%s\\n" "$@" > "{argv_file}"\n'
+    fake = _fake_binary(tmp_path, "nuclei", script)
+    monkeypatch.setenv("RED_TOOL_NUCLEI_PATH", str(fake))
+    result = ext.run_external_tool("nuclei", "http://127.0.0.1:8000", profile="full")
+    argv = argv_file.read_text()
+    assert "http/cves/" in argv and "-rl\n50\n" in argv  # trần rate giữ nguyên ở full
+    assert result["profile"] == "full"
+    assert "0 findings" in result["note"]  # giải thích thay vì trông như lỗi hiển thị
+
+
+def test_select_scan_targets_prefers_query_params() -> None:
+    urls = ext.select_scan_targets("http://127.0.0.1:8000", [
+        "/admin", "/api/books/search/?q=test", "/login", "/api/users/?id=1",
+    ], limit=2)
+    assert urls[0].endswith("/api/books/search/?q=test")
+    assert all("?" in u for u in urls)
+    # Không có URL tham số: gắn q=test vào path đáng ngờ nhất.
+    assert ext.select_scan_targets("http://127.0.0.1:8000", ["/about", "/search"])[0].endswith("/search?q=test")
+
+
+def test_dalfox_sqlmap_full_profile_argv_and_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    argv_file = tmp_path / "dalfox-argv.txt"
+    fake = _fake_binary(tmp_path, "dalfox", f'printf "%s\\n" "$@" > "{argv_file}"\n')
+    monkeypatch.setenv("RED_TOOL_DALFOX_PATH", str(fake))
+    result = ext.run_external_tool(
+        "dalfox", "http://127.0.0.1:8000", profile="full",
+        endpoints=["/admin", "/search?q=test"],
+    )
+    argv = argv_file.read_text()
+    assert "--deep-dom" in argv and "/search?q=test" in argv and "/admin" not in argv
+    assert result["scanned_targets"] and "Dalfox đã chạy thật" in result["note"]
+
+    argv_file2 = tmp_path / "sqlmap-argv.txt"
+    fake2 = _fake_binary(tmp_path, "sqlmap", f'printf "%s\\n" "$@" > "{argv_file2}"\necho "not injectable"\n')
+    monkeypatch.setenv("RED_TOOL_SQLMAP_PATH", str(fake2))
+    result2 = ext.run_external_tool(
+        "sqlmap", "http://127.0.0.1:5000", profile="full",
+        endpoints=["/api/books/search/?q=test"],
+    )
+    argv2 = argv_file2.read_text()
+    assert "--level\n2\n" in argv2 and "--risk\n2\n" in argv2
+    assert "sqlmap đã chạy thật" in result2["note"]
+
+
+def test_interactsh_session_callback_simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Binary giả: ghi payload domain + 1 callback DNS vào file output rồi chờ bị dừng.
+    script = (
+        'out=""; psf=""; prev=""\n'
+        'for a in "$@"; do case "$prev" in -o) out="$a";; -psf) psf="$a";; esac; prev="$a"; done\n'
+        'echo "abc123.oast.example" > "$psf"\n'
+        'printf \'%s\\n\' \'{"protocol":"dns","remote-address":"127.0.0.1","timestamp":"t"}\' > "$out"\n'
+        'sleep 30\n'
+    )
+    fake = _fake_binary(tmp_path, "interactsh-client", script)
+    monkeypatch.setenv("RED_TOOL_INTERACTSH_PATH", str(fake))
+    session = ext.InteractshSession()
+    assert session.start(wait_payload_s=5) is True
+    assert session.payload_url == "https://abc123.oast.example"
+    assert session.callback_url("tok1") == "https://abc123.oast.example/tok1"
+    result = session.collect()
+    assert len(result["findings"]) == 1
+    assert result["findings"][0]["family"] == "OOB_DNS"
+    assert result["findings"][0]["confirmed"] is True
+
+
+def test_compare_discovery_and_report_section(tmp_path: Path) -> None:
+    cmp_row = ext.compare_discovery(
+        ["/admin", "/api/users", "/login"], ["/login", "/api/users"],
+    )
+    assert cmp_row["origin_count"] == 3 and cmp_row["waf_count"] == 2
+    assert cmp_row["only_origin"] == ["/admin"]
+    assert cmp_row["hidden_by_waf_pct"] == 33.3
+    paths = save_report_files({
+        "run_id": "cmp1", "target_url": "http://127.0.0.1:8000",
+        "summary": {"discovery_compare": {"katana": cmp_row}},
+        "findings": [], "steps": [],
+    }, tmp_path / "reports")
+    md = Path(paths["md"]).read_text(encoding="utf-8")
+    assert "Đối chiếu trinh sát" in md and "/admin" in md

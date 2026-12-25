@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -239,6 +240,86 @@ def _path_of(url: str) -> str:
         return url
 
 
+def nuclei_templates(profile: str = "safe") -> list[str]:
+    """Nhóm template Nuclei theo profile; safe là mặc định demo, full mở thêm
+    vulnerabilities/CVE nhưng vẫn giữ trần rate/timeout và loại tag phá hoại."""
+    templates = ["http/exposures/", "http/misconfiguration/", "http/technologies/"]
+    if profile == "full":
+        templates += ["http/vulnerabilities/", "http/cves/", "http/exposed-panels/"]
+    return templates
+
+
+# Tham số thường mang dữ liệu người dùng — ưu tiên khi chọn target quét sâu.
+_INTERESTING_PARAMS = {"q", "query", "search", "id", "url", "redirect", "next", "name", "input", "keyword", "page", "file", "path"}
+_INTERESTING_PATH_HINTS = ("search", "vulnerable", "login", "admin", "fetch", "upload", "review", "comment", "redirect")
+
+
+def select_scan_targets(
+    target_url: str,
+    endpoints: list[str] | None,
+    *,
+    limit: int = 10,
+    fallback_path: str = "/?q=test",
+) -> list[str]:
+    """Chọn URL có query param/form từ recon để Dalfox/sqlmap quét trúng điểm
+    có dữ liệu đầu vào, thay vì URL trần. Chấm điểm: có query > tham số đáng
+    ngờ > path gợi ý lỗ hổng; URL trần bị loại nếu đã có URL có tham số."""
+    base = target_url.rstrip("/")
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for ep in endpoints or []:
+        ep = str(ep or "").strip()
+        if not ep:
+            continue
+        url = ep if ep.startswith("http") else base + "/" + ep.lstrip("/")
+        if url in seen:
+            continue
+        seen.add(url)
+        parts = urllib.parse.urlsplit(url)
+        params = {k.lower() for k, _ in urllib.parse.parse_qsl(parts.query)}
+        score = 0
+        if params:
+            score += 10 + 3 * len(params & _INTERESTING_PARAMS)
+        if any(h in parts.path.lower() for h in _INTERESTING_PATH_HINTS):
+            score += 2
+        scored.append((score, url))
+    with_params = [u for sc, u in sorted(scored, key=lambda x: (-x[0], x[1])) if sc >= 10]
+    if with_params:
+        return with_params[:limit]
+    if scored:
+        # Chưa có URL tham số từ recon: gắn param mẫu vào path đáng ngờ nhất.
+        best = sorted(scored, key=lambda x: (-x[0], x[1]))[0][1]
+        sep = "&" if "?" in best else "?"
+        return [best + sep + "q=test"]
+    return [base + fallback_path]
+
+
+def zero_finding_note(tool: str, profile: str, scanned: list[str]) -> str:
+    """Giải thích 0 findings để demo không trông như lỗi hiển thị."""
+    targets = ", ".join(_path_of(u) for u in scanned[:5]) or "(không có target)"
+    return (
+        f"{tool} đã chạy thật (profile {profile}) trên {len(scanned)} target: {targets}. "
+        "0 findings nghĩa là công cụ không xác nhận được lỗ hổng ở profile/điểm quét này, "
+        "không phải lỗi hiển thị và không chứng minh ứng dụng an toàn."
+    )
+
+
+def compare_discovery(origin_endpoints: list[str], waf_endpoints: list[str]) -> dict[str, Any]:
+    """So sánh bề mặt endpoint trinh sát được thẳng origin vs qua WAF."""
+    origin = sorted(set(origin_endpoints or []))
+    waf = sorted(set(waf_endpoints or []))
+    only_origin = sorted(set(origin) - set(waf))
+    only_waf = sorted(set(waf) - set(origin))
+    return {
+        "origin_count": len(origin),
+        "waf_count": len(waf),
+        "common_count": len(set(origin) & set(waf)),
+        "only_origin": only_origin[:100],
+        "only_waf": only_waf[:100],
+        "hidden_by_waf_pct": round(100.0 * len(only_origin) / len(origin), 1) if origin else 0.0,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Parser từng công cụ (tách riêng để test bằng fixture)
 # ---------------------------------------------------------------------------
@@ -450,9 +531,7 @@ def run_nuclei(
         urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
     if not urls:
         urls = [base + "/"]
-    templates = ["http/exposures/", "http/misconfiguration/", "http/technologies/"]
-    if profile == "full":
-        templates += ["http/vulnerabilities/", "http/cves/"]
+    templates = nuclei_templates(profile)
     with tempfile.TemporaryDirectory(prefix="pbl6-nuclei-") as td:
         targets_file = Path(td) / "targets.txt"
         targets_file.write_text("\n".join(sorted(set(urls))), encoding="utf-8")
@@ -474,6 +553,11 @@ def run_nuclei(
         result["findings"] = parse_nuclei_jsonl(text)
         # Report the URLs Nuclei actually received, even when no template matched.
         result["endpoints"] = sorted({_path_of(url) for url in urls})
+        result["profile"] = profile
+        result["templates"] = templates
+        result["scanned_targets"] = sorted(set(urls))
+        if not result["findings"]:
+            result["note"] = zero_finding_note("Nuclei", profile, result["scanned_targets"])
         return _finish(result, started, rc, stdout, stderr, timed_out)
 
 
@@ -541,23 +625,20 @@ def run_dalfox(
     endpoints: list[str] | None = None,
     headers: dict[str, str] | None = None,
     blind_url: str = "",
+    profile: str = "safe",
     timeout_s: int = DEFAULT_TIMEOUT_S,
 ) -> dict[str, Any]:
     binary = find_tool("dalfox")
     if not binary:
         return _missing_result("dalfox")
-    base = target_url.rstrip("/")
-    urls = []
-    for ep in endpoints or []:
-        if "?" in ep:  # Dalfox cần URL có tham số để phân tích
-            urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
-    if not urls:
-        urls = [base + "/?q=test"]
+    urls = select_scan_targets(target_url, endpoints, limit=10)
     with tempfile.TemporaryDirectory(prefix="pbl6-dalfox-") as td:
         out_file = Path(td) / "dalfox.jsonl"
-        argv = [binary, "scan", *sorted(set(urls))[:10],
+        argv = [binary, "scan", *urls,
                 "-f", "jsonl", "-o", str(out_file),
                 "--workers", "10", "--delay", "100"]
+        if profile == "full":
+            argv += ["--deep-dom", "--follow-redirects"]
         if blind_url:
             argv += ["--blind", blind_url]
         argv += _header_args(headers)
@@ -568,6 +649,10 @@ def run_dalfox(
         result["findings"] = parse_dalfox_output(text)
         # Dalfox scans these query-bearing URLs; expose them for DQN planning.
         result["endpoints"] = sorted({_path_of(url) for url in set(urls)})
+        result["profile"] = profile
+        result["scanned_targets"] = urls
+        if not result["findings"]:
+            result["note"] = zero_finding_note("Dalfox", profile, urls)
         return _finish(result, started, rc, stdout, stderr, timed_out)
 
 
@@ -610,39 +695,100 @@ def run_schemathesis(
     return _finish(result, started, rc, stdout, stderr, timed_out)
 
 
-def run_interactsh(*, wait_s: int = 20, timeout_s: int = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    """Khởi động interactsh-client, lấy payload URL, chờ callback rồi dừng.
+class InteractshSession:
+    """Phiên Interactsh sống suốt campaign: lấy payload domain trước, chèn vào
+    probe blind/OOB + Dalfox --blind, cuối campaign thu callback thành findings.
+    Trước đây interactsh chỉ chạy chờ ở cuối flow nên không probe nào dùng
+    được domain của nó — callback bằng 0 là hệ quả cấu trúc, không phải lỗi."""
 
-    Trả thêm ``payload_url`` để Studio hiển thị/chèn vào probe khác.
-    """
-    binary = find_tool("interactsh")
-    if not binary:
-        return _missing_result("interactsh")
-    wait_s = max(5, min(int(wait_s), 120))
-    with tempfile.TemporaryDirectory(prefix="pbl6-interactsh-") as td:
-        out_file = Path(td) / "interactions.jsonl"
-        payload_file = Path(td) / "payload.txt"
-        argv = [binary, "-json", "-o", str(out_file), "-ps", "-psf", str(payload_file), "-pi", "2"]
-        result = _base_result("interactsh", argv)
+    def __init__(self) -> None:
+        self._td: tempfile.TemporaryDirectory[str] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._out_file: Path | None = None
+        self.argv: list[str] = []
+        self.payload_url: str = ""
+        self.error: str = ""
+
+    def start(self, *, wait_payload_s: float = 10.0) -> bool:
+        binary = find_tool("interactsh")
+        if not binary:
+            self.error = _missing_result("interactsh")["error"]
+            return False
+        self._td = tempfile.TemporaryDirectory(prefix="pbl6-interactsh-")
+        td = Path(self._td.name)
+        self._out_file = td / "interactions.jsonl"
+        payload_file = td / "payload.txt"
+        self.argv = [binary, "-json", "-o", str(self._out_file), "-ps", "-psf", str(payload_file), "-pi", "2"]
+        self._proc = subprocess.Popen(
+            self.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + max(1.0, wait_payload_s)
+        while time.monotonic() < deadline:
+            if payload_file.exists():
+                lines = [ln.strip() for ln in payload_file.read_text(errors="ignore").splitlines() if ln.strip()]
+                if lines:
+                    payload = lines[0]
+                    self.payload_url = payload if payload.startswith("http") else "https://" + payload
+                    return True
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        self.error = "Interactsh không cấp payload domain trong thời gian chờ."
+        return False
+
+    def callback_url(self, token: str = "") -> str:
+        if not self.payload_url:
+            return ""
+        return self.payload_url.rstrip("/") + ("/" + token if token else "")
+
+    def collect(self) -> dict[str, Any]:
+        """Dừng phiên, parse callback đã nhận thành findings như cũ."""
         started = time.perf_counter()
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False)
-        try:
-            time.sleep(wait_s)
-        finally:
-            proc.terminate()
+        stdout = stderr = ""
+        if self._proc is not None:
             try:
-                stdout, stderr = proc.communicate(timeout=10)
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self._proc.terminate()
+            try:
+                stdout, stderr = self._proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate(timeout=10)
-        payload = ""
-        if payload_file.exists():
-            lines = [ln.strip() for ln in payload_file.read_text(errors="ignore").splitlines() if ln.strip()]
-            payload = lines[0] if lines else ""
-        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+                try:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self._proc.kill()
+                stdout, stderr = self._proc.communicate(timeout=10)
+        text = ""
+        if self._out_file is not None and self._out_file.exists():
+            text = self._out_file.read_text(encoding="utf-8", errors="ignore")
+        result = _base_result("interactsh", self.argv)
         result["findings"] = parse_interactsh_jsonl(text)
-        result["payload_url"] = ("https://" + payload) if payload and not payload.startswith("http") else payload
+        result["payload_url"] = self.payload_url
+        result["scanned_targets"] = [self.payload_url] if self.payload_url else []
+        if not result["findings"]:
+            result["note"] = (
+                "Interactsh đã cấp domain và chờ callback suốt campaign nhưng chưa nhận callback nào; "
+                "ứng dụng chưa gọi ra ngoài tới domain OAST trong các probe blind/OOB đã chạy."
+            )
+        if self._td is not None:
+            self._td.cleanup()
+            self._td = None
         return _finish(result, started, 0, stdout or "", stderr or "", False)
+
+
+def run_interactsh(*, wait_s: int = 20, timeout_s: int = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    """Chạy độc lập: mở phiên, chờ callback rồi dừng (panel chạy riêng)."""
+    if not find_tool("interactsh"):
+        return _missing_result("interactsh")
+    session = InteractshSession()
+    if not session.start():
+        result = _base_result("interactsh", session.argv)
+        result["status"] = "error"
+        result["error"] = session.error
+        return session.collect() | {"status": "error", "error": session.error}
+    time.sleep(max(5, min(int(wait_s), 120)))
+    return session.collect()
 
 
 def parse_sqlmap_output(text: str, url: str = "") -> list[dict[str, Any]]:
@@ -699,14 +845,11 @@ def run_sqlmap(
     if not binary:
         return _missing_result("sqlmap")
     base = target_url.rstrip("/")
-    urls = []
-    for ep in endpoints or []:
-        if "?" in ep:
-            urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
-    if not urls:
+    if endpoints:
+        urls = select_scan_targets(target_url, endpoints, limit=3)
+    else:
         prefix = "/api/proxy" if ":8000" in base else ""
         urls = [base + prefix + "/api/v1/vulnerable/books/search/?q=test"]
-    urls = sorted(set(urls))[:3]
     level, risk = ("2", "2") if profile == "full" else ("1", "1")
     per_url_timeout = max(30, int(timeout_s) // max(1, len(urls)))
     all_findings: list[dict[str, Any]] = []
@@ -731,6 +874,10 @@ def run_sqlmap(
     result = _base_result("sqlmap", last_argv)
     result["findings"] = all_findings
     result["endpoints"] = [_path_of(u) for u in urls]
+    result["profile"] = profile
+    result["scanned_targets"] = urls
+    if not all_findings:
+        result["note"] = zero_finding_note("sqlmap", profile, urls)
     return _finish(result, started, rc, "\n".join(outputs), "", timed_out)
 
 
@@ -945,7 +1092,7 @@ def run_external_tool(
         if tool == "katana":
             return run_katana(target_url, headers=headers, timeout_s=timeout_s)
         if tool == "dalfox":
-            return run_dalfox(target_url, endpoints=endpoints, headers=headers, blind_url=blind_url, timeout_s=timeout_s)
+            return run_dalfox(target_url, endpoints=endpoints, headers=headers, blind_url=blind_url, profile=profile, timeout_s=timeout_s)
         if tool == "zap":
             return run_zap(target_url, headers=headers, profile=profile, timeout_s=timeout_s)
         if tool == "sqlmap":

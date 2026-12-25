@@ -42,7 +42,7 @@ from agent.chain import run_post_exploitation  # noqa: E402
 from agent.crawler import Crawler, merge_endpoint_dicts  # noqa: E402
 from agent.evasion import EvasionEngine, suggest_chain  # noqa: E402
 from agent.exploits import LogicExploitEngine  # noqa: E402
-from agent.external_tools import run_external_tool, tool_statuses  # noqa: E402
+from agent.external_tools import InteractshSession, compare_discovery, run_external_tool, tool_statuses  # noqa: E402
 from agent.feedback import extract_csrf_token, extract_secrets, is_csrf_failure, repair_extra_fields  # noqa: E402
 from agent.oob import (  # noqa: E402
     DELAY_PAYLOADS,
@@ -826,6 +826,8 @@ class AttackTokenRequest(BaseModel):
     external_profile: str = Field(default="safe", pattern="^(safe|full)$")
     external_wordlist: str | None = Field(default=None, max_length=512)
     external_timeout_s: int = Field(default=180, ge=10, le=600)
+    external_compare_waf: bool = Field(default=False)
+    external_origin_url: str | None = Field(default=None, max_length=512)
 
 
 class ToolsRunRequest(BaseModel):
@@ -1018,6 +1020,8 @@ async def attack_stream(
         external_profile = p.get("external_profile", "safe")
         external_wordlist = (p.get("external_wordlist") or "").strip() or _default_wordlist()
         external_timeout_s = int(p.get("external_timeout_s", 180))
+        external_compare_waf = bool(p.get("external_compare_waf", False))
+        external_origin_url = (p.get("external_origin_url") or "").strip() or None
     else:
         # Wave 7 #9: /api/attack/stream bắt buộc stream_token (single-use,
         # cấp qua POST /api/attack/token). Không còn nhánh chạy trực tiếp
@@ -1397,6 +1401,15 @@ async def attack_stream(
             if _ep:
                 _case_endpoints.append(_ep)
 
+        # Phiên Interactsh sống suốt campaign để probe blind/OOB dùng domain thật.
+        _interactsh_session: InteractshSession | None = None
+        if "interactsh" in external_tools:
+            _sess = InteractshSession()
+            if await asyncio.to_thread(_sess.start):
+                _interactsh_session = _sess
+        _discovery: dict[str, dict[str, list[str]]] = {}
+        _discovery_compare: dict[str, Any] = {}
+
         async def _external_phase(tool_names: list[str]):
             """Chạy từng công cụ ngoài, phát step SSE + gom finding vào report."""
             for _tool in tool_names:
@@ -1415,19 +1428,25 @@ async def attack_stream(
                 if _tool == "schemathesis":
                     _prefix = auth_session.proxy_prefix if auth_session is not None else ("/api/proxy" if ":8000" in target else "")
                     _scan_target = target.rstrip("/") + ("/" + _prefix.strip("/") if _prefix else "")
-                _result = await asyncio.to_thread(
-                    run_external_tool, _tool, _scan_target,
-                    profile=external_profile, wordlist=external_wordlist,
-                    headers=_ext_headers, endpoints=_case_endpoints,
-                    spec_path=_default_spec_path(), timeout_s=external_timeout_s,
-                )
+                if _tool == "interactsh" and _interactsh_session is not None:
+                    _result = await asyncio.to_thread(_interactsh_session.collect)
+                else:
+                    _result = await asyncio.to_thread(
+                        run_external_tool, _tool, _scan_target,
+                        profile=external_profile, wordlist=external_wordlist,
+                        headers=_ext_headers, endpoints=_case_endpoints,
+                        spec_path=_default_spec_path(), timeout_s=external_timeout_s,
+                        blind_url=(_interactsh_session.payload_url if _interactsh_session else ""),
+                    )
+                if _tool in ("katana", "ffuf"):
+                    _discovery.setdefault(_tool, {})["waf"] = list(_result.get("endpoints") or [])
                 _findings = _result.get("findings") or []
                 studio_findings.extend(_findings)
                 _eps = _result.get("endpoints") or []
                 _status = str(_result.get("status") or "error")
                 _step_status = "finding" if _findings else ("done" if _status == "ok" else "error")
                 _reason = (
-                    f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới."
+                    str(_result.get("note") or f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới.")
                     if _status == "ok" else str(_result.get("error") or _status)
                 )
                 yield _sse_frame("external_tool", _result)
@@ -1440,12 +1459,41 @@ async def attack_stream(
                                 "command": " ".join(_result.get("command_redacted") or [])},
                     output_data={"status": _status, "findings": _findings, "endpoints": _eps[:100],
                                  "payload_url": _result.get("payload_url", ""),
+                                 "note": _result.get("note", ""),
+                                 "scanned_targets": _result.get("scanned_targets", []),
                                  "raw_tail": _result.get("raw_tail", ""), "error": _result.get("error", "")},
                     finding_count=len(_findings),
                 ))
 
         async for _frame in _external_phase(["katana", "ffuf"]):
             yield _frame
+
+        # Đối chiếu trinh sát qua WAF vs thẳng origin (khi bật + có origin khác target).
+        if external_compare_waf and external_origin_url and external_origin_url.rstrip("/") != target.rstrip("/"):
+            for _tool in ("katana", "ffuf"):
+                if _tool not in external_tools:
+                    continue
+                _ores = await asyncio.to_thread(
+                    run_external_tool, _tool, external_origin_url,
+                    profile=external_profile, wordlist=external_wordlist,
+                    headers=_ext_headers, endpoints=_case_endpoints,
+                    spec_path=_default_spec_path(), timeout_s=external_timeout_s,
+                )
+                _discovery.setdefault(_tool, {})["origin"] = list(_ores.get("endpoints") or [])
+                _cmp = compare_discovery(
+                    _discovery[_tool].get("origin", []), _discovery[_tool].get("waf", []),
+                )
+                _discovery_compare[_tool] = _cmp
+                yield _sse_frame("step", _make_step(
+                    "recon", _tool, f"Đối chiếu {_tool}: origin vs qua WAF", "done",
+                    step_key=f"discovery-compare-{_tool}",
+                    reasoning=(
+                        f"{_tool}: origin {_cmp['origin_count']} endpoint, qua WAF {_cmp['waf_count']}, "
+                        f"WAF che {_cmp['hidden_by_waf_pct']}% bề mặt."
+                    ),
+                    input_data={"origin_url": external_origin_url, "waf_url": target},
+                    output_data={"discovery_compare": _cmp},
+                ))
 
         # Bộ đếm tổng dùng chung cho mọi case (stream song song cập nhật
         # trực tiếp — mỗi phép += là một biểu thức sync nên an toàn trong asyncio).
@@ -1951,12 +1999,20 @@ async def attack_stream(
                                 _OOB_SERVER = srv
                             oob_srv = _OOB_SERVER
                         token = oob_srv.new_token("ssrf")
-                        callback = oob_srv.callback_url(token)
+                        callback = (
+                            _interactsh_session.callback_url(token)
+                            if _interactsh_session is not None and _interactsh_session.payload_url
+                            else oob_srv.callback_url(token)
+                        )
                         o_m, o_u, o_p, o_j, o_f, o_files, o_content, o_theaders = _build_http_request_parts(target, case, callback)
                         await _request_with_auth_retry(
                             o_m, o_u, o_p, o_j, o_f, _build_case_headers(), o_files, o_content, o_theaders
                         )
-                        hits = await asyncio.to_thread(oob_srv.wait_for_hit, token, 5.0)
+                        hits = (
+                            []  # callback Interactsh thu ở cuối campaign
+                            if _interactsh_session is not None and _interactsh_session.payload_url
+                            else await asyncio.to_thread(oob_srv.wait_for_hit, token, 5.0)
+                        )
                         yield ("oob",
                             {
                                 "case_index": idx_case + 1,
@@ -2271,6 +2327,7 @@ async def attack_stream(
             "rate_limited": totals["rate_limited"],
             "other": totals["other"],
             "avg_latency_ms": avg_lat_final,
+            "discovery_compare": _discovery_compare,
         }
         saved_run_id: str | None = None
         report_files: dict[str, str] = {}

@@ -560,6 +560,21 @@ def generate_pentest_report_md(run_data: dict[str, Any]) -> str:
                 lines.extend(["", "```bash", poc_curl, "```"])
             lines.append("")
 
+    compare = summary.get("discovery_compare") or {}
+    if compare:
+        lines.extend(["", "## 3b. Đối chiếu trinh sát: thẳng origin vs qua WAF", "",
+                      "| Công cụ | Origin | Qua WAF | Chung | Bề mặt bị WAF che |",
+                      "| :--- | ---: | ---: | ---: | ---: |"])
+        for tool_name, cmp_row in compare.items():
+            lines.append(
+                f"| {tool_name} | {cmp_row.get('origin_count', 0)} | {cmp_row.get('waf_count', 0)} | "
+                f"{cmp_row.get('common_count', 0)} | {cmp_row.get('hidden_by_waf_pct', 0)}% |"
+            )
+        for tool_name, cmp_row in compare.items():
+            only = cmp_row.get("only_origin") or []
+            if only:
+                lines.append(f"- **{tool_name} — chỉ thấy khi thẳng origin:** " + ", ".join(f"`{e}`" for e in only[:20]))
+
     lines.extend(["", "## 4. Nhật ký các bước AI đã chạy"])
     if not steps:
         lines.append("_Không có dữ liệu step chi tiết._")
