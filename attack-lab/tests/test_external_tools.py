@@ -178,3 +178,78 @@ back-end DBMS: PostgreSQL
     assert findings[0]["evidence"]["param"] == "q"
     assert findings[0]["evidence"]["dbms"] == "PostgreSQL"
     assert ext.parse_sqlmap_output("all tested parameters do not appear to be injectable") == []
+
+
+class _FakeProc:
+    returncode = None
+    def poll(self): return None
+    def terminate(self): self.returncode = 0
+    def wait(self, timeout=None): return 0
+    def kill(self): self.returncode = -9
+
+
+def _fake_zap_api_factory(calls, *, spider_status="100", fail=False):
+    def api(base, key, path, params=None, timeout_s=10):
+        calls.append((path, dict(params or {}), key))
+        if fail and "version" in path:
+            raise ConnectionError("refused")
+        if "version" in path:
+            return {"version": "2.17.1"}
+        if path.endswith("/action/scan/"):
+            return {"scan": "1"}
+        if "spider/view/status" in path:
+            return {"status": spider_status}
+        if "ascan/view/status" in path:
+            return {"status": "100"}
+        if "core/view/alerts" in path:
+            return {"alerts": [
+                {"pluginId": "40012", "name": "Cross Site Scripting (Reflected)", "risk": "High",
+                 "confidence": "Medium", "url": "http://127.0.0.1:5000/search?q=x", "param": "q",
+                 "evidence": "api.key=should-not-leak", "solution": "Encode output", "cweid": "79"},
+                {"pluginId": "10038", "name": "CSP Header Not Set", "risk": "Medium",
+                 "url": "http://127.0.0.1:5000/", "solution": "Set CSP"},
+            ]}
+        return {"Result": "OK"}
+    return api
+
+
+def test_parse_zap_alerts() -> None:
+    findings = ext.parse_zap_alerts([{"pluginId": "40018", "name": "SQL Injection", "risk": "High",
+                                      "url": "http://127.0.0.1:5000/s?q=1", "param": "q"}])
+    assert findings[0]["severity"] == "HIGH" and findings[0]["confirmed"] is False
+    assert findings[0]["verdict"] == "EXTERNAL_FINDING" and findings[0]["endpoint"] == "/s?q=1"
+
+
+def test_run_zap_fake_api_end_to_end() -> None:
+    calls: list = []
+    seen: dict = {}
+    def starter(binary, port, key):
+        seen["key"] = key
+        return _FakeProc()
+    result = ext.run_zap("http://127.0.0.1:5000/", headers={"Authorization": "Bearer tok"},
+                         timeout_s=30, _api=_fake_zap_api_factory(calls), _starter=starter, _poll_s=0.01)
+    assert result["status"] == "ok" and len(result["findings"]) == 2
+    paths = [c[0] for c in calls]
+    assert "/JSON/spider/action/scan/" in paths and "/JSON/ascan/action/scan/" in paths
+    assert "/JSON/core/action/shutdown/" in paths  # tat daemon sach
+    blob = json.dumps(result)
+    assert seen["key"] not in blob and "should-not-leak" not in blob
+    assert "api.key=<redacted>" in " ".join(result["command_redacted"])
+
+
+def test_run_zap_daemon_fail_and_timeout() -> None:
+    calls: list = []
+    result = ext.run_zap("http://127.0.0.1:5000/", timeout_s=10,
+                         _api=_fake_zap_api_factory(calls, fail=True),
+                         _starter=lambda b, p, k: _FakeProc(), _poll_s=0.01)
+    assert result["status"] == "timeout"
+    calls2: list = []
+    result2 = ext.run_zap("http://127.0.0.1:5000/", timeout_s=10,
+                          _api=_fake_zap_api_factory(calls2, spider_status="50"),
+                          _starter=lambda b, p, k: _FakeProc(), _poll_s=0.01)
+    assert result2["status"] == "timeout" and "spider" in result2["error"]
+
+
+def test_zap_runnable_in_statuses() -> None:
+    zap = [t for t in ext.tool_statuses(probe_versions=False) if t["tool"] == "zap"][0]
+    assert zap["runnable"] is True and zap["stage"] == "scan"

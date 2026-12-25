@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +82,7 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
         "stage": "scan",
     },
     "zap": {
-        "label": "OWASP ZAP — proxy/scanner (daemon API, đợt sau)",
+        "label": "OWASP ZAP — spider + active scan qua daemon API",
         "binaries": ["zap.bat", "zap.sh", "zaproxy"],
         "version_args": ["-version"],
         "install_hint": "winget install --id ZAP.ZAP -e",
@@ -96,7 +99,7 @@ _MAX_OUTPUT_BYTES = 5 * 1024 * 1024
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"]+"),
-    re.compile(r"(?i)((?:password|passwd|api[_-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
+    re.compile(r"(?i)((?:password|passwd|api[._-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
     re.compile(r"(?i)(cookie\s*:\s*)[^\r\n'\"]+"),
 )
 
@@ -123,6 +126,14 @@ def find_tool(tool: str) -> str | None:
         found = shutil.which(name)
         if found:
             return found
+    if tool == "zap":  # ZAP Windows thường không vào PATH
+        for cand in (
+            r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat",
+            r"C:\Program Files (x86)\ZAP\Zed Attack Proxy\zap.bat",
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\ZAP\Zed Attack Proxy\zap.bat"),
+        ):
+            if Path(cand).exists():
+                return cand
     return None
 
 
@@ -130,7 +141,9 @@ def _probe_version(tool: str, binary: str) -> str:
     try:
         proc = subprocess.run(
             [binary, *TOOL_DEFS[tool]["version_args"]],
-            capture_output=True, text=True, timeout=10, shell=False,
+            capture_output=True, text=True,
+            timeout=25 if tool == "zap" else 10, shell=False,
+            cwd=str(Path(binary).parent) if tool == "zap" and Path(binary).parent != Path(".") else None,
         )
         text = (proc.stdout or proc.stderr or "").strip().splitlines()
         return redact_text(text[0][:120]) if text else ""
@@ -151,7 +164,7 @@ def tool_statuses(probe_versions: bool = True) -> list[dict[str, Any]]:
             "path": binary or "",
             "version": _probe_version(tool, binary) if binary and probe_versions else "",
             "install_hint": spec["install_hint"],
-            "runnable": tool != "zap",  # ZAP mới hiển thị trạng thái, chưa chạy tự động
+            "runnable": True,
         })
     return out
 
@@ -721,6 +734,176 @@ def run_sqlmap(
     return _finish(result, started, rc, "\n".join(outputs), "", timed_out)
 
 
+# ---------------------------------------------------------------------------
+# OWASP ZAP qua daemon API
+# ---------------------------------------------------------------------------
+
+_ZAP_RISK = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW", "informational": "INFO"}
+
+
+def parse_zap_alerts(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for row in alerts or []:
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or "")
+        findings.append({
+            "finding_id": f"zap-{row.get('pluginId', 'alert')}-{len(findings) + 1}",
+            "family": "ZAP_" + str(row.get("pluginId") or "ALERT"),
+            "severity": _ZAP_RISK.get(str(row.get("risk") or "").lower(), "INFO"),
+            "endpoint": _path_of(url),
+            "method": str(row.get("method") or "GET").upper(),
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": False,
+            "title": f"[ZAP] {row.get('name') or row.get('alert') or 'Alert'}",
+            "evidence": {
+                "plugin_id": str(row.get("pluginId") or ""),
+                "confidence": str(row.get("confidence") or ""),
+                "param": str(row.get("param") or ""),
+                "evidence": redact_text(str(row.get("evidence") or ""))[:300],
+                "url": url,
+                "cwe_id": str(row.get("cweid") or ""),
+            },
+            "poc_curl": "",
+            "remediation": redact_text(str(row.get("solution") or ""))[:400],
+        })
+    return findings
+
+
+def _zap_api(base: str, api_key: str, path: str, params: dict[str, str] | None = None,
+             timeout_s: float = 10.0) -> dict[str, Any]:
+    qs = urllib.parse.urlencode(params or {})
+    req = urllib.request.Request(
+        f"{base}{path}" + (f"?{qs}" if qs else ""),
+        headers={"X-ZAP-API-Key": api_key, "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - daemon local do ta khoi dong
+        data = json.loads(resp.read(_MAX_OUTPUT_BYTES).decode("utf-8", errors="ignore") or "{}")
+    return data if isinstance(data, dict) else {}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _start_zap_daemon(binary: str, port: int, api_key: str) -> subprocess.Popen:
+    argv = [binary, "-daemon", "-port", str(port), "-host", "127.0.0.1",
+            "-config", f"api.key={api_key}",
+            "-config", "api.addrs.addr.name=127.0.0.1",
+            "-config", "api.addrs.addr.regex=false",
+            "-config", f"scanner.threadPerHost={min(5, MAX_CONCURRENCY)}"]
+    cwd = str(Path(binary).parent) if Path(binary).parent != Path(".") else None
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, shell=False, cwd=cwd)
+
+
+def run_zap(
+    target_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    profile: str = "safe",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+    _api=None,
+    _starter=None,
+    _poll_s: float = 2.0,
+) -> dict[str, Any]:
+    """Spider + active scan bang ZAP daemon headless, lay alerts qua API.
+
+    ``_api``/``_starter`` chi de test gia lap; live chay tren Windows.
+    """
+    binary = find_tool("zap")
+    if not binary and _starter is None:
+        return _missing_result("zap")
+    api = _api or _zap_api
+    starter = _starter or _start_zap_daemon
+    timeout_s = max(10, min(int(timeout_s), MAX_TIMEOUT_S))
+    port = _free_port()
+    api_key = secrets.token_hex(16)
+    base = f"http://127.0.0.1:{port}"
+    argv = [binary or "zap", "-daemon", "-port", str(port), "-host", "127.0.0.1",
+            "-config", "api.key=<redacted>"]
+    result = _base_result("zap", argv)
+    started = time.perf_counter()
+    deadline = started + timeout_s
+    proc = None
+    raw_parts: list[str] = []
+    try:
+        proc = starter(binary or "zap", port, api_key)
+        # Cho API san sang
+        ready = False
+        while time.perf_counter() < deadline:
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(f"ZAP daemon thoat som (exit {proc.returncode})")
+            try:
+                ver = api(base, api_key, "/JSON/core/view/version/", timeout_s=5)
+                if ver.get("version"):
+                    ready = True
+                    raw_parts.append(f"ZAP version {ver['version']}")
+                    break
+            except Exception:
+                time.sleep(_poll_s)
+        if not ready:
+            err = "ZAP daemon khong san sang trong thoi gian cho phep."
+            return _finish(result, started, 0, "\n".join(raw_parts), "", True) | {"error": err}
+        for name, value in (headers or {}).items():
+            if value:
+                api(base, api_key, "/JSON/replacer/action/addRule/", {
+                    "description": f"studio-{name}", "enabled": "true",
+                    "matchType": "REQ_HEADER", "matchRegex": "false",
+                    "matchString": name, "replacement": value,
+                }, timeout_s=10)
+        api(base, api_key, "/JSON/core/action/accessUrl/", {"url": target_url}, timeout_s=15)
+
+        def _poll(scan_path: str, status_path: str, params: dict[str, str]) -> bool:
+            scan = api(base, api_key, scan_path, params, timeout_s=15)
+            scan_id = str(scan.get("scan") or "")
+            if not scan_id:
+                raise RuntimeError(f"ZAP khong tra scan id cho {scan_path}: {redact_text(str(scan))[:200]}")
+            while time.perf_counter() < deadline:
+                st = api(base, api_key, status_path, {"scanId": scan_id}, timeout_s=10)
+                if str(st.get("status")) == "100":
+                    return True
+                time.sleep(_poll_s)
+            return False
+
+        if not _poll("/JSON/spider/action/scan/", "/JSON/spider/view/status/",
+                     {"url": target_url, "recurse": "true", "maxChildren": "50"}):
+            err = "ZAP spider qua thoi gian cho phep."
+            return _finish(result, started, 0, "\n".join(raw_parts), "", True) | {"error": err}
+        if not _poll("/JSON/ascan/action/scan/", "/JSON/ascan/view/status/",
+                     {"url": target_url, "recurse": "true", "inScopeOnly": "false",
+                      "scanPolicyName": "", "method": "", "postData": ""}):
+            err = "ZAP active scan qua thoi gian cho phep."
+            return _finish(result, started, 0, "\n".join(raw_parts), "", True) | {"error": err}
+        alerts_data = api(base, api_key, "/JSON/core/view/alerts/",
+                          {"baseurl": target_url, "start": "0", "count": "5000"}, timeout_s=20)
+        alerts = alerts_data.get("alerts") or []
+        result["findings"] = parse_zap_alerts(alerts if isinstance(alerts, list) else [])
+        raw_parts.append(f"alerts={len(result['findings'])}")
+        return _finish(result, started, 0, "\n".join(raw_parts), "", False)
+    except Exception as exc:
+        result["status"] = "error"
+        result["error"] = redact_text(f"{type(exc).__name__}: {exc}").replace(api_key, "<redacted>")[:500]
+        return _finish(result, started, 0, "\n".join(raw_parts), "", False) | {
+            "status": "error", "error": result["error"],
+        }
+    finally:
+        try:
+            api(base, api_key, "/JSON/core/action/shutdown/", timeout_s=5)
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
 _RUNNERS = {
     "nuclei": run_nuclei,
     "ffuf": run_ffuf,
@@ -728,6 +911,7 @@ _RUNNERS = {
     "dalfox": run_dalfox,
     "schemathesis": run_schemathesis,
     "sqlmap": run_sqlmap,
+    "zap": run_zap,
 }
 
 
@@ -762,6 +946,8 @@ def run_external_tool(
             return run_katana(target_url, headers=headers, timeout_s=timeout_s)
         if tool == "dalfox":
             return run_dalfox(target_url, endpoints=endpoints, headers=headers, blind_url=blind_url, timeout_s=timeout_s)
+        if tool == "zap":
+            return run_zap(target_url, headers=headers, profile=profile, timeout_s=timeout_s)
         if tool == "sqlmap":
             return run_sqlmap(target_url, endpoints=endpoints, headers=headers, profile=profile, timeout_s=timeout_s)
         return run_schemathesis(target_url, spec_path=spec_path, headers=headers, timeout_s=timeout_s)

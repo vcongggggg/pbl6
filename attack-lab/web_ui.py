@@ -2258,7 +2258,7 @@ async def attack_stream(
                         await asyncio.gather(*_tasks, return_exceptions=True)
 
 
-        async for _frame in _external_phase(["nuclei", "dalfox", "sqlmap", "schemathesis", "interactsh"]):
+        async for _frame in _external_phase(["nuclei", "dalfox", "sqlmap", "zap", "schemathesis", "interactsh"]):
             yield _frame
 
         avg_lat_final = round(sum(totals["latencies"]) / len(totals["latencies"]), 2) if totals["latencies"] else 0.0
