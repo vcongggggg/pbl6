@@ -33,6 +33,7 @@ Luồng xử lý cốt lõi:
 | **`Strategy`** | • `Dueling-DQN (74-D)`: AI RL tự chọn phép đột biến tối ưu khi bị `403`.<br>• `Random Mutator`: Đột biến ngẫu nhiên (baseline đối chiếu).<br>• `Static Replay`: Bắn payload gốc tĩnh, không đột biến. |
 | **`Campaign`** | Chọn toàn bộ (`All OWASP`) hoặc lọc riêng từng nhóm lỗ hổng: `SQLi`, `XSS`, `Path Traversal`, `Command Injection`, `SSRF`, `BOLA`, `SSTI`, `XXE`, `File Upload`, `Brute-Force`. |
 | **`Attempts`** (`1`–`6`, mặc định `3`) | Số lần thử tối đa cho **mỗi test case**. Lần 1 dùng payload gốc; nếu bị `403`, các lần sau sẽ áp dụng phép đột biến để tìm cách vượt WAF. |
+| **`Case tối đa`** (`1`–`30`, mặc định `12`) | Giới hạn tổng số test case trong campaign. Đây là số case, không phải số endpoint; một endpoint có thể tạo nhiều case theo tham số và biến thể payload. |
 | **`Delay (ms)`** (`0`–`2000`, mặc định `0`) | Thời gian nghỉ cố định (mili-giây) giữa các request. Tăng lên `200`–`500` ms nếu muốn tránh chạm Rate Limit (`429`) của WAF (`60 req/phút` mặc định). |
 | **Nút `Recon Target`** | Chạy trinh sát trước (chưa bắn payload tấn công) để xem nguồn spec, số endpoint tìm thấy và số test case dự kiến tạo ra trên ô `Spec Source` ở thanh `[7]`. |
 | **Nút `Launch Attack`** | Bắt đầu bắn chiến dịch realtime qua luồng SSE (`/api/attack/stream`). |
@@ -81,7 +82,17 @@ Dùng khi muốn Red Team pentest các endpoint yêu cầu đăng nhập (như g
 - **`Console API Key`**: Nhập khóa `X-Red-API-Key` nếu bạn có thiết lập biến môi trường `RED_API_KEY` (mặc định chạy trên `127.0.0.1` thì để trống).
 - **`Attack Source`**:
   - `Auto Recon (OpenAPI / HTML Crawl)`: Tấn công dựa trên endpoint tự phát hiện từ OpenAPI/HTML.
-  - `Captured Traffic (:8081 / .har)`: Tấn công trực tiếp trên các request người thật đã bấm qua Proxy `:8081` hoặc file `.har`.
+  - `Captured Traffic (:8081 / .har)`: Tấn công dựa trên request người thật đã bấm qua Proxy `:8081` hoặc file `.har`. Nguồn này cần request phù hợp với campaign; nếu trống, Studio báo lỗi trừ khi đã chọn công cụ quét endpoint có thể tự tạo surface đầu vào. Interactsh chỉ làm callback OOB nên không thay thế endpoint scan.
+
+---
+
+### Luồng chọn endpoint cho campaign
+- Nếu không chọn Katana hoặc ffuf, Studio dùng các case do APIRecon/OpenAPI (hoặc nguồn bắt gói) tạo; `Case tối đa` chỉ giới hạn số case được chạy.
+- Nếu chọn công cụ ngoài có khả năng quét HTTP/API, Studio chạy công cụ trước DQN trên attack surface của nguồn đã chọn. Các endpoint cùng origin mà công cụ trả về hoặc đã nhận để quét được chuẩn hóa, gộp rồi dùng làm tập case cho DQN. Katana crawl link/route; ffuf dò đường dẫn theo wordlist. Nuclei, Dalfox, SQLMap và Schemathesis dùng endpoint đầu vào theo chức năng riêng.
+- Endpoint mới chỉ có đường dẫn được bổ sung thành GET probe case; endpoint đã có schema hoặc request bắt gói giữ nguyên method/tham số/body. Case tối đa áp dụng sau khi gộp endpoint. Nếu công cụ lỗi hoặc không trả/tiếp nhận endpoint nào thì endpoint đó không được thêm vào tập DQN.
+- Interactsh chỉ cấp callback OOB, không khám phá route API; chọn riêng Interactsh không làm thay tập endpoint của nguồn. OWASP ZAP hiện chỉ hiển thị trạng thái cài đặt, chưa chạy tự động trong campaign.
+- Với route mới chỉ biết đường dẫn, Studio tạo GET query probe `q=test`; đây là probe thăm dò, không khẳng định route có tham số đó. Chỉ endpoint cùng origin với Target được nhận.
+- `Tự quét` lấy attack surface qua OpenAPI/HTML crawl và tạo case từ đó. `Đã bắt gói` lấy request đã ghi qua Proxy `:8081` hoặc import HAR; nếu chưa có request phù hợp, Studio báo lỗi và không tự chuyển sang nguồn khác. Có thể bật Katana/ffuf để bổ sung endpoint discovery cho campaign bắt gói.
 
 ---
 

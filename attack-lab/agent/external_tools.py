@@ -413,7 +413,7 @@ def _finish(result: dict[str, Any], started: float, rc: int, stdout: str, stderr
     if timed_out:
         result["status"] = "timeout"
         result["error"] = "Công cụ chạy quá thời gian cho phép và đã bị dừng."
-    elif rc not in (0, 1) and not result["findings"] and not result["endpoints"]:
+    elif rc not in (0, 1) and not result["findings"]:
         # Nhiều scanner trả 1 khi có finding; chỉ coi là lỗi khi mã lạ và không có kết quả.
         result["status"] = "error"
         result["error"] = redact_text((stderr or stdout or f"exit code {rc}").strip()[-500:])
@@ -459,6 +459,8 @@ def run_nuclei(
         rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
         text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else stdout
         result["findings"] = parse_nuclei_jsonl(text)
+        # Report the URLs Nuclei actually received, even when no template matched.
+        result["endpoints"] = sorted({_path_of(url) for url in urls})
         return _finish(result, started, rc, stdout, stderr, timed_out)
 
 
@@ -551,6 +553,8 @@ def run_dalfox(
         rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
         text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else stdout
         result["findings"] = parse_dalfox_output(text)
+        # Dalfox scans these query-bearing URLs; expose them for DQN planning.
+        result["endpoints"] = sorted({_path_of(url) for url in set(urls)})
         return _finish(result, started, rc, stdout, stderr, timed_out)
 
 
@@ -578,6 +582,18 @@ def run_schemathesis(
     started = time.perf_counter()
     rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
     result["findings"] = parse_schemathesis_output(stdout + "\n" + stderr, rc)
+    # Schemathesis consumes the OpenAPI paths as its request surface. Return
+    # those paths even if the run found no contract violation.
+    try:
+        if Path(spec_path).is_file():
+            raw_spec = Path(spec_path).read_text(encoding="utf-8", errors="ignore")
+            try:
+                parsed_spec = json.loads(raw_spec)
+                result["endpoints"] = sorted(str(path) for path in (parsed_spec.get("paths") or {}))
+            except json.JSONDecodeError:
+                result["endpoints"] = sorted(set(re.findall(r"^\s{2}(/[\w{}./-]+):\s*$", raw_spec, re.MULTILINE)))
+    except OSError:
+        result["endpoints"] = []
     return _finish(result, started, rc, stdout, stderr, timed_out)
 
 

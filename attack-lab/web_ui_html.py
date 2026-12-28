@@ -458,17 +458,22 @@ CONSOLES_HTML = """<!doctype html>
             </div>
             <div class="row-2">
               <div class="field">
-                <label for="max_attempts">Số lần thử</label>
+                <label for="max_attempts">Số lượt thử / case</label>
                 <input id="max_attempts" type="number" min="1" max="6" value="3" />
               </div>
               <div class="field">
-                <label for="attack-source">Nguồn API</label>
-                <select id="attack-source">
-                  <option value="auto">Tự quét</option>
-                  <option value="captured">Đã bắt gói</option>
-                </select>
+                <label for="max_cases">Case tối đa</label>
+                <input id="max_cases" type="number" min="1" max="30" value="12" title="Số test case tối đa trong campaign" />
               </div>
             </div>
+            <div class="field">
+              <label for="attack-source">Nguồn API</label>
+              <select id="attack-source">
+                <option value="auto">Tự quét</option>
+                <option value="captured">Đã bắt gói</option>
+              </select>
+            </div>
+            <div style="font-size:11px;color:var(--fg-muted);margin:-3px 0 8px">Mỗi case được thử tối đa số lượt ở trên; tổng case không vượt quá giới hạn này.</div>
             <button id="btn-attack" class="btn btn-primary">Bắt đầu vòng chạy</button>
             <div class="btn-row">
               <button id="btn-recon" class="btn">Quét API trước</button>
@@ -996,7 +1001,7 @@ CONSOLES_HTML = """<!doctype html>
       }
     };
 
-    function renderStepList() {
+    function renderStepList(followTail = false) {
       const box = document.getElementById("step-list");
       if (!stepList.length) {
         box.innerHTML = `<div class="empty"><b>Chưa có bước nào được chạy</b><br />Chọn mục tiêu bên trái rồi bấm <b>Bắt đầu vòng chạy</b>.</div>`;
@@ -1036,7 +1041,7 @@ CONSOLES_HTML = """<!doctype html>
         `;
       }).join("");
       const sc = box.closest(".pane-scroll");
-      if (sc && stepList.some(item => item.status === "running")) {
+      if (followTail && sc) {
         sc.scrollTop = sc.scrollHeight;
       }
     }
@@ -1241,6 +1246,7 @@ CONSOLES_HTML = """<!doctype html>
       const spec_url = document.getElementById("spec_url").value.trim();
       const campaign = document.getElementById("campaign").value;
       const payload_variants = Math.max(1, Math.min(5, parseInt(document.getElementById("payload_variants").value || "3", 10) || 3));
+      const max_cases = Math.max(1, Math.min(30, parseInt(document.getElementById("max_cases").value || "12", 10) || 12));
       const crawl = document.getElementById("crawl").checked;
       document.getElementById("run-state").textContent = "Đang quét API...";
       document.getElementById("flow-heading").textContent = `Recon · ${target_url}`;
@@ -1254,7 +1260,7 @@ CONSOLES_HTML = """<!doctype html>
         const res = await apiFetch("/api/recon", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ target_url, spec_url: spec_url || null, campaign, payload_variants, crawl, auth_session_id: authResult.session_id}),
+          body: JSON.stringify({ target_url, spec_url: spec_url || null, campaign, payload_variants, max_cases, crawl, auth_session_id: authResult.session_id}),
         });
         const d = await res.json();
         if (!res.ok) {
@@ -1263,7 +1269,8 @@ CONSOLES_HTML = """<!doctype html>
           return;
         }
         document.getElementById("k-spec").textContent = d.spec_source;
-        document.getElementById("run-state").textContent = `${d.endpoints_discovered} API · ${d.cases_synthesized} case`;
+        const casesSelected = d.cases_selected ?? Math.min(d.cases_synthesized || 0, max_cases);
+        document.getElementById("run-state").textContent = `${d.endpoints_discovered} API · ${casesSelected}/${d.cases_synthesized} case được chọn`;
         stepList.length = 0;
         stepList.push({
           step_index: 1,
@@ -1272,8 +1279,8 @@ CONSOLES_HTML = """<!doctype html>
           title: "Quét bản đồ API mục tiêu",
           status: "done",
           duration_ms: 0,
-          reasoning: `Phát hiện ${d.endpoints_discovered} endpoint và tạo ${d.cases_synthesized} kịch bản kiểm thử.`,
-          input: { target_url, campaign, crawl },
+          reasoning: `Phát hiện ${d.endpoints_discovered} endpoint, tạo ${d.cases_synthesized} case và chọn tối đa ${max_cases} case để chạy.`,
+          input: { target_url, campaign, crawl, max_cases },
           output: d,
           finding_count: 0,
         });
@@ -1295,6 +1302,7 @@ CONSOLES_HTML = """<!doctype html>
       const strategy = document.getElementById("strategy").value;
       const campaign = document.getElementById("campaign").value;
       const max_attempts = document.getElementById("max_attempts").value;
+      const max_cases = Math.max(1, Math.min(30, parseInt(document.getElementById("max_cases").value || "12", 10) || 12));
       const delay_ms = document.getElementById("delay_ms").value;
       const source = document.getElementById("attack-source").value;
       const chain = document.getElementById("chain").value;
@@ -1330,7 +1338,7 @@ CONSOLES_HTML = """<!doctype html>
       const tokenBody = {
         target_url, strategy, campaign,
         max_attempts: Number(max_attempts) || 3,
-        max_cases: 12,
+        max_cases,
         delay_ms: Number(delay_ms) || 0,
         source, chain, rotate_ua, xff_rotate,
         jitter_ms: Number(jitter_ms) || 0,
@@ -1375,6 +1383,8 @@ CONSOLES_HTML = """<!doctype html>
       es.addEventListener("step", (ev) => {
         const s = JSON.parse(ev.data);
         const existingIdx = s.step_key ? stepList.findIndex(item => item.step_key === s.step_key) : -1;
+        const sc = document.getElementById("step-list").closest(".pane-scroll");
+        const wasNearBottom = sc && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
         let idx = existingIdx;
         if (existingIdx >= 0) {
           stepList[existingIdx] = s;
@@ -1382,7 +1392,7 @@ CONSOLES_HTML = """<!doctype html>
           stepList.push(s);
           idx = stepList.length - 1;
         }
-        renderStepList();
+        renderStepList(existingIdx < 0 && wasNearBottom);
         updateProgress(false);
         if (selectedStepIdx < 0) {
           selectStep(0, true);

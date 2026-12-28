@@ -308,6 +308,7 @@ công rồi export `.har` import vào Studio.
   Schemathesis/Interactsh sau pha probe), hoặc **Chạy riêng công cụ đã
   chọn** để demo từng công cụ. Kết quả hiện thành step trong timeline,
   finding vào báo cáo pentest (Markdown/JSON) của vòng chạy.
+- Khi chọn Katana hoặc ffuf trong campaign, Studio chạy chúng trước bước lập kế hoạch DQN và đưa endpoint cùng origin tìm được vào tập case. Case mới từ công cụ được ưu tiên trong giới hạn `Case tối đa`; các scanner chuyên biệt chạy sau đó trên case đã chọn.
 - **API:** `GET /api/tools/status`, `POST /api/tools/run`
   (`{target_url, tools, profile, wordlist, timeout_s, auth_session_id}`),
   và `external_tools/external_profile/external_wordlist/external_timeout_s`

@@ -299,6 +299,7 @@ class ReconRequest(BaseModel):
     spec_url: str | None = Field(default=None, max_length=512)
     campaign: str = Field(default="all", max_length=32)
     payload_variants: int = Field(default=3, ge=1, le=5)
+    max_cases: int = Field(default=12, ge=1, le=30)
     crawl: bool = Field(default=False)
     # Phiên đăng nhập tạo trước bằng POST /api/auth/login (trả session_id),
     # giống /api/attack/stream — để crawl trong recon dùng chung cookie/
@@ -659,7 +660,7 @@ async def run_recon(req: ReconRequest, request: Request) -> dict[str, Any]:
         auth_session = _sess["auth"]
         login_cookies = _sess["cookies"]
     meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, req.campaign, req.payload_variants, req.crawl, auth_session, login_cookies)
-    return {**meta, "cases": cases}
+    return {**meta, "cases_selected": min(len(cases), req.max_cases), "cases": cases}
 
 
 @app.get("/api/capture/list")
@@ -806,7 +807,7 @@ class AttackTokenRequest(BaseModel):
     campaign: str = Field(default="all", max_length=32)
     source: str = Field(default="auto", pattern="^(auto|captured)$")
     max_attempts: int = Field(default=3, ge=1, le=6)
-    max_cases: int = Field(default=10, ge=1, le=30)
+    max_cases: int = Field(default=12, ge=1, le=30)
     delay_ms: int = Field(default=0, ge=0, le=2000)
     chain: str = Field(default="auto", pattern="^(auto|off)$")
     rotate_ua: bool = Field(default=False)
@@ -886,9 +887,27 @@ async def run_external_tools(req: ToolsRunRequest, request: Request) -> dict[str
 async def create_attack_stream_token(req: AttackTokenRequest, request: Request) -> dict[str, Any]:
     """Mint a short-lived single-use SSE stream token so EventSource needs no URL API key."""
     _check_red_api_access(request)
-    validate_http_url(req.target_url)
+    target = validate_http_url(req.target_url)
     if req.spec_url and req.spec_url.strip():
         validate_http_url(req.spec_url)
+    endpoint_scanning_tools = {"nuclei", "ffuf", "katana", "dalfox", "sqlmap", "schemathesis"}
+    has_endpoint_scanner = any(str(t).lower() in endpoint_scanning_tools for t in req.external_tools)
+    if (req.source == "captured"
+            and not _CAPTURE_STORE.to_test_cases(target, campaign=req.campaign)
+            and not has_endpoint_scanner):
+        captured_count = len(_CAPTURE_STORE.list_entries())
+        if captured_count:
+            detail = (
+                f"Đã bắt {captured_count} request nhưng chưa sinh được case cho campaign '{req.campaign}'. "
+                "Chọn All OWASP hoặc bắt/import thêm request có tham số phù hợp."
+            )
+        else:
+            detail = (
+                "Nguồn 'Đã bắt gói' đang trống. Hãy mở Proxy :8081 và thao tác trên target, "
+                "nhập file .har, hoặc chọn một công cụ quét endpoint (Nuclei/ffuf/Katana/"
+                "Dalfox/SQLMap/Schemathesis). Interactsh chỉ nhận callback, không tự dò endpoint."
+            )
+        raise HTTPException(status_code=400, detail=detail)
     token = secrets.token_urlsafe(24)
     now = time.monotonic()
     with _STREAM_TOKENS_LOCK:
@@ -941,6 +960,22 @@ def _order_cases_deterministically(cases: list[dict[str, Any]]) -> list[dict[str
     return sorted(cases, key=_rank)
 
 
+def _select_cases_for_run(cases: list[dict[str, Any]], max_cases: int) -> list[dict[str, Any]]:
+    """Interleave cases from the selected API source and external discoveries."""
+    ordered = _order_cases_deterministically(cases)
+    source_cases = [case for case in ordered if case.get("discovery_source") != "external_tool"]
+    tool_cases = [case for case in ordered if case.get("discovery_source") == "external_tool"]
+    selected: list[dict[str, Any]] = []
+    while len(selected) < max_cases and (source_cases or tool_cases):
+        if source_cases:
+            selected.append(source_cases.pop(0))
+            if len(selected) >= max_cases:
+                break
+        if tool_cases:
+            selected.append(tool_cases.pop(0))
+    return selected
+
+
 @app.get("/api/attack/stream")
 async def attack_stream(
     request: Request,
@@ -964,7 +999,7 @@ async def attack_stream(
         campaign = p.get("campaign", "all")
         source = p.get("source", "auto")
         max_attempts = int(p.get("max_attempts", 3))
-        max_cases = int(p.get("max_cases", 10))
+        max_cases = int(p.get("max_cases", 12))
         delay_ms = int(p.get("delay_ms", 0))
         chain = p.get("chain", "auto")
         rotate_ua = bool(p.get("rotate_ua", False))
@@ -1092,11 +1127,179 @@ async def attack_stream(
                     "used_fallback": False,
                 }
             else:
-                recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
+                # Capture may be cleared between token creation and stream start.
+                # Never silently turn captured-only mode into automatic recon.
+                cases = []
+                recon_meta = {
+                    "spec_source": "captured_traffic",
+                    "endpoints_discovered": len(_CAPTURE_STORE.list_entries()),
+                    "cases_synthesized": 0,
+                    "used_fallback": False,
+                }
         else:
             recon_meta, cases = await asyncio.to_thread(_synthesize_cases, target, spec, campaign, payload_variants, crawl, auth_session, login_cookies)
+        # Run every selected HTTP/API tool against the current source surface
+        # before DQN planning. Discovery tools may add routes; scanner tools
+        # contribute the routes they actually received as scan targets.
+        discovered_paths: list[str] = []
+        external_pre_run: set[str] = set()
+        _ext_headers = _external_headers(auth_session)
+        seed_endpoints: list[str] = []
+        for _case in cases:
+            _ep = str(_case.get("endpoint") or "").strip()
+            _param = str(_case.get("param_name") or "").strip()
+            if _ep and _param and str(_case.get("request_type") or "query") == "query" and "?" not in _ep:
+                _ep = f"{_ep}?{_param}=test"
+            if _ep and _ep not in seed_endpoints:
+                seed_endpoints.append(_ep)
+
+        for _tool in external_tools:
+            if _tool == "interactsh":
+                # Interactsh provides an OOB callback server, not API route discovery.
+                continue
+            _stage = "recon" if _tool in ("ffuf", "katana") else "scan"
+            yield _sse_frame("step", _make_step(
+                _stage, _tool, f"Công cụ ngoài: {_tool}", "running",
+                step_key=f"external-{_tool}",
+                reasoning=f"Đang chạy {_tool} trên surface nguồn trước khi DQN chọn case.",
+                input_data={"target_url": target, "profile": external_profile,
+                            "seed_endpoint_count": len(seed_endpoints)},
+            ))
+            _scan_target = target
+            if _tool == "schemathesis":
+                _prefix = auth_session.proxy_prefix if auth_session is not None else ("/api/proxy" if ":8000" in target else "")
+                _scan_target = target.rstrip("/") + ("/" + _prefix.strip("/") if _prefix else "")
+            _result = await asyncio.to_thread(
+                run_external_tool, _tool, _scan_target,
+                profile=external_profile, wordlist=external_wordlist,
+                headers=_ext_headers, endpoints=seed_endpoints,
+                spec_path=spec or _default_spec_path(), timeout_s=external_timeout_s,
+            )
+            external_pre_run.add(_tool)
+            _findings = _result.get("findings") or []
+            studio_findings.extend(_findings)
+            _eps = [str(ep) for ep in (_result.get("endpoints") or []) if str(ep).strip()]
+            for _finding in _findings:
+                _finding_ep = str(_finding.get("endpoint") or "").strip()
+                if _finding_ep:
+                    _eps.append(_finding_ep)
+            # These scanners consume the supplied endpoints even when they find
+            # no issue. Record those inputs as scanned routes for DQN coverage.
+            if _result.get("status") == "ok" and _tool in {"nuclei", "dalfox", "sqlmap", "schemathesis"}:
+                _eps.extend(seed_endpoints)
+            if _result.get("status") == "ok":
+                discovered_paths.extend(_eps)
+            _result["dqn_endpoint_candidates"] = list(dict.fromkeys(_eps))[:200]
+            yield _sse_frame("external_tool", _result)
+            yield _sse_frame("step", _make_step(
+                _stage, _tool, f"Công cụ ngoài: {_tool}",
+                "finding" if _findings else ("done" if _result.get("status") == "ok" else "error"),
+                step_key=f"external-{_tool}",
+                duration_ms=float(_result.get("duration_ms") or 0.0),
+                reasoning=f"{_tool}: trả về {len(set(_eps))} endpoint/candidate cho DQN.",
+                input_data={"target_url": _scan_target, "profile": external_profile,
+                            "command": " ".join(_result.get("command_redacted") or [])},
+                output_data={"status": _result.get("status"), "endpoints": list(dict.fromkeys(_eps))[:100],
+                             "error": _result.get("error", "")},
+                finding_count=len(_findings),
+            ))
+
+        if discovered_paths:
+            recon_meta["spec_source"] = f"{recon_meta['spec_source']} + external tools"
+        # Keep source-derived cases alongside tool discoveries. A discovery
+        # tool such as ffuf/katana scans the target independently of whether the
+        # initial surface came from OpenAPI or captured traffic.
+        base_endpoint_count = int(recon_meta.get("endpoints_discovered") or 0)
+        added_endpoint_count = 0
+        if discovered_paths:
+            # Keep only same-origin paths. Existing OpenAPI/capture cases retain
+            # their real method and schema; unknown discovered routes become
+            # conservative GET query probes, so DQN can exercise them too.
+            target_origin = urllib.parse.urlsplit(target)
+            existing_keys = {
+                (str(c.get("method") or "GET").upper(),
+                 str(c.get("endpoint") or "").split("?", 1)[0].rstrip("/") or "/")
+                for c in cases
+            }
+            discovered_cases: list[dict[str, Any]] = []
+            for _raw_ep in discovered_paths:
+                _full_ep = urllib.parse.urljoin(target.rstrip("/") + "/", _raw_ep)
+                _parts = urllib.parse.urlsplit(_full_ep)
+                if (_parts.scheme, _parts.netloc) != (target_origin.scheme, target_origin.netloc):
+                    continue
+                _path = _parts.path or "/"
+                _key = ("GET", _path.rstrip("/") or "/")
+                if _key in existing_keys:
+                    continue
+                _query = urllib.parse.parse_qsl(_parts.query, keep_blank_values=True)
+                _params = [{"name": name, "location": "query", "param_type": "string", "example": value or "test"}
+                           for name, value in _query]
+                # Path-only discoveries have no request schema. Add one ordinary
+                # query input so the route is included in the active probe set.
+                if not _params:
+                    _params = [{"name": "q", "location": "query", "param_type": "string", "example": "test"}]
+                _profile = {"path": _path, "method": "GET", "summary": "Endpoint discovered by external tool",
+                            "parameters": _params, "potential_vulnerabilities": []}
+                _surface = {"endpoints": [_profile]}
+                _generated = OpenAPIPayloadSynthesizer(_surface).synthesize_test_cases(
+                    campaign=campaign or "all", payload_variants=payload_variants
+                )
+                if _generated:
+                    for _case in _generated:
+                        _case["discovery_source"] = "external_tool"
+                    discovered_cases.extend(_generated)
+                    existing_keys.add(_key)
+                    added_endpoint_count += 1
+            cases.extend(discovered_cases)
+            recon_meta["endpoints_discovered"] = base_endpoint_count + added_endpoint_count
+            recon_meta["external_endpoints_discovered"] = len(set(discovered_paths))
+            recon_meta["external_endpoints_probe_ready"] = added_endpoint_count
+            recon_meta["cases_synthesized"] = len(cases)
         _recon_ms = (time.perf_counter() - _t_recon) * 1000.0
-        selected_cases = _order_cases_deterministically(cases)[:max_cases]
+        selected_cases = _select_cases_for_run(cases, max_cases)
+        dqn_case_plan: list[dict[str, Any]] = []
+        if strategy == "dqn" and _ADVISOR.available and selected_cases:
+            # Plan endpoint order after external scanning and before active probes.
+            scored_cases: list[tuple[float, int, dict[str, Any]]] = []
+            for _idx, _case in enumerate(selected_cases):
+                _family = str(_case.get("family") or "SQL_INJECTION").upper()
+                _request_type = str(_case.get("request_type") or "query").lower()
+                _method = str(_case.get("method") or "GET").upper()
+                _valid_specs = get_valid_actions_for_case(
+                    family=_family, phase="probe", tried_action_ids=set(), can_pivot=False,
+                )
+                _state = encode_pentest_state_64d(
+                    phase="probe", endpoint_index=_idx,
+                    total_endpoints=max(len(selected_cases), 1),
+                    family=_family, method=_method, request_type=_request_type,
+                    attempt_num=1, max_attempts=effective_attempts,
+                    last_status=None, rule_score=0.0, ml_score=None,
+                    anomaly_score=None, threat_score=0.0,
+                    dlp_redacted=False, consecutive_blocks=0,
+                    tried_action_ids=set(), available_actions=_valid_specs,
+                )
+                async with advisor_lock:
+                    _best_probe, _ranking = _ADVISOR.recommend(
+                        _state, _valid_specs, top_k=5, session_bias=stream_bias,
+                    )
+                _best_q = next((float(row.get("q_value", 0.0)) for row in _ranking
+                                if row.get("action") == _best_probe.action_id), 0.0)
+                _case["dqn_plan"] = {
+                    "action": _best_probe.action_id,
+                    "transformation": _best_probe.transformation,
+                    "q_value": round(_best_q, 4),
+                }
+                dqn_case_plan.append({
+                    "endpoint": str(_case.get("endpoint") or ""),
+                    "method": _method,
+                    "family": _family,
+                    "action": _best_probe.action_id,
+                    "transformation": _best_probe.transformation,
+                    "q_value": round(_best_q, 4),
+                })
+                scored_cases.append((_best_q, _idx, _case))
+            scored_cases.sort(key=lambda row: (-row[0], row[1]))
+            selected_cases = [row[2] for row in scored_cases]
 
         yield _sse_frame(
             "start",
@@ -1112,6 +1315,8 @@ async def attack_stream(
                 "recon": {
                     "spec_source": recon_meta["spec_source"],
                     "endpoints_discovered": recon_meta["endpoints_discovered"],
+                    "external_endpoints_discovered": recon_meta.get("external_endpoints_discovered", 0),
+                    "external_endpoints_probe_ready": recon_meta.get("external_endpoints_probe_ready", 0),
                     "cases_selected": len(selected_cases),
                     "used_fallback": recon_meta["used_fallback"],
                 },
@@ -1156,6 +1361,8 @@ async def attack_stream(
                 output_data={
                     "spec_source": recon_meta["spec_source"],
                     "endpoints_discovered": recon_meta["endpoints_discovered"],
+                    "external_endpoints_discovered": recon_meta.get("external_endpoints_discovered", 0),
+                    "external_endpoints_probe_ready": recon_meta.get("external_endpoints_probe_ready", 0),
                     "used_fallback": recon_meta["used_fallback"],
                 },
             ),
@@ -1164,7 +1371,7 @@ async def attack_stream(
             "step",
             _make_step(
                 "plan",
-                "OpenAPIPayloadSynthesizer + PentestDQNAdvisor" if strategy == "dqn" else "OpenAPIPayloadSynthesizer",
+                "OpenAPIPayloadSynthesizer + PentestDQNAdvisor" if dqn_case_plan else "OpenAPIPayloadSynthesizer",
                 "AI lập kế hoạch kiểm thử",
                 "done",
                 reasoning=f"Chọn {len(selected_cases)} kịch bản cho chiến dịch '{campaign}' theo chiến lược '{strategy}'.",
@@ -1172,6 +1379,8 @@ async def attack_stream(
                 output_data={
                     "cases_synthesized": len(cases),
                     "cases_selected": len(selected_cases),
+                    "dqn_planned": bool(dqn_case_plan),
+                    "dqn_case_plan": dqn_case_plan,
                     "endpoints": [f"{str(c.get('method') or 'GET').upper()} {c.get('endpoint', '')} ({c.get('family', '')})" for c in selected_cases],
                 },
             ),
@@ -1191,7 +1400,9 @@ async def attack_stream(
         async def _external_phase(tool_names: list[str]):
             """Chạy từng công cụ ngoài, phát step SSE + gom finding vào report."""
             for _tool in tool_names:
-                if _tool not in external_tools:
+                # Katana/ffuf have already run in the recon phase so their
+                # endpoint results were available to DQN case synthesis.
+                if _tool not in external_tools or _tool in external_pre_run:
                     continue
                 _stage = "recon" if _tool in ("ffuf", "katana") else ("verify" if _tool == "interactsh" else "scan")
                 yield _sse_frame("step", _make_step(
