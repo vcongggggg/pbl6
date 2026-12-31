@@ -1105,7 +1105,7 @@ test("#16: PayloadEvidenceDrawer explains override when risk_score differs from 
   const htmlOv = renderToStaticMarkup(
     React.createElement(PayloadEvidenceDrawer, { event: baseEvent, onClose: () => {} })
   );
-  assert.ok(htmlOv.includes("Override applied: Rule &gt;= 85 (weighted 41.5 -&gt; final 95.0)"));
+  assert.ok(htmlOv.includes("Áp dụng ép chặn: Luật &gt;= 85 (tổng trọng số 41.5 -&gt; điểm cuối 95.0)"));
   assert.ok(htmlOv.includes("Request URL:"));
   assert.ok(htmlOv.includes("/api/search?q=1"));
 
@@ -1113,7 +1113,7 @@ test("#16: PayloadEvidenceDrawer explains override when risk_score differs from 
   const htmlNoOv = renderToStaticMarkup(
     React.createElement(PayloadEvidenceDrawer, { event: matchingEvent, onClose: () => {} })
   );
-  assert.ok(!htmlNoOv.includes("Override applied:"));
+  assert.ok(!htmlNoOv.includes("Áp dụng ép chặn:"));
 });
 
 test("#17: deriveSlugFromUrl disambiguates hosts and ports without collapsing to first octet", () => {
@@ -1208,8 +1208,8 @@ test("Package 1 UI: LiveEventsTable shows MONITOR badge and Drawer displays ML >
     React.createElement(PayloadEvidenceDrawer, { event: dlpMonitorEvent, onClose: () => {} })
   );
   assert.ok(drawerHtml.includes("ML ≥ 93"));
-  assert.ok(drawerHtml.includes("Override applied: ML &gt;= 93"));
-  assert.ok(drawerHtml.includes("No signature match"));
+  assert.ok(drawerHtml.includes("Áp dụng ép chặn: ML &gt;= 93"));
+  assert.ok(drawerHtml.includes("Không khớp mẫu luật"));
   assert.ok(!drawerHtml.includes("ML ≥ 90"));
 });
 
@@ -1242,7 +1242,7 @@ test("Package 2 UI: PayloadEvidenceDrawer renders Sanitized Request Body, redact
   const drawerHtml = renderToStaticMarkup(
     React.createElement(PayloadEvidenceDrawer, { event: xssBodyEvent, onClose: () => {} })
   );
-  assert.ok(drawerHtml.includes("Sanitized Request Body:"));
+  assert.ok(drawerHtml.includes("Nội dung Request (đã che bí mật):"));
   assert.ok(drawerHtml.includes("password ▸ REDACTED"));
   assert.ok(drawerHtml.includes("truncated"));
   assert.ok(drawerHtml.includes("alert(1)"));
