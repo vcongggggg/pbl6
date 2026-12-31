@@ -51,12 +51,19 @@ def main() -> None:
         label="Stage 1-2 Rolling Mean Reward",
     )
     ax1.plot(s3_x, s3_hyb_rewards, color="#fda4af", alpha=0.35, linewidth=0.9)
+    meta_path = ROOT_DIR / "attack-lab" / "models" / "pentest_dqn_v2_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    cur = meta.get("curriculum_metrics", {})
+    s3_mean = float(cur.get("stage3_avg_reward", -4.33))
+    episodes_total = int(meta.get("episodes_trained", 800))
+    blind_red = float(cur.get("stage3_blind_retries_reduction_pct", 42.31))
+
     ax1.plot(
         s3_x,
         _rolling_mean(s3_hyb_rewards, 15),
         color="#be123c",
         linewidth=2.2,
-        label="Stage 3 Hybrid v3.0 Mean (-14.32)",
+        label=f"Stage 3 Hybrid v3.0 Mean ({s3_mean:.2f})",
     )
     ax1.axvline(200, color="#475569", linestyle="--", linewidth=1.1)
     ax1.axvline(400, color="#475569", linestyle="--", linewidth=1.1)
@@ -66,7 +73,7 @@ def main() -> None:
     ax1.text(300, max(rewards) * 0.90, "Stage 2\nHardened Rules\n(Ep 201-400)", ha="center", fontsize=8.5, fontweight="bold", color="#0f172a")
     ax1.text(500, max(rewards) * 0.86, "Stage 3\nInterleaved\nHybrid v3.0\n(Ep 401-600)", ha="center", fontsize=8.5, fontweight="bold", color="#0f172a")
 
-    ax1.set_title("(a) 3-Stage Curriculum Reward Convergence (600 Episodes)", fontsize=10.5, fontweight="bold", pad=10)
+    ax1.set_title(f"(a) 4-Stage Curriculum Reward Convergence ({episodes_total} Episodes)", fontsize=10.5, fontweight="bold", pad=10)
     ax1.set_xlabel("Training Episode", fontsize=9.5)
     ax1.set_ylabel("Cumulative Episode Reward", fontsize=9.5)
     ax1.grid(True, linestyle="--", alpha=0.3)
@@ -89,7 +96,7 @@ def main() -> None:
         linestyle="-.",
         label="Stealth Pivot Efficiency % (Right)",
     )
-    ax2.set_title("(b) Stage 3 Hybrid v3.0: Blind Retries Reduction (-8.51%)", fontsize=10.5, fontweight="bold", pad=10)
+    ax2.set_title(f"(b) Stage 3 Hybrid v3.0: Blind Retries Reduction ({blind_red:.2f}%)", fontsize=10.5, fontweight="bold", pad=10)
     ax2.set_xlabel("Training Episode (Hybrid v3.0 Encounters)", fontsize=9.5)
     ax2.set_ylabel("Rolling Mean Blind Retries", fontsize=9.5, color="#e11d48")
     ax2_twin.set_ylabel("Stealth Pivot Efficiency (%)", fontsize=9.5, color="#059669")

@@ -289,16 +289,14 @@ def _matches_prefix(path: str, prefix: str) -> bool:
 class SchemaValidator:
     """Validates incoming requests against OpenAPI specification with Route-Tiered Policy."""
 
+    MAX_VIOLATIONS: int = 50
+
     def __init__(
         self,
-        target_api_url: str = "http://vulnerable-api:5000",
-        cache_ttl_seconds: int = 600,
         spec: dict[str, Any] | None = None,
         enforcement_policy: str = "route_tiered",
         strict_route_prefixes: tuple[str, ...] | None = None,
     ) -> None:
-        self.target_api_url = target_api_url.rstrip("/")
-        self.cache_ttl_seconds = cache_ttl_seconds
         self.enforcement_policy = enforcement_policy
         self._spec: dict[str, Any] = spec or BUILTIN_TARGET_SPEC
         self._explicit_strict_route_prefixes: tuple[str, ...] | None = (
@@ -412,7 +410,21 @@ class SchemaValidator:
         # 3. Validate Request Body
         violations.extend(self._validate_request_body(operation_spec, body_bytes, content_type, template_path, effective_policy))
 
-        return violations
+        return self._cap_violations(violations)
+
+    @classmethod
+    def _cap_violations(cls, violations: list[SchemaViolation]) -> list[SchemaViolation]:
+        if len(violations) <= cls.MAX_VIOLATIONS:
+            return violations
+        omitted = len(violations) - cls.MAX_VIOLATIONS
+        return violations[: cls.MAX_VIOLATIONS] + [
+            SchemaViolation(
+                field="_truncated",
+                reason=f"Additional schema violations omitted ({omitted} more exceeded cap of {cls.MAX_VIOLATIONS}).",
+                violation_type="VIOLATIONS_TRUNCATED",
+                is_penalty=any(v.is_penalty for v in violations[cls.MAX_VIOLATIONS :]),
+            )
+        ]
 
     def _validate_path_params(
         self,
@@ -548,7 +560,17 @@ class SchemaValidator:
 
         parsed_query: dict[str, list[str]] = {}
         if isinstance(query_params, str) and query_params:
-            parsed_query = parse_qs(query_params, keep_blank_values=True)
+            try:
+                parsed_query = parse_qs(query_params, keep_blank_values=True, max_num_fields=1000)
+            except ValueError:
+                return [
+                    SchemaViolation(
+                        field="query",
+                        reason="Query string exceeded maximum permitted field count (1000).",
+                        violation_type="TOO_MANY_FIELDS",
+                        is_penalty=True,
+                    )
+                ]
         elif isinstance(query_params, dict):
             for k, v in query_params.items():
                 parsed_query[k] = [str(v)] if not isinstance(v, list) else [str(x) for x in v]
@@ -655,13 +677,18 @@ class SchemaValidator:
             )
             return violations
 
-        media_spec = content_spec.get(selected_ct, {})
+        if selected_ct == "multipart/form-data":
+            media_spec = content_spec.get("multipart/form-data") or content_spec.get("application/x-www-form-urlencoded") or content_spec.get("application/json") or {}
+        else:
+            media_spec = content_spec.get(selected_ct, {})
         schema = media_spec.get("schema")
         if not schema:
             return violations
 
         if selected_ct == "application/x-www-form-urlencoded":
             return self._validate_form_body(schema, body_bytes, template_path, policy)
+        if selected_ct == "multipart/form-data":
+            return self._validate_multipart_body(schema, body_bytes, content_type, template_path, policy)
 
         try:
             body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))  # type: ignore
@@ -711,6 +738,8 @@ class SchemaValidator:
                             is_penalty=True,
                         )
                     )
+                    if len(violations) > self.MAX_VIOLATIONS:
+                        break
 
         for prop_name, prop_schema in properties.items():
             if prop_name not in body_json:
@@ -812,8 +841,12 @@ class SchemaValidator:
         if content_type:
             ct_base = content_type.split(";")[0].strip().lower()
             for declared_ct in content_spec:
-                if declared_ct.lower() == ct_base or declared_ct.lower() in ct_base:
+                if declared_ct.lower() == ct_base:
                     return declared_ct
+            if ct_base == "multipart/form-data" and (
+                "application/json" in content_spec or "application/x-www-form-urlencoded" in content_spec
+            ):
+                return "multipart/form-data"
             return None
 
         has_json = "application/json" in content_spec
@@ -830,17 +863,14 @@ class SchemaValidator:
             return "application/json"
         return next(iter(content_spec), None)
 
-    def _validate_form_body(
+    def _validate_parsed_fields(
         self,
+        parsed_form: dict[str, list[str]],
         schema: dict[str, Any],
-        body_bytes: bytes | None,
         template_path: str,
         policy: str,
     ) -> list[SchemaViolation]:
         violations: list[SchemaViolation] = []
-        body_str = (body_bytes or b"").decode("utf-8", errors="replace")
-        parsed_form = parse_qs(body_str, keep_blank_values=True)
-
         for req_field in schema.get("required", []):
             if req_field not in parsed_form or not parsed_form[req_field]:
                 violations.append(
@@ -864,6 +894,8 @@ class SchemaValidator:
                             is_penalty=True,
                         )
                     )
+                    if len(violations) > self.MAX_VIOLATIONS:
+                        break
 
         for prop_name, prop_schema in properties.items():
             if prop_name not in parsed_form:
@@ -874,3 +906,48 @@ class SchemaValidator:
                 )
 
         return violations
+
+    def _validate_multipart_body(
+        self,
+        schema: dict[str, Any],
+        body_bytes: bytes | None,
+        content_type: str | None,
+        template_path: str,
+        policy: str,
+    ) -> list[SchemaViolation]:
+        from app.security.engine import _parse_multipart_fields
+
+        raw_bytes = body_bytes or b""
+        body_str = raw_bytes.decode("utf-8", errors="replace")
+        parsed_list = _parse_multipart_fields(raw_bytes, content_type, body_str)
+        if parsed_list is None:
+            return [
+                SchemaViolation(
+                    field="body",
+                    reason="Malformed multipart/form-data request body.",
+                    violation_type="INVALID_MULTIPART",
+                    is_penalty=True,
+                )
+            ]
+        return self._validate_parsed_fields(dict(parsed_list), schema, template_path, policy)
+
+    def _validate_form_body(
+        self,
+        schema: dict[str, Any],
+        body_bytes: bytes | None,
+        template_path: str,
+        policy: str,
+    ) -> list[SchemaViolation]:
+        body_str = (body_bytes or b"").decode("utf-8", errors="replace")
+        try:
+            parsed_form = parse_qs(body_str, keep_blank_values=True, max_num_fields=1000)
+        except ValueError:
+            return [
+                SchemaViolation(
+                    field="body",
+                    reason="Form body exceeded maximum permitted field count (1000).",
+                    violation_type="TOO_MANY_FIELDS",
+                    is_penalty=True,
+                )
+            ]
+        return self._validate_parsed_fields(parsed_form, schema, template_path, policy)

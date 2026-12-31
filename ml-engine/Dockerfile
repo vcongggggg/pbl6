@@ -17,6 +17,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir "numpy>=1.26.0" "xgboost>=2.0.0"
 
 COPY health_server.py ./health_server.py
+# Ponytail #19: health_server.py does `from features.extractor import ...`,
+# so the image must carry the package — docker-compose volume-mounts used
+# to paper over this, but the image alone could not import its own server.
+COPY features ./features
+# Ponytail fix4 #4 (second half of #19): health_server.py verifies the model
+# artifacts at startup (xgb_v2.ubj, iforest_v2.npz + SHA-256 metadata), so
+# the image must carry them — otherwise a standalone `docker run` dies with
+# FileNotFoundError. Compose still volume-mounts the same paths read-only,
+# which shadows these copies with identical content.
+COPY artifacts ./artifacts
 
 RUN groupadd --system --gid 1001 appuser \
     && useradd --system --uid 1001 --gid appuser --home-dir /app --shell /sbin/nologin appuser \

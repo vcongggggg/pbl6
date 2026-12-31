@@ -140,7 +140,7 @@ def main() -> int:
         # 2. WAF Gateway
         print("2. Spawning WAF Gateway v3.0 (Port 8000)...")
         g_env = dict(env)
-        py_paths = [str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine"), str(ROOT_DIR / "attack-lab")]
+        py_paths = [str(ROOT_DIR / "gateway"), str(ROOT_DIR / "ml-engine")]
         g_env["PYTHONPATH"] = os.pathsep.join(py_paths)
         p_gw = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--log-level", "warning"],

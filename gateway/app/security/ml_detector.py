@@ -110,7 +110,9 @@ def _extract_http_params(
     params: list[tuple[str, str]] = []
 
     if query_params:
-        for seg in query_params.split("&"):
+        for seg in query_params.split("&", 256)[:256]:
+            if len(params) >= 256:
+                break
             if not seg:
                 continue
             if "=" in seg:
@@ -160,7 +162,9 @@ def _extract_http_params(
                         for item in reversed(val):
                             stack.append((key, item))
         elif not stripped.startswith("<") and "=" in body_text:
-            for seg in body_text.split("&"):
+            for seg in body_text.split("&", 256)[:256]:
+                if len(params) >= 256:
+                    break
                 if not seg:
                     continue
                 if "=" in seg:

@@ -131,7 +131,7 @@ def test_a03_jwt_hash_separation_and_cookie_rotation_bola(client: TestClient):
     get_rate_limiter().reset()
     prev = _set_waf_mode("ACTIVE_BLOCKING")
     try:
-        for oid in range(1, 12):
+        for oid in range(1, 22):
             respx.get(f"http://vulnerable-api:5000/api/v2/invoices/{oid}").mock(
                 return_value=httpx.Response(200, json={"id": oid})
             )
@@ -146,10 +146,10 @@ def test_a03_jwt_hash_separation_and_cookie_rotation_bola(client: TestClient):
             )
             assert r.status_code == 200
 
-        # Cookie rotation from the same IP is caught by Tier-1 IP BOLA window (threshold 8)
+        # Cookie rotation from the same IP is caught by Tier-1 IP BOLA window (threshold 20)
         bola.reset()
         blocked = False
-        for oid in range(1, 10):
+        for oid in range(1, 22):
             r = client.get(
                 f"/api/proxy/api/v2/invoices/{oid}",
                 cookies={"session_id": f"rot-{uuid.uuid4().hex}"},

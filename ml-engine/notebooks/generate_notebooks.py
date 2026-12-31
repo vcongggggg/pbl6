@@ -35,7 +35,7 @@ nb1_cells = [
         "cell_type": "markdown",
         "metadata": {},
         "source": [
-            "# PBL6 — NOTEBOOK 01: HUẤN LUYỆN VÀ ĐỐI SÁNH MÔ HÌNH HỌC MÁY PHÒNG THỦ WEB API (26-D)\n",
+            "# PBL6 — NOTEBOOK 01: HUẤN LUYỆN VÀ ĐỐI SÁNH MÔ HÌNH HỌC MÁY PHÒNG THỦ WEB API (27-D)\n",
             "## Nền Tảng An Ninh Web API Thông Minh & Tác Tử Tự Động Diễn Tập Tấn Công Trên Cyber Range Phân Tán\n",
             "\n",
             "> **Tác giả:** Trần Văn Công (Thành viên A — AI Security & WAF Engine)\n",
@@ -45,9 +45,9 @@ nb1_cells = [
             "> - Kiến trúc **Zero-Leakage & Zero-Pickle**: Khử trùng bằng `canonical_hash` (SHA-256, loại trừ trùng lặp tuyệt đối với `CSIC 2010` và `Benchmark 1000 Diverse`), xuất bản mô hình dưới định dạng `UBJSON` (`.ubj`) và `NumPy .npz`.\n",
             ">\n",
             "> **Quy trình 8 bước trong Notebook:**\n",
-            "> 1. Nạp thư viện học máy & pipeline chuẩn hóa **26 chiều đặc trưng (`CANONICAL_FEATURE_NAMES_V2`)**.\n",
+            "> 1. Nạp thư viện học máy & pipeline chuẩn hóa **27 chiều đặc trưng (`CANONICAL_FEATURE_NAMES_V2`)**.\n",
             "> 2. Khảo sát tập dữ liệu **Zero-Leakage Defense v2** (`train.csv`, `val.csv`, `test.csv`) và `split_manifest_v2.json`.\n",
-            "> 3. Trích xuất vector 26 chiều cho toàn bộ Train/Val/Test và thống kê độ phân tách Benign vs Attack.\n",
+            "> 3. Trích xuất vector 27 chiều cho toàn bộ Train/Val/Test và thống kê độ phân tách Benign vs Attack.\n",
             "> 4. Đối sánh **5 mô hình ứng viên**: `LogisticRegression`, `DecisionTree`, `RandomForest`, `XGBoost`, `LightGBM`.\n",
             "> 5. Trực quan hóa đánh đổi Độ chính xác (Macro-F1) vs Độ trễ suy luận (ms/req) và lý do chọn **Champion XGBoost**.\n",
             "> 6. Huấn luyện **Champion Cost-Sensitive Regularized XGBoost** (cân bằng trọng số lớp) và đánh giá trên Test set (`N = 6,929`).\n",
@@ -61,7 +61,7 @@ nb1_cells = [
         "metadata": {},
         "outputs": [],
         "source": [
-            "# 1. Thiết lập môi trường, đường dẫn và nạp pipeline 26 đặc trưng chuẩn hóa\n",
+            "# 1. Thiết lập môi trường, đường dẫn và nạp pipeline 27 đặc trưng chuẩn hóa\n",
             "import hashlib\n",
             "import json\n",
             "import sys\n",
@@ -103,10 +103,10 @@ nb1_cells = [
             "if str(ml_dir) not in sys.path:\n",
             "    sys.path.insert(0, str(ml_dir))\n",
             "\n",
-            "from features.extractor import CANONICAL_FEATURE_NAMES_V2, extract_batch_26_vectors\n",
+            "from features.extractor import CANONICAL_FEATURE_NAMES_V2, extract_batch_27_vectors\n",
             "\n",
             "print(f\"[+] Thư mục gốc đề tài: {repo_root}\")\n",
-            "print(f\"[+] Không gian đặc trưng chuẩn hóa: {len(CANONICAL_FEATURE_NAMES_V2)} chiều (f1–f26)\")\n",
+            "print(f\"[+] Không gian đặc trưng chuẩn hóa: {len(CANONICAL_FEATURE_NAMES_V2)} chiều (f1–f27)\")\n",
             "for idx, fname in enumerate(CANONICAL_FEATURE_NAMES_V2, start=1):\n",
             "    print(f\"    f{idx:02d}: {fname}\")"
         ]
@@ -145,7 +145,7 @@ nb1_cells = [
             "    'Test': test_df['attack_type'].value_counts(),\n",
             "}).fillna(0).astype(int)\n",
             "dist_table['Total'] = dist_table.sum(axis=1)\n",
-            "print(\"\\n=== Phân bố 5 lớp chuẩn tắc trên Train / Val / Test ===\")\n",
+            "print(\"\\n=== Phân bố 6 lớp chuẩn tắc trên Train / Val / Test ===\")\n",
             "display(dist_table)\n",
             "\n",
             "if 'source' in train_df.columns:\n",
@@ -159,7 +159,7 @@ nb1_cells = [
             "# Trực quan hóa phân bố lớp và nguồn dữ liệu\n",
             "fig, axes = plt.subplots(1, 2, figsize=(15, 5))\n",
             "dist_table[['Train', 'Val', 'Test']].plot(kind='bar', ax=axes[0], color=['#2563eb', '#f59e0b', '#10b981'])\n",
-            "axes[0].set_title('Phân bố 5 lớp trên Train / Val / Test', fontsize=12, fontweight='bold')\n",
+            "axes[0].set_title('Phân bố 6 lớp trên Train / Val / Test', fontsize=12, fontweight='bold')\n",
             "axes[0].set_ylabel('Số mẫu')\n",
             "axes[0].tick_params(axis='x', rotation=20)\n",
             "\n",
@@ -180,11 +180,11 @@ nb1_cells = [
         "cell_type": "markdown",
         "metadata": {},
         "source": [
-            "## 3. Trích Xuất Không Gian 26 Đặc Trưng Chuẩn Hóa (`f1–f26`)\n",
+            "## 3. Trích Xuất Không Gian 27 Đặc Trưng Chuẩn Hóa (`f1–f27`)\n",
             "\n",
-            "Mỗi request đi qua `extract_batch_26_vectors(...)` gồm:\n",
+            "Mỗi request đi qua `extract_batch_27_vectors(...)` gồm:\n",
             "- **17 đặc trưng cơ sở (`f1–f17`):** Hình thái chuỗi (`length`, `entropy`, mật độ ký tự đặc biệt `' \" < > ; - / \\ ()`, `special_char_ratio`) và bộ đếm từ khóa/regex (`sql_keyword_count`, `xss_keyword_count`, `sqli_regex_matches`, `xss_regex_matches`, `path_traversal_matches`).\n",
-            "- **9 đặc trưng nâng cao v2 (`f18–f26`):** `cmd_keyword_count`, `cmd_regex_matches`, `encoding_layer_depth`, `sql_comment_and_func_score`, `param_value_entropy_ratio`, `numeric_anomaly_flag`, `natural_text_ratio`, `safe_structured_ratio`, `protocol_complexity_score`."
+            "- **10 đặc trưng nâng cao v2 (`f18–f27`):** `cmd_keyword_count`, `cmd_regex_matches`, `encoding_layer_depth`, `sql_comment_and_func_score`, `param_value_entropy_ratio`, `numeric_anomaly_flag`, `natural_text_ratio`, `safe_structured_ratio`, `protocol_complexity_score`, `ssrf_regex_matches`."
         ]
     },
     {
@@ -193,19 +193,20 @@ nb1_cells = [
         "metadata": {},
         "outputs": [],
         "source": [
-            "# 3. Trích xuất ma trận 26 đặc trưng (float32) cho Train / Val / Test\n",
+            "# 3. Trích xuất ma trận 27 đặc trưng (float32) cho Train / Val / Test\n",
             "CANONICAL_CLASSES = [\n",
             "    'BENIGN',\n",
             "    'COMMAND_INJECTION',\n",
             "    'PATH_TRAVERSAL',\n",
             "    'SQL_INJECTION',\n",
             "    'XSS',\n",
+            "    'SSRF',\n",
             "]\n",
             "CLASS_TO_INT = {name: idx for idx, name in enumerate(CANONICAL_CLASSES)}\n",
             "\n",
             "def extract_split(df, split_name):\n",
             "    t0 = time.perf_counter()\n",
-            "    X = extract_batch_26_vectors(df.to_dict(orient='records'))\n",
+            "    X = extract_batch_27_vectors(df.to_dict(orient='records'))\n",
             "    elapsed = time.perf_counter() - t0\n",
             "    y = np.array([CLASS_TO_INT[str(v).strip().upper()] for v in df['attack_type']], dtype=int)\n",
             "    print(f\"[+] {split_name:<5s}: shape={X.shape}, thời gian={elapsed:.2f}s ({len(df)/max(1e-5, elapsed):.0f} req/s)\")\n",
@@ -250,7 +251,7 @@ nb1_cells = [
             "ax.set_xticks(x_idx)\n",
             "ax.set_xticklabels(key_feats, rotation=28, ha='right')\n",
             "ax.set_ylabel('Tỉ lệ trung bình chuẩn hóa theo cặp')\n",
-            "ax.set_title('Tách Biệt Đặc Trưng Benign vs Attack Trên Không Gian 26-D', fontsize=12, fontweight='bold')\n",
+            "ax.set_title('Tách Biệt Đặc Trưng Benign vs Attack Trên Không Gian 27-D', fontsize=12, fontweight='bold')\n",
             "ax.legend()\n",
             "plt.tight_layout()\n",
             "plt.show()"
@@ -262,7 +263,7 @@ nb1_cells = [
         "source": [
             "## 4. Huấn Luyện & Đối Sánh 5 Thuật Toán Ứng Viên Trên Tập Validation\n",
             "\n",
-            "Thực hiện đối sánh công bằng cùng 5 bộ phân loại trong `train_defense_v2.py` trên cùng ma trận 26 chiều (`X_train` → `X_val`): **LogisticRegression**, **DecisionTree**, **RandomForest**, **XGBoost**, **LightGBM**."
+            "Thực hiện đối sánh công bằng cùng 5 bộ phân loại trong `train_defense_v2.py` trên cùng ma trận 27 chiều (`X_train` → `X_val`): **LogisticRegression**, **DecisionTree**, **RandomForest**, **XGBoost**, **LightGBM**."
         ]
     },
     {
@@ -455,7 +456,7 @@ nb1_cells = [
             "axes[1].tick_params(axis='x', rotation=30)\n",
             "\n",
             "importances.plot(kind='barh', ax=axes[2], color='#0d9488')\n",
-            "axes[2].set_title('Top-15 Đặc Trưng Quan Trọng Nhất (26-D)', fontsize=11.5, fontweight='bold')\n",
+            "axes[2].set_title('Top-15 Đặc Trưng Quan Trọng Nhất (27-D)', fontsize=11.5, fontweight='bold')\n",
             "axes[2].set_xlabel('Gain Importance')\n",
             "\n",
             "plt.tight_layout()\n",
@@ -513,7 +514,7 @@ nb1_cells = [
             "        return min(100.0, 60.0 + (40.0 * diff))\n",
             "\n",
             "df_bench1000 = pd.read_csv(repo_root / 'data' / 'benchmark_1000_diverse.csv')\n",
-            "X_b1000 = extract_batch_26_vectors(df_bench1000.to_dict(orient='records'))\n",
+            "X_b1000 = extract_batch_27_vectors(df_bench1000.to_dict(orient='records'))\n",
             "y_b1000_atk = df_bench1000['label'].to_numpy() != 0\n",
             "b_risks = np.array([score_anomaly(s) for s in iforest.decision_function(scaler.transform(X_b1000))])\n",
             "\n",
@@ -638,11 +639,11 @@ nb2_cells = [
             "> \n",
             "> **Mục tiêu cốt lõi của Notebook:**\n",
             "> 1. **Nạp Model Artifacts v2.0**: Xác thực tính toàn vẹn SHA-256 cho cả Champion XGBoost v2 (`xgb_v2.ubj`) và Zero-Pickle Isolation Forest (`iforest_v2.npz`) TRƯỚC KHI nạp.\n",
-            "> 2. **Đánh giá độc lập trên Tập Test Zero-Leakage** (`data/processed/defense_v2/test.csv`, N=6,929 mẫu) với độ tương đương Serving-Training tuyệt đối qua `extract_26_from_http`.\n",
+            "> 2. **Đánh giá độc lập trên Tập Test Zero-Leakage** (`data/processed/defense_v2/test.csv`, N=6,929 mẫu) với độ tương đương Serving-Training tuyệt đối qua `extract_27_from_http`.\n",
             "> 3. **Bóc tách hiệu năng theo từng loại Web API**: Đo lường tỷ lệ bắt độc chi tiết trên **REST, GraphQL, SOAP/XML, JSON-RPC, Generic Web**.\n",
-            "> 4. Bóc tách Classification Report chi tiết (Precision, Recall, F1 theo 5 lớp chuẩn tắc: BENIGN, COMMAND_INJECTION, PATH_TRAVERSAL, SQL_INJECTION, XSS).\n",
+            "> 4. Bóc tách Classification Report chi tiết (Precision, Recall, F1 theo 6 lớp chuẩn tắc: BENIGN, COMMAND_INJECTION, PATH_TRAVERSAL, SQL_INJECTION, XSS, SSRF).\n",
             "> 5. Vẽ ma trận nhầm lẫn (Confusion Matrix Heatmap).\n",
-            "> 6. Xếp hạng tầm quan trọng của 26 đặc trưng (Feature Importance Ranking).\n",
+            "> 6. Xếp hạng tầm quan trọng của 27 đặc trưng (Feature Importance Ranking).\n",
             "> 7. Đánh giá mô hình Zero-Pickle Isolation Forest (Phân phối Anomaly Score & Khả năng bẫy Zero-Day).\n",
             "> 8. **Kiểm thử ngoại sinh Zero-Shot trên CSIC 2010 Benchmark** (Đối sánh Standalone XGBoost v2 vs Hybrid Defense-in-Depth).\n",
             "> 9. **Interactive Multi-Protocol Live Sandbox**: Thử nghiệm trực tiếp với 4 dòng Web API (REST, GraphQL, SOAP, JSON-RPC) để kiểm tra phản xạ tức thì của WAF."
@@ -691,7 +692,7 @@ nb2_cells = [
             "    if p not in sys.path:\n",
             "        sys.path.insert(0, p)\n",
             "\n",
-            "from features.extractor import CANONICAL_FEATURE_NAMES_V2 as CANONICAL_FEATURE_NAMES, extract_26_from_http\n",
+            "from features.extractor import CANONICAL_FEATURE_NAMES_V2 as CANONICAL_FEATURE_NAMES, extract_27_from_http\n",
             "from app.security.protocol_detector import ApiProtocolDetector, UniversalPayloadExtractor, ApiProtocol\n",
             "from app.security.ml_detector import MLDetector\n",
             "from app.security.anomaly import AnomalyDetector\n",
@@ -757,7 +758,7 @@ nb2_cells = [
         "source": [
             "## 3. Nạp Tập Dữ Liệu Kiểm Thử Zero-Leakage (Defense v2.0 Test Set)\n",
             "\n",
-            "Kiểm thử trên tập dữ liệu chuẩn hóa **Defense v2.0 Test Set (N=6,929 mẫu)** đã được chứng minh **Zero-Leakage (0 mẫu trùng giữa Train, Validation và Test)**. Trích xuất đặc trưng 26 chiều bằng hàm chuẩn `extract_26_from_http` đảm bảo độ tương đương tuyệt đối giữa pha huấn luyện và pha suy luận tại WAF Proxy."
+            "Kiểm thử trên tập dữ liệu chuẩn hóa **Defense v2.0 Test Set (N=6,929 mẫu)** đã được chứng minh **Zero-Leakage (0 mẫu trùng giữa Train, Validation và Test)**. Trích xuất đặc trưng 27 chiều bằng hàm chuẩn `extract_27_from_http` đảm bảo độ tương đương tuyệt đối giữa pha huấn luyện và pha suy luận tại WAF Proxy."
         ]
     },
     {
@@ -766,17 +767,17 @@ nb2_cells = [
         "metadata": {},
         "outputs": [],
         "source": [
-            "# 3. Nạp tập Test độc lập Defense v2.0 và trích xuất vector 26 đặc trưng\n",
+            "# 3. Nạp tập Test độc lập Defense v2.0 và trích xuất vector 27 đặc trưng\n",
             "test_csv_path = repo_root / 'data' / 'processed' / 'defense_v2' / 'test.csv'\n",
             "assert test_csv_path.exists(), f\"Không tìm thấy file: {test_csv_path}\"\n",
             "\n",
             "df_test = pd.read_csv(test_csv_path)\n",
             "print(f\"[+] Quy mô Tập Kiểm Thử (Defense v2 Test Set): {len(df_test):,} mẫu\")\n",
             "\n",
-            "CANONICAL_CLASSES = ['BENIGN', 'COMMAND_INJECTION', 'PATH_TRAVERSAL', 'SQL_INJECTION', 'XSS']\n",
+            "CANONICAL_CLASSES = ['BENIGN', 'COMMAND_INJECTION', 'PATH_TRAVERSAL', 'SQL_INJECTION', 'XSS', 'SSRF']\n",
             "CLASS_TO_IDX = {c: i for i, c in enumerate(CANONICAL_CLASSES)}\n",
             "\n",
-            "print(\"Đang trích xuất vector 26 đặc trưng bằng extract_26_from_http...\", flush=True)\n",
+            "print(\"Đang trích xuất vector 27 đặc trưng bằng extract_27_from_http...\", flush=True)\n",
             "t0 = time.perf_counter()\n",
             "X_test_list = []\n",
             "for _, row in df_test.iterrows():\n",
@@ -784,7 +785,7 @@ nb2_cells = [
             "    q = str(row['query_params']).strip() if pd.notna(row.get('query_params')) else None\n",
             "    b = str(row['body']).strip() if pd.notna(row.get('body')) else None\n",
             "    b_bytes = b.encode('utf-8', errors='replace') if b else None\n",
-            "    v = extract_26_from_http(path=p, query_params=q, body=b_bytes).tolist()\n",
+            "    v = extract_27_from_http(path=p, query_params=q, body=b_bytes).tolist()\n",
             "    X_test_list.append(v)\n",
             "X_test = np.array(X_test_list, dtype=np.float32)\n",
             "y_test = df_test['attack_type'].values\n",
@@ -911,7 +912,7 @@ nb2_cells = [
         "source": [
             "## 6. Trích Xuất 10 Mẫu Tấn Công Tiêu Biểu & Dấu Vân Tay Đặc Trưng (XAI Fingerprint)\n",
             "\n",
-            "Trực quan hóa 10 mẫu HTTP Request độc hại trên các giao thức (**REST, GraphQL, SOAP, JSON-RPC, Generic Web**) được hệ thống phát hiện chính xác, kèm dấu vân tay 26 chiều đặc trưng (Feature Fingerprint Heatmap)."
+            "Trực quan hóa 10 mẫu HTTP Request độc hại trên các giao thức (**REST, GraphQL, SOAP, JSON-RPC, Generic Web**) được hệ thống phát hiện chính xác, kèm dấu vân tay 27 chiều đặc trưng (Feature Fingerprint Heatmap)."
         ]
     },
     {
@@ -976,7 +977,7 @@ nb2_cells = [
             "print('==================== 10 MẪU YÊU CẦU TẤN CÔNG TIÊU BIỂU ĐÃ ĐƯỢC HỆ THỐNG BẮT CHÍNH XÁC ====================')\n",
             "display(df_caught)\n",
             "\n",
-            "# Trực quan hóa Biểu đồ nhiệt Dấu vân tay 26 Đặc trưng (Feature Fingerprint Heatmap)\n",
+            "# Trực quan hóa Biểu đồ nhiệt Dấu vân tay 27 Đặc trưng (Feature Fingerprint Heatmap)\n",
             "sample_labels = [f\"Mẫu {r['STT']}: {r['Dự đoán WAF']} ({r['Giao thức']})\" for r in rows]\n",
             "feat_mat = X_test[selected_indices].copy()\n",
             "col_min = feat_mat.min(axis=0)\n",
@@ -989,8 +990,8 @@ nb2_cells = [
             "\n",
             "plt.figure(figsize=(18, 6))\n",
             "sns.heatmap(df_heat_norm, cmap='YlOrRd', annot=True, fmt='.2f', linewidths=0.5, cbar_kws={'label': 'Mức kích hoạt đặc trưng (Chuẩn hóa 0.0 - 1.0)'})\n",
-            "plt.title('Dấu Vân Tay 26 Đặc Trưng An Ninh Của 10 Mẫu Tấn Công (Feature Fingerprint Heatmap)', fontsize=13, fontweight='bold')\n",
-            "plt.xlabel('26 Chiều Đặc Trưng An Ninh Chuẩn Hóa', fontsize=11, fontweight='bold')\n",
+            "plt.title('Dấu Vân Tay 27 Đặc Trưng An Ninh Của 10 Mẫu Tấn Công (Feature Fingerprint Heatmap)', fontsize=13, fontweight='bold')\n",
+            "plt.xlabel('27 Chiều Đặc Trưng An Ninh Chuẩn Hóa', fontsize=11, fontweight='bold')\n",
             "plt.ylabel('Mẫu Yêu Cầu Tấn Công Thực Tế', fontsize=11, fontweight='bold')\n",
             "plt.xticks(rotation=45, ha='right', fontsize=8)\n",
             "plt.tight_layout()\n",
@@ -1037,9 +1038,9 @@ nb2_cells = [
         "cell_type": "markdown",
         "metadata": {},
         "source": [
-            "## 8. Xếp Hạng 26 Chiều Đặc Trưng An Ninh (XGBoost Feature Importance)\n",
+            "## 8. Xếp Hạng 27 Chiều Đặc Trưng An Ninh (XGBoost Feature Importance)\n",
             "\n",
-            "Khảo sát tầm quan trọng của 26 đặc trưng dựa trên trọng số phân chia thông tin Gain của mô hình XGBoost v2."
+            "Khảo sát tầm quan trọng của 27 đặc trưng dựa trên trọng số phân chia thông tin Gain của mô hình XGBoost v2."
         ]
     },
     {
@@ -1048,9 +1049,9 @@ nb2_cells = [
         "metadata": {},
         "outputs": [],
         "source": [
-            "# 8. Xếp hạng tầm quan trọng của 26 đặc trưng chuẩn hóa\n",
+            "# 8. Xếp hạng tầm quan trọng của 27 đặc trưng chuẩn hóa\n",
             "score_dict = booster.get_score(importance_type='gain')\n",
-            "importances = [score_dict.get(f'f{i}', 0.0) for i in range(26)]\n",
+            "importances = [score_dict.get(f'f{i}', 0.0) for i in range(27)]\n",
             "sum_imp = sum(importances) or 1.0\n",
             "norm_importances = [v / sum_imp for v in importances]\n",
             "\n",
@@ -1061,7 +1062,7 @@ nb2_cells = [
             "\n",
             "plt.figure(figsize=(10, 8))\n",
             "bars = plt.barh(feat_df['Đặc trưng'], feat_df['Tầm quan trọng (Gain)'], color='#0284c7')\n",
-            "plt.title('Xếp Hạng Tầm Quan Trọng Của 26 Chiều Đặc Trưng An Ninh (XGBoost Gain)', fontsize=13, fontweight='bold')\n",
+            "plt.title('Xếp Hạng Tầm Quan Trọng Của 27 Chiều Đặc Trưng An Ninh (XGBoost Gain)', fontsize=13, fontweight='bold')\n",
             "plt.xlabel('Trọng số đóng góp Gain Chuẩn Hóa', fontsize=11)\n",
             "plt.ylabel('Tên Đặc Trưng', fontsize=11)\n",
             "\n",
@@ -1148,9 +1149,9 @@ nb2_cells = [
             "        b = str(row['body']).strip() if pd.notna(row['body']) else ''\n",
             "        true_l = int(row['label'])\n",
             "        \n",
-            "        v26 = extract_26_from_http(path=p, query_params=q, body=b).tolist()\n",
-            "        pred_m = ml_detector.predict('', feature_vector=v26)\n",
-            "        pred_a = anomaly_detector.predict('', feature_vector=v26)\n",
+            "        v27 = extract_27_from_http(path=p, query_params=q, body=b).tolist()\n",
+            "        pred_m = ml_detector.predict('', feature_vector=v27)\n",
+            "        pred_a = anomaly_detector.predict('', feature_vector=v27)\n",
             "        re_res = rule_engine.inspect_request(path=p, query_params=q, body_bytes=b.encode('utf-8') if b else None)\n",
             "        \n",
             "        is_ml_att = 1 if pred_m.is_attack else 0\n",
@@ -1220,13 +1221,13 @@ nb2_cells = [
             "        body_bytes=body_bytes,\n",
             "    )\n",
             "    \n",
-            "    vec_26 = extract_26_from_http(path=path, query_params=query, body=body_bytes).tolist()\n",
+            "    vec_27 = extract_27_from_http(path=path, query_params=query, body=body_bytes).tolist()\n",
             "    \n",
             "    # 3. Phân loại bằng Champion XGBoost v2\n",
-            "    ml_res = ml_detector.predict(extracted.canonical_payload, feature_vector=vec_26)\n",
+            "    ml_res = ml_detector.predict(extracted.canonical_payload, feature_vector=vec_27)\n",
             "    \n",
             "    # 4. Chấm điểm dị thường bằng Zero-Pickle Isolation Forest v2\n",
-            "    anom_res = anomaly_detector.predict(extracted.canonical_payload, feature_vector=vec_26)\n",
+            "    anom_res = anomaly_detector.predict(extracted.canonical_payload, feature_vector=vec_27)\n",
             "    \n",
             "    # 5. Quyết định hành động WAF\n",
             "    is_anomaly_alert = extracted.is_protocol_anomaly\n",

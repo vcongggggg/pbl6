@@ -1,3 +1,9 @@
 *
 !health_server.py
-
+# Ponytail fix4 #4: Dockerfile COPYs `features/` and `artifacts/` — both
+# must be re-included, or the build fails with "file not found in build
+# context or excluded by .dockerignore".
+!features
+!features/**
+!artifacts
+!artifacts/**

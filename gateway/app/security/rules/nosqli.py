@@ -34,6 +34,10 @@ _BRACKET_OR_JSON_OP_RE = re.compile(
 class NoSQLOperatorRule(BaseRule):
     """Detects MongoDB query/projection operators in JSON keys or URL parameters."""
 
+    # Outcome depends on location_key: the operator-key branch only fires for
+    # key locations.
+    location_key_sensitive = True
+
     def __init__(self) -> None:
         super().__init__(
             rule_id="NOSQLI-001",
@@ -55,7 +59,13 @@ class NoSQLOperatorRule(BaseRule):
 
         stripped = input_text.strip().lower()
         if location_key and (".key(" in location_key or location_key.startswith(("key:", "form_key:"))):
-            if stripped in _NOSQL_OPERATORS:
+            # Key locations carry the bare key name (the engine only gives
+            # MASS-001 the "key=value" form — see engine
+            # _json_key_value_text, fix3 R1), so split defensively on "="
+            # in case a caller passes "key=value" text: {"$ne": ...}
+            # keeps matching either way.
+            key_part = stripped.split("=", 1)[0].strip()
+            if key_part in _NOSQL_OPERATORS:
                 return RuleMatch(
                     rule_id=self.rule_id,
                     attack_type=self.attack_type,

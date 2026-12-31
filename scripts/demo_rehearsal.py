@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -210,6 +212,9 @@ class DemoRunner:
         ok, active_mode = self.set_waf_mode("MONITOR_ONLY")
         print(f"[CONFIG] Trạng thái WAF Gateway: {YELLOW}{BOLD}{active_mode}{RESET} (updated={ok})\n")
 
+        s_before_code, s_before, _, _ = self.request("GET", "/dashboard/stats", admin=True)
+        detected_before = int(s_before.get("attacks_detected", 0)) if s_before_code == 200 and isinstance(s_before, dict) else None
+
         attack_scenarios = [
             ("SQLi Auth Bypass", "POST", "/api/proxy/api/v1/vulnerable/auth/login/", None, {"username": "' OR 1=1--", "password": "x"}),
             ("SQLi UNION Data Exfiltration", "GET", "/api/proxy/api/v1/vulnerable/books/search/", {"q": "' UNION SELECT username, password FROM users--"}, None),
@@ -218,6 +223,7 @@ class DemoRunner:
             ("Command Injection (RCE)", "POST", "/api/proxy/api/v1/vulnerable/admin/ping/", None, {"host": "127.0.0.1; whoami"}),
         ]
 
+        header_flagged = 0
         for desc, method, path, params, body in attack_scenarios:
             status, _, lat, hdrs = self.request(method, path, params=params, json_data=body)
             self.stats["attacks_sent"] += 1
@@ -226,7 +232,7 @@ class DemoRunner:
             decision = _hget(hdrs, "X-WAF-Decision", "MONITOR")
             try:
                 if float(risk) >= 30.0:
-                    self.stats["monitor_flagged"] += 1
+                    header_flagged += 1
             except ValueError:
                 pass
             print(
@@ -235,6 +241,13 @@ class DemoRunner:
             )
             if self.auto_mode:
                 time.sleep(0.25)
+
+        s_after_code, s_after, _, _ = self.request("GET", "/dashboard/stats", admin=True)
+        if detected_before is not None and s_after_code == 200 and isinstance(s_after, dict):
+            delta_detected = max(0, int(s_after.get("attacks_detected", 0)) - detected_before)
+            self.stats["monitor_flagged"] += min(len(attack_scenarios), max(header_flagged, delta_detected))
+        else:
+            self.stats["monitor_flagged"] += header_flagged
 
         print(
             f"\n{YELLOW}[PASS] Giai đoạn 2 hoàn tất: {self.stats['monitor_flagged']}/5 tấn công "
@@ -385,47 +398,53 @@ class DemoRunner:
             "ĐẤU TRƯỜNG ĐỐI KHÁNG TỰ ĐỘNG (AI ARENA & EVASION EVALUATION)",
             "Kích hoạt chuỗi đối kháng tự động giữa tác tử Red Team Dueling-DQN và Blue Team v3.0",
         )
-        print(f"{CYAN}Đang gửi yêu cầu kích hoạt AI Pentest Evaluation tới /api/dashboard/arena/pentest/run...{RESET}")
-
-        payload = {
-            "scope": "full_pentest",
-            "max_rounds": 8,
-            "defense_tier": "hybrid_v3",
-            "sync_to_soc": True,
-        }
-        status, body, lat, _headers = self.request(
-            "POST",
-            "/api/dashboard/arena/pentest/run",
-            json_data=payload,
-            admin=True,
+        runner_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "attack-lab",
+            "runner.py",
         )
+        if not os.path.exists(runner_path):
+            print(f"{YELLOW}[WARN] Không tìm thấy {runner_path}, bỏ qua Stage 5.{RESET}")
+            print("\n" + "-" * 78)
+            return
 
-        if status == 200 and isinstance(body, dict):
-            print(f"{GREEN}[OK] Đấu trường hoàn thành với mã kết quả: HTTP 200 OK ({lat:.1f} ms){RESET}")
-            print(f"  - Mã trận đấu:       {CYAN}{body.get('battle_id')}{RESET}")
-            print(f"  - Cấp độ phòng thủ:  {BOLD}{body.get('defense_tier')}{RESET}")
-            print(f"  - Tổng số vòng:      {body.get('total_rounds')}")
-            print(f"  - Số lần chặn/DLP:   {GREEN}{BOLD}{body.get('blocked_count')}{RESET}")
-            print(f"  - Số lần lọt:        {RED}{body.get('bypass_count')}{RESET}")
-            winner_val = body.get("winner", "DRAW")
-            w_color = GREEN if winner_val == "BLUE_TEAM" else (RED if winner_val == "RED_TEAM" else YELLOW)
-            print(f"  - Người chiến thắng: {w_color}{BOLD}{winner_val}{RESET}")
-            print(f"  - Điểm rủi ro TB:    {CYAN}{body.get('avg_threat_score', 0.0):.1f}/100{RESET}")
-            print(f"  - Độ trễ xử lý TB:   {CYAN}{body.get('avg_latency_ms', 0.0):.3f} ms{RESET}")
-
-            print(f"\n{BOLD}Chi tiết từng vòng đối kháng (Dual-Brain Telemetry):{RESET}")
-            for rd in body.get("rounds", [])[:8]:
-                is_defended = bool(rd.get("waf_blocked") or rd.get("response_status") == 403)
-                status_color = GREEN if is_defended else RED
-                badge = "DLP 200" if rd.get("dlp_redacted") else f"HTTP {rd.get('response_status')}"
-                print(
-                    f"  [{rd.get('round_num')}] {status_color}[{badge}]{RESET} "
-                    f"{BOLD}{rd.get('attack_type')}{RESET} ({rd.get('technique')}) -> "
-                    f"Risk={rd.get('waf_threat_score', 0.0):.1f} | Winner={rd.get('winner')} | "
-                    f"{DIM}{rd.get('reasoning_vi', '')[:64]}...{RESET}"
-                )
-        else:
-            print(f"{YELLOW}[WARN] Không thể kích hoạt pentest tự động (HTTP {status}){RESET}")
+        print(f"{CYAN}Đang chạy tác tử Red Team độc lập qua attack-lab/runner.py...{RESET}")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = os.path.join(tmpdir, "rehearsal_stage5.json")
+            t0 = time.perf_counter()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    runner_path,
+                    "--mode",
+                    "ai_agent",
+                    "--campaign",
+                    "sqli",
+                    "--target",
+                    self.gateway_url,
+                    "--max-rounds",
+                    "3",
+                    "--quiet",
+                    "--output",
+                    report_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            lat = (time.perf_counter() - t0) * 1000.0
+            if proc.returncode == 0 and os.path.exists(report_path):
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    report = json.load(fh)
+                summary = report.get("summary", report)
+                print(f"{GREEN}[OK] Đấu trường độc lập hoàn tất ({lat:.1f} ms){RESET}")
+                print(f"  - Tổng requests:     {summary.get('total_requests', 0)}")
+                print(f"  - Số lần bị chặn:    {GREEN}{BOLD}{summary.get('blocked_count', 0)}{RESET}")
+                print(f"  - Số lần lọt:        {RED}{summary.get('bypass_count', 0)}{RESET}")
+            else:
+                print(f"{YELLOW}[WARN] attack-lab/runner.py thoát mã {proc.returncode}{RESET}")
+                if proc.stderr:
+                    print(proc.stderr.strip()[:300])
 
         print("\n" + "-" * 78)
 

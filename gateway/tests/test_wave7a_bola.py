@@ -6,7 +6,7 @@ from app.security.bola_detector import BOLADetector, extract_resource_object_id
 
 
 def test_nested_idor_distinct_ids_grow():
-    detector = BOLADetector()
+    detector = BOLADetector(enumeration_threshold=4)
     results = [
         detector.inspect(
             "10.0.0.1", f"/api/v1/users/1/orders/{oid}",
@@ -54,7 +54,7 @@ def test_case_variation_shares_one_bucket():
     assert extract_resource_object_id("/Orders/2") == ("/orders/{id}", "2")
     assert extract_resource_object_id("/oRders/3") == ("/orders/{id}", "3")
 
-    detector = BOLADetector()
+    detector = BOLADetector(enumeration_threshold=4)
     detector.inspect("10.0.0.1", "/orders/1", session_id="s1")
     detector.inspect("10.0.0.1", "/Orders/2", session_id="s1")
     detector.inspect("10.0.0.1", "/oRders/3", session_id="s1")

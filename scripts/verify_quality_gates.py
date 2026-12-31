@@ -108,8 +108,10 @@ def verify_quality_gates(
                 else:
                     import re as _re
                     m_cnt = _re.search(r"Verified\s+(\d+/\d+)\s+cross-document", res.stdout or "")
-                    cnt_label = m_cnt.group(1) if m_cnt else "33/33"
-                    logger.info(f"[PASS] Gate 4 (Reconciliation Matrix): {cnt_label} metrics matched 100%.")
+                    if not m_cnt:
+                        failures.append(f"Gate 4 Failed: Reconciliation output missing expected summary line:\n{res.stdout}")
+                    else:
+                        logger.info(f"[PASS] Gate 4 (Reconciliation Matrix): {m_cnt.group(1)} metrics matched 100%.")
             except Exception as exc:
                 failures.append(f"Gate 4 Error: Failed to run reconciliation matrix ({exc}).")
 

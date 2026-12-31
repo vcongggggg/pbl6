@@ -38,6 +38,35 @@ class RateLimitResult:
         }
 
 
+_STATIC_ASSET_NAMES = {
+    "/favicon.ico",
+    "/robots.txt",
+    "/manifest.json",
+    "/service-worker.js",
+}
+_STATIC_ASSET_EXTENSIONS = (
+    ".css",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".map",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico",
+    ".avif",
+)
+_STATIC_BUNDLE_PREFIXES = ("/_next/static/", "/_nuxt/", "/static/", "/media/")
+
+
 class SlidingWindowRateLimiter:
     """In-memory thread-safe sliding window rate limiter with exponential backoff & session scoping.
 
@@ -80,14 +109,28 @@ class SlidingWindowRateLimiter:
         self._lock = threading.Lock()
 
     def resolve_scope(self, path: str) -> str:
-        """Determines rate limit scope based on exact path segments (avoids substring FPs)."""
-        segments = {seg for seg in path.lower().strip().split("/") if seg}
+        """Determines rate limit scope based on static prefixes, path segments, and asset extensions."""
+        path_only = path.lower().strip().split("?", 1)[0]
+        segments = {seg for seg in path_only.strip("/").split("/") if seg}
+        if (
+            path_only.startswith(_STATIC_BUNDLE_PREFIXES)
+            or path_only in ("/static", "/media")
+            or path_only in _STATIC_ASSET_NAMES
+        ):
+            # Keep files quota when an upload/download route sits under /static/files/.
+            if segments & {"files", "download", "upload"}:
+                return "files"
+            return "static"
         if segments & {"auth", "login", "token", "register", "oauth"}:
             return "auth"
         if segments & {"admin", "ping"}:
             return "admin"
         if segments & {"files", "download", "upload"}:
             return "files"
+        if path_only.startswith("/assets/") or (
+            "api" not in segments and path_only.endswith(_STATIC_ASSET_EXTENSIONS)
+        ):
+            return "static"
         return "global"
 
     def generate_tracking_key(
@@ -96,17 +139,19 @@ class SlidingWindowRateLimiter:
         scope: str,
         session_id: str | None = None,
         user_agent: str | None = None,
+        target_slug: str = "default",
     ) -> str:
-        """Generates composite tracking key combining IP, session, or user-agent fingerprint.
+        """Generates composite tracking key combining IP, target namespace, session, or user-agent fingerprint.
 
-        Prevents false-positive throttling for distinct clients behind shared NAT/proxies.
+        Prevents cross-target bucket collisions and false-positive throttling behind shared NAT/proxies.
         """
+        target_ns = (target_slug or "default").strip().lower() or "default"
         if session_id and session_id.strip():
-            return f"{client_ip}::sess_{session_id.strip()}::{scope}"
+            return f"{client_ip}::t_{target_ns}::sess_{session_id.strip()}::{scope}"
         if user_agent and user_agent.strip():
             ua_hash = hashlib.md5(user_agent.strip().encode("utf-8")).hexdigest()[:6]
-            return f"{client_ip}::ua_{ua_hash}::{scope}"
-        return f"{client_ip}:{scope}"
+            return f"{client_ip}::t_{target_ns}::ua_{ua_hash}::{scope}"
+        return f"{client_ip}::t_{target_ns}:{scope}"
 
     def check_rate_limit(
         self,
@@ -117,18 +162,25 @@ class SlidingWindowRateLimiter:
         now: float | None = None,
         session_id: str | None = None,
         user_agent: str | None = None,
+        target_slug: str = "default",
     ) -> RateLimitResult:
         """Checks whether the client IP / fingerprint has exceeded the allowed request frequency.
 
-        Enforces a hardened 2-tier check (SEC-PBL6-001):
+        Enforces a hardened 2-tier check (SEC-PBL6-001) scoped per target namespace:
           Tier 1: IP-level Hard Cap (effective_limit for auth; 3 * effective_limit for others)
           Tier 2: Composite Session/Fingerprint key limit
         """
         if now is None:
             now = time.time()
 
+        target_ns = (target_slug or "default").strip().lower() or "default"
         scope = self.resolve_scope(path)
-        base_limit = custom_limit if custom_limit is not None else self.sensitive_limits.get(scope, self.default_limit)
+        if custom_limit is not None:
+            base_limit = custom_limit
+        elif scope == "static":
+            base_limit = self.sensitive_limits.get("static", max(120, self.default_limit * 3))
+        else:
+            base_limit = self.sensitive_limits.get(scope, self.default_limit)
 
         if risk_penalty:
             effective_limit = max(1, base_limit // 2)
@@ -136,8 +188,11 @@ class SlidingWindowRateLimiter:
             effective_limit = max(1, base_limit)
 
         ip_cap = effective_limit if scope == "auth" else effective_limit * 3
-        ip_key = f"{client_ip}::__ip_cap__::{scope}"
-        fp_key = self.generate_tracking_key(client_ip, scope, session_id, user_agent)
+        ip_key = f"{client_ip}::__ip_cap__::{target_ns}::{scope}"
+        fp_key = self.generate_tracking_key(
+            client_ip, scope, session_id, user_agent, target_slug=target_ns
+        )
+        viol_key = f"{client_ip}::{target_ns}"
         window_start = now - self.window_seconds
 
         with self._lock:
@@ -167,13 +222,13 @@ class SlidingWindowRateLimiter:
             is_fp_limited = fp_count >= effective_limit
 
             if is_ip_limited or is_fp_limited:
-                # Record violation in IP repeat offender tracking history
-                if client_ip not in self._violation_history:
+                # Record violation in per-target IP repeat offender tracking history
+                if viol_key not in self._violation_history:
                     if len(self._violation_history) >= self.MAX_TRACKED_KEYS:
                         self._violation_history.popitem(last=False)
-                    self._violation_history[client_ip] = deque()
-                viol_deq = self._violation_history[client_ip]
-                self._violation_history.move_to_end(client_ip)
+                    self._violation_history[viol_key] = deque(maxlen=64)
+                viol_deq = self._violation_history[viol_key]
+                self._violation_history.move_to_end(viol_key)
 
                 while viol_deq and viol_deq[0] <= (now - self.VIOLATION_WINDOW_SECONDS):
                     viol_deq.popleft()
@@ -192,7 +247,7 @@ class SlidingWindowRateLimiter:
                     base_retry_after = max(1, math.ceil(self.window_seconds))
 
                 if num_violations >= 3:
-                    multiplier = 2 ** (num_violations - 3)
+                    multiplier = 1 << min(num_violations - 3, 4)
                     backoff = min(self.MAX_BACKOFF_RETRY_AFTER, self.BASE_BACKOFF_RETRY_AFTER * multiplier)
                     retry_after = max(base_retry_after, backoff)
                 else:
@@ -231,8 +286,8 @@ class SlidingWindowRateLimiter:
             remaining_ip = max(0, ip_cap - len(self._records[ip_key]))
             remaining = min(remaining_fp, remaining_ip)
 
-            if client_ip in self._violation_history:
-                viol_deq = self._violation_history[client_ip]
+            if viol_key in self._violation_history:
+                viol_deq = self._violation_history[viol_key]
                 while viol_deq and viol_deq[0] <= (now - self.VIOLATION_WINDOW_SECONDS):
                     viol_deq.popleft()
 
@@ -246,7 +301,7 @@ class SlidingWindowRateLimiter:
                 scope=scope,
                 client_ip=client_ip,
                 tracking_key=fp_key,
-                violations_count=len(self._violation_history.get(client_ip, [])),
+                violations_count=len(self._violation_history.get(viol_key, [])),
             )
 
     def reset(self, client_ip: str | None = None) -> None:
@@ -262,7 +317,12 @@ class SlidingWindowRateLimiter:
                 ]
                 for k in keys_to_remove:
                     del self._records[k]
-                self._violation_history.pop(client_ip, None)
+                viol_to_remove = [
+                    k for k in self._violation_history
+                    if k == client_ip or k.startswith(f"{client_ip}::")
+                ]
+                for k in viol_to_remove:
+                    del self._violation_history[k]
 
     def cleanup_expired_records(self, max_idle_seconds: float = 300.0, now: float | None = None) -> int:
         """Evicts stale IP keys and old violation histories from RAM to prevent memory accumulation."""

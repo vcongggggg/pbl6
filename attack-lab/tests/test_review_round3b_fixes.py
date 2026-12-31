@@ -469,7 +469,7 @@ def test_console_recon_shares_login_step_with_attack() -> None:
     html = web_ui._CONSOLES_HTML
     assert "async function loginIfNeeded(target_url)" in html
     assert "loginIfNeeded(target_url)" in html
-    assert "auth_session_id})" in html
+    assert "auth_session_id: authResult.session_id" in html
     # Helper được định nghĩa trước cả 2 nút dùng nó (so với lệnh gán onclick,
     # không phải lần getElementById đầu tiên — setAttackRunning đã chạm
     # btn-recon từ trước).

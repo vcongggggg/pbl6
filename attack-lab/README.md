@@ -135,7 +135,7 @@ print(f"Payload sau chuỗi biến dị: {chained}")
 | `--auth-login` | | `None` | Đường dẫn endpoint login (vd `/api/v1/vulnerable/auth/login/`); kèm `--auth-user`/`--auth-pass` để login trước campaign. |
 | `--auth-user` / `--auth-pass` | | `None` | Tài khoản / mật khẩu login trước campaign. |
 | `--auth-token` | | `None` | Token tĩnh (Bearer) dùng cho mọi request, không cần login. |
-| `--payload-variants` | | `1` | Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline). |
+| `--payload-variants` | | `3` | Số biến thể payload tối đa cho mỗi (endpoint, param, family) lấy từ thư viện payload (1 = chỉ baseline). |
 | `--sqlmap` | | `False` | Quét sâu các case SQLi bằng sqlmapapi daemon (cần chạy `sqlmapapi -s` trước; daemon không chạy thì chỉ cảnh báo). |
 | `--sqlmap-url` / `--sqlmap-max-cases` / `--sqlmap-timeout` | | `http://127.0.0.1:8775` / `3` / `60` | URL daemon, số case SQLi tối đa, timeout mỗi scan (giây). |
 | `--sqlmap-user` / `--sqlmap-password` | | `None` / `None` | Username/password Basic auth của sqlmapapi daemon (sqlmap bản mới bắt buộc). |
@@ -209,7 +209,7 @@ print(f"Threat Score trung bình: {summary['avg_threat_score']} / 100")
 - **Kiểm chứng mù / ngoại băng (Blind / OOB):** module mới `agent/oob.py`.
   - Time-based blind: `BlindVerifier` đo latency baseline (trung vị) rồi gửi payload `SLEEP`/`pg_sleep`, kết luận bằng `time_based_verdict()` (ngưỡng `delay - margin`). CLI `--blind --blind-delay 2`; console checkbox Time-based blind. Kết quả vào `result["blind_verification"]` + event SSE `blind`.
   - OOB: `OOBCallbackServer` (HTTP server nhỏ trên 127.0.0.1, token riêng mỗi case) + probe SSRF qua `/books/fetch-cover/?url=<callback>`; hit được poll tối đa `--oob-timeout` giây. CLI `--oob`; console checkbox OOB callback. Kết quả vào `result["oob"]` + event SSE `oob`. Console: listener blind/oob hiển thị ở inspector + dòng tóm tắt trong bảng probe + kết quả vào `blind_oob` khi Export JSON/Markdown.
-- **Xác thực & Logic nghiệp vụ:** `LogicExploitEngine` mở rộng thêm `test_jwt` (no-token / sai chữ ký / `alg=none` / hết hạn, đối chiếu baseline), `test_csrf`, `test_price_manipulation` (echo giá giả = server tôn trọng giá client), `test_mass_assignment` (leo thang `is_staff`/`role`), cộng `run_race_condition` đã có; gom lại bằng `run_logic_suite()`. Logic probe đi qua cùng tiền tố proxy với luồng chính (`proxy_prefix="/api/proxy"` khi bắn qua Gateway, `""` khi bắn thẳng API gốc). CLI: `--logic --logic-tests jwt,csrf,race,price,mass_assignment --logic-token <jwt> --logic-concurrency 10` (kết quả vào `report["logic_tests"]`); console: `POST /api/logic/run` + nút Run Logic (chọn method GET/POST/PUT/PATCH — csrf/race/price/mass chỉ chạy trên method thay đổi trạng thái; ô proxy_prefix mặc định `/api/proxy`, để trống khi bắn thẳng API gốc).
+- **Xác thực & Logic nghiệp vụ:** `LogicExploitEngine` mở rộng thêm `test_jwt` (no-token / sai chữ ký / `alg=none` / hết hạn, đối chiếu baseline), `test_csrf`, `test_price_manipulation` (echo giá giả = server tôn trọng giá client), `test_mass_assignment` (leo thang `is_staff`/`role`), cộng `run_race_condition` đã có; gom lại bằng `run_logic_suite()`. Logic probe đi qua cùng tiền tố proxy với luồng chính (`proxy_prefix="/api/proxy"` khi bắn qua Gateway, `""` khi bắn thẳng API gốc). CLI: `--logic --logic-tests jwt,csrf,race,price,mass_assignment --logic-token <jwt> --logic-csrf-token <csrf> --logic-concurrency 10` (kết quả vào `report["logic_tests"]`); console: `POST /api/logic/run` + nút Run Logic (chọn method GET/POST/PUT/PATCH — csrf/race/price/mass chỉ chạy trên method thay đổi trạng thái; ô proxy_prefix mặc định `/api/proxy`, để trống khi bắn thẳng API gốc).
 - **PoC curl:** `PoCGenerator.generate_curl_command()` (quoting `shlex`, khớp ngữ nghĩa bản Python cho cả 7 request_type (query/form/json/path/xml/graphql/multipart/multipart-form); multipart upload đi qua stdin pipe (`printf %s '<nội dung>' | curl -F "file=@-;filename=..."`, không dùng `=<nội dung>` vì curl hiểu `<` là đường dẫn file trên đĩa); graphql gửi `{"query": ..., "variables": ...}`, multipart-form gửi `--form-string "field=<giá trị>"` (field chữ; `-F` hiểu giá trị bắt đầu bằng `<`/`@` là đường dẫn file trên đĩa và báo lỗi curl (26)); extra field đi kèm upload cũng dùng `--form-string`, chỉ file upload giữ `-F "file=@-;..."`). Khi bypass, runner lưu cả `poc_<family>_<ts>_<rand>.py` và `poc_<family>_<ts>_<rand>.sh` vào `artifacts/` (hậu tố ngẫu nhiên để nhiều bypass cùng giây không ghi đè nhau); console đính `poc_curl` vào event SSE `probe`, hiển thị trong inspector và xuất kèm trong báo cáo Markdown (mục Proof-of-Concept).
 
 - **Xác nhận khai thác (Exploitation confirmation):** `agent/tools.py:confirm_exploitation()` + `needs_exploitation_confirmation()`. Với XSS/traversal/cmd, verdict không còn quyết định bằng keyword heuristic nữa: verdict = `EXPLOITED` khi và chỉ khi có bằng chứng trong response — XSS: canary `PBL6_XSS` trong payload xuất hiện NGUYÊN VĂN (không qua `html.unescape`) trong ngữ cảnh thực thi — thẻ `<script>` thô, event handler (`on*=...`) hoặc `javascript:` URL — trên response 2xx `text/html`; trang đã escape (`&lt;script&gt;...`) hoặc API JSON echo lại canary trong `{"error": ...}` KHÔNG được tính; response 403 của WAF echo lại payload cũng không xác nhận (chỉ gọi `confirm_exploitation()` khi 2xx và không bị chặn); traversal: nội dung thật của file đích (`root:x:0:0`, `SECRET_KEY`, `INSTALLED_APPS`...); cmd: output thật của lệnh (`uid=...`, `gid=...`, `bytes from ...`, `ttl=...`, dòng `root` của `whoami`). Không có bằng chứng thì verdict là `PASSED_WAF` (vượt WAF nhưng chưa chứng minh khai thác được). SQLi giữ nguyên (đã có blind/OOB riêng); SSRF có OOB. Runner ghi `exploitation_confirmed` từng round + cả case (`result["exploitation_confirmed"]`, `bypassed` vẫn giữ nghĩa cũ là vượt WAF); blind/OOB/DNS OOB xác nhận thật thì `case_confirmed` cũng True (trước đây chỉ `bypassed` được set nên `exploitation_confirmed` vẫn False); console ghi `confirmed` vào event SSE `probe`, hiện dấu ✓ ở cột Verdict + inspector, xuất kèm cột Confirmed trong JSON/Markdown.
@@ -243,6 +243,89 @@ python attack-lab/runner.py --campaign sqli --sqlmap --sqlmap-max-cases 3
 python attack-lab/runner.py --list-runs
 python attack-lab/runner.py --resume a1b2c3d4e5f6
 ```
+
+
+## Nâng cấp red team — đợt 3 (14/12/2026)
+
+Bốn điểm yếu trong đánh giá mức ~2/5 (không đọc lỗi để sửa request,
+không nối chuỗi sau khai thác, payload nông + không dò ngữ cảnh/CSRF,
+DQN chỉ là AI né WAF) — ba điểm đầu đã triển khai, điểm cuối ghi rõ
+giới hạn:
+
+- **Vòng phản hồi lỗi (`agent/feedback.py`):** gặp 400/422 (thiếu/sai
+  field, không phải WAF chặn) runner đọc body lỗi validation của DRF/
+  Django, FastAPI/Pydantic, HTML errorlist và text thuần, sinh giá trị
+  lành theo tên field + message lỗi (email/password/số/ngày...), vá
+  `extra_fields` rồi thử lại CÙNG payload — tối đa 3 lần vá/case,
+  không tính vào vòng né WAF, không bao giờ vá field đang mang payload.
+  Technique ghi `error_repair:<fields>`, report có `repaired_fields`.
+- **CSRF token từ form thật:** parser recon giữ giá trị hidden input
+  (gồm `csrfmiddlewaretoken`) thay vì bỏ qua; runner lấy token chủ
+  động trước vòng đầu cho case form POST/PUT/PATCH (GET trang form
+  bằng client dùng chung giữ cookie), và phản ứng khi 403 do CSRF của
+  app đích (phân biệt với 403 WAF qua dấu hiệu trong body) bằng cách
+  lấy token rồi thử lại một lần.
+- **Nối chuỗi sau khai thác (`agent/chain.py`, mặc định bật, tắt bằng
+  `--no-post-exploit`):** token thu hoạch từ response bypass được mang
+  đi gọi endpoint identity/admin/list (so sánh có/không token để kết
+  luận `access_gained`/`privilege_escalation`); case SQLi/auth-bypass
+  thành công được dò ngữ cảnh kiểu sqlmap — ORDER BY tăng dần đếm số
+  cột, UNION SELECT marker xác nhận cột hiển thị, fingerprint
+  `@@version`/`version()`/`sqlite_version()` nhận diện DB; case CMD
+  đã xác nhận được đào sâu bằng `id; whoami; hostname`. Kết quả vào
+  `report["post_exploitation"]`; token thô chỉ sống trong bộ nhớ pha
+  này và bị che (`***` + 4 ký tự cuối) trước khi report ghi ra đĩa.
+- **Payload variants mặc định 1 → 3** (CLI, `run_campaign`, web
+  console): mỗi (endpoint, param, family) thử tối đa 3 biến thể từ thư
+  viện payload thay vì 1 mẫu cố định. Campaign dài hơn tương ứng;
+  `--payload-variants 1` khôi phục hành vi cũ.
+- **Giới hạn còn lại (nói thẳng):** DQN (`pentest_dqn_v2`) vẫn là bộ
+  chọn tamper khi bị WAF chặn, không phải AI tìm lỗ hổng mới; các lớp
+  feedback/chain ở trên là rule-based. Endpoint viết an toàn bằng ORM
+  thì không payload SQLi nào khai thác được — công cụ nay phân biệt
+  được "request chưa hợp lệ" (400, tự sửa) với "không có lỗ hổng"
+  (request hợp lệ nhưng không xác nhận được khai thác) thay vì bắn
+  lặp vô ích.
+
+
+## Công cụ chuẩn ngành trong Red Team Studio (External Tools)
+
+Studio (`web_ui.py` :8080) gọi trực tiếp các công cụ kiểm thử chuẩn ngành
+qua lớp adapter `agent/external_tools.py`: **Nuclei** (template
+CVE/misconfig/exposure), **ffuf** + **Katana** (dò endpoint/crawl),
+**Dalfox** (XSS), **Schemathesis** (fuzz OpenAPI), **sqlmap** (kiểm chứng sâu SQLi,
+chạy CLI trực tiếp trong panel, không cần daemon), **Interactsh**
+(callback OOB). ZAP mới hiển thị trạng thái cài đặt; Burp/Caido dùng thủ
+công rồi export `.har` import vào Studio.
+
+- **Cài trên Windows:** chạy
+  `powershell -ExecutionPolicy Bypass -File attack-lab\tools\install-tools.ps1`
+  (Go + Nuclei/Katana/Interactsh + ffuf + Dalfox + Schemathesis + ZAP,
+  tự thêm `%USERPROFILE%\go\bin` vào PATH, cập nhật template Nuclei).
+- **Dùng trong Studio:** panel "Công cụ chuẩn ngành" hiện trạng thái
+  đã/chưa cài từng công cụ. Tick công cụ rồi bấm **Bắt đầu vòng chạy**
+  để chạy kèm campaign (Katana/ffuf ở pha recon, Nuclei/Dalfox/
+  Schemathesis/Interactsh sau pha probe), hoặc **Chạy riêng công cụ đã
+  chọn** để demo từng công cụ. Kết quả hiện thành step trong timeline,
+  finding vào báo cáo pentest (Markdown/JSON) của vòng chạy.
+- Khi chọn Katana hoặc ffuf trong campaign, Studio chạy chúng trước bước lập kế hoạch DQN và đưa endpoint cùng origin tìm được vào tập case. Case mới từ công cụ được ưu tiên trong giới hạn `Case tối đa`; các scanner chuyên biệt chạy sau đó trên case đã chọn.
+- **API:** `GET /api/tools/status`, `POST /api/tools/run`
+  (`{target_url, tools, profile, wordlist, timeout_s, auth_session_id}`),
+  và `external_tools/external_profile/external_wordlist/external_timeout_s`
+  trong `POST /api/attack/token`.
+- **Đo đúng cách khi demo:** chạy hai lượt — qua WAF
+  `http://127.0.0.1:8000` (403 là bằng chứng WAF chặn) và thẳng API gốc
+  `http://127.0.0.1:5000` (lỗ hổng thật của app) — rồi so sánh. ffuf nên
+  discovery thẳng `:5000` để tránh nhiễu 403 của WAF. Wordlist mặc định
+  `attack-lab/wordlists/api-common.txt`; có thể trỏ SecLists ngoài repo.
+- **An toàn vận hành:** subprocess list argv không shell, timeout cứng,
+  kẹp trần rate/concurrency, header xác thực bị che trong command/report,
+  công cụ chưa cài chỉ báo `missing` kèm lệnh cài chứ không làm sập
+  campaign. Đường dẫn binary ghi đè bằng env `RED_TOOL_<TÊN>_PATH`.
+  Finding của công cụ ngoài không tự tính là bypass WAF — verdict vẫn do
+  telemetry WAF + xác nhận khai thác của nhóm quyết định. Interactsh dùng
+  server công khai nên callback rời khỏi lab; hôm bảo vệ ưu tiên OOB
+  local (`agent/oob.py`) cho demo chính.
 
 ---
 

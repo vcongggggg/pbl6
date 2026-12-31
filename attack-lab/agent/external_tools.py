@@ -1,0 +1,773 @@
+"""Adapter cho công cụ kiểm thử chuẩn ngành bên ngoài (Nuclei, ffuf, Katana,
+Dalfox, Schemathesis, Interactsh) để Red Team Studio gọi như các bước trong
+timeline, thay vì người vận hành phải chạy tay từng CLI rồi tự đối chiếu.
+
+Nguyên tắc:
+- Chỉ chạy binary đã cài trên máy (PATH hoặc env ``RED_TOOL_<TÊN>_PATH``);
+  chưa cài thì trả ``status="missing"`` kèm hướng dẫn cài ngắn, không crash.
+- Subprocess dạng list argv, ``shell=False``, timeout cứng, kẹp trần rate.
+- Header xác thực được truyền cho công cụ nhưng bị che trong command/report.
+- Finding của công cụ ngoài KHÔNG tự tính là bypass/exploited của WAF;
+  verdict vẫn do telemetry WAF + ``confirm_exploitation`` của nhóm quyết định.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+TOOL_DEFS: dict[str, dict[str, Any]] = {
+    "nuclei": {
+        "label": "Nuclei — quét template CVE/misconfig/exposure",
+        "binaries": ["nuclei"],
+        "version_args": ["-version"],
+        "install_hint": "go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+        "stage": "scan",
+    },
+    "ffuf": {
+        "label": "ffuf — dò endpoint/thư mục ẩn bằng wordlist",
+        "binaries": ["ffuf"],
+        "version_args": ["-V"],
+        "install_hint": "winget install ffuf.ffuf",
+        "stage": "recon",
+    },
+    "katana": {
+        "label": "Katana — crawl JS route/form/XHR",
+        "binaries": ["katana"],
+        "version_args": ["-version"],
+        "install_hint": "go install github.com/projectdiscovery/katana/cmd/katana@latest",
+        "stage": "recon",
+    },
+    "dalfox": {
+        "label": "Dalfox — quét XSS chuyên sâu",
+        "binaries": ["dalfox"],
+        "version_args": ["--version"],
+        "install_hint": "choco install dalfox (hoặc ZIP windows-x86_64 từ GitHub Releases hahwul/dalfox)",
+        "stage": "scan",
+    },
+    "schemathesis": {
+        "label": "Schemathesis — fuzz hợp đồng OpenAPI",
+        "binaries": ["st", "schemathesis"],
+        "version_args": ["--version"],
+        "install_hint": "pipx install schemathesis",
+        "stage": "scan",
+    },
+    "interactsh": {
+        "label": "Interactsh — callback OOB DNS/HTTP công khai",
+        "binaries": ["interactsh-client"],
+        "version_args": ["-version"],
+        "install_hint": "go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest",
+        "stage": "verify",
+    },
+    "sqlmap": {
+        "label": "sqlmap — kiểm chứng sâu SQL Injection",
+        "binaries": ["sqlmap"],
+        "version_args": ["--version"],
+        "install_hint": "python -m pip install sqlmap",
+        "stage": "scan",
+    },
+    "zap": {
+        "label": "OWASP ZAP — proxy/scanner (daemon API, đợt sau)",
+        "binaries": ["zap.bat", "zap.sh", "zaproxy"],
+        "version_args": ["-version"],
+        "install_hint": "winget install --id ZAP.ZAP -e",
+        "stage": "scan",
+    },
+}
+
+# Trần an toàn cho demo/lab: UI nhập bao nhiêu cũng bị kẹp về các mức này.
+MAX_RATE = 50
+MAX_CONCURRENCY = 20
+MAX_TIMEOUT_S = 600
+DEFAULT_TIMEOUT_S = 180
+_MAX_OUTPUT_BYTES = 5 * 1024 * 1024
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"]+"),
+    re.compile(r"(?i)((?:password|passwd|api[_-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
+    re.compile(r"(?i)(cookie\s*:\s*)[^\r\n'\"]+"),
+)
+
+
+def redact_text(text: str) -> str:
+    """Che secret xuất hiện trong chuỗi tự do (command, PoC curl, log)."""
+    out = str(text or "")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub(r"\1<redacted>", out)
+    return out
+
+
+def _env_override(tool: str) -> str | None:
+    val = (os.getenv(f"RED_TOOL_{tool.upper()}_PATH") or "").strip()
+    return val or None
+
+
+def find_tool(tool: str) -> str | None:
+    """Đường dẫn binary của công cụ, hoặc None nếu chưa cài."""
+    override = _env_override(tool)
+    if override:
+        return override if Path(override).exists() or shutil.which(override) else None
+    for name in TOOL_DEFS.get(tool, {}).get("binaries", []):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _probe_version(tool: str, binary: str) -> str:
+    try:
+        proc = subprocess.run(
+            [binary, *TOOL_DEFS[tool]["version_args"]],
+            capture_output=True, text=True, timeout=10, shell=False,
+        )
+        text = (proc.stdout or proc.stderr or "").strip().splitlines()
+        return redact_text(text[0][:120]) if text else ""
+    except Exception:
+        return ""
+
+
+def tool_statuses(probe_versions: bool = True) -> list[dict[str, Any]]:
+    """Trạng thái cài đặt của mọi công cụ cho panel Studio."""
+    out: list[dict[str, Any]] = []
+    for tool, spec in TOOL_DEFS.items():
+        binary = find_tool(tool)
+        out.append({
+            "tool": tool,
+            "label": spec["label"],
+            "stage": spec["stage"],
+            "installed": binary is not None,
+            "path": binary or "",
+            "version": _probe_version(tool, binary) if binary and probe_versions else "",
+            "install_hint": spec["install_hint"],
+            "runnable": tool != "zap",  # ZAP mới hiển thị trạng thái, chưa chạy tự động
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Chạy subprocess an toàn
+# ---------------------------------------------------------------------------
+
+def _redacted_argv(argv: list[str]) -> list[str]:
+    return [redact_text(a) for a in argv]
+
+
+def _run_argv(argv: list[str], timeout_s: int) -> tuple[int, str, str, bool]:
+    """Chạy argv không shell; trả (returncode, stdout, stderr, timed_out)."""
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, text=True,
+            timeout=max(5, min(int(timeout_s), MAX_TIMEOUT_S)), shell=False,
+        )
+        return (
+            proc.returncode,
+            (proc.stdout or "")[:_MAX_OUTPUT_BYTES],
+            (proc.stderr or "")[:_MAX_OUTPUT_BYTES],
+            False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode(errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return -1, out[:_MAX_OUTPUT_BYTES], err[:_MAX_OUTPUT_BYTES], True
+
+
+def _base_result(tool: str, argv: list[str]) -> dict[str, Any]:
+    return {
+        "tool": tool,
+        "status": "ok",
+        "command_redacted": _redacted_argv(argv),
+        "duration_ms": 0.0,
+        "findings": [],
+        "endpoints": [],
+        "raw_tail": "",
+        "error": "",
+    }
+
+
+def _missing_result(tool: str) -> dict[str, Any]:
+    spec = TOOL_DEFS[tool]
+    return {
+        "tool": tool,
+        "status": "missing",
+        "command_redacted": [],
+        "duration_ms": 0.0,
+        "findings": [],
+        "endpoints": [],
+        "raw_tail": "",
+        "error": f"Chưa cài {tool}. Cài bằng: {spec['install_hint']}",
+    }
+
+
+def _header_args(headers: dict[str, str] | None, flag: str = "-H") -> list[str]:
+    args: list[str] = []
+    for name, value in (headers or {}).items():
+        if value:
+            args += [flag, f"{name}: {value}"]
+    return args
+
+
+def _path_of(url: str) -> str:
+    try:
+        p = urllib.parse.urlsplit(url)
+        return p.path + (f"?{p.query}" if p.query else "")
+    except Exception:
+        return url
+
+
+# ---------------------------------------------------------------------------
+# Parser từng công cụ (tách riêng để test bằng fixture)
+# ---------------------------------------------------------------------------
+
+def parse_nuclei_jsonl(text: str) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        info = row.get("info") or {}
+        matched = str(row.get("matched-at") or row.get("host") or "")
+        findings.append({
+            "finding_id": f"nuclei-{row.get('template-id', 'tpl')}-{len(findings) + 1}",
+            "family": "NUCLEI_" + str((info.get("tags") or ["template"])[0]).upper().replace("-", "_"),
+            "severity": str(info.get("severity") or "info").upper(),
+            "endpoint": _path_of(matched),
+            "method": str(row.get("type") or "GET").upper() if str(row.get("type") or "").isalpha() else "GET",
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": False,
+            "title": f"[Nuclei] {info.get('name') or row.get('template-id', 'template')}",
+            "evidence": {
+                "template_id": row.get("template-id", ""),
+                "matched_at": matched,
+                "matcher": row.get("matcher-name", ""),
+                "extracted": row.get("extracted-results") or [],
+            },
+            "poc_curl": str(row.get("curl-command") or ""),
+            "remediation": str(info.get("remediation") or info.get("description") or "")[:400],
+        })
+    return findings
+
+
+def parse_ffuf_json(text: str) -> list[str]:
+    """Trả danh sách path endpoint ffuf tìm được."""
+    try:
+        data = json.loads(text or "{}")
+    except Exception:
+        return []
+    endpoints: list[str] = []
+    for row in data.get("results") or []:
+        url = str(row.get("url") or "")
+        if url:
+            endpoints.append(_path_of(url))
+    return sorted(set(endpoints))
+
+
+def parse_katana_jsonl(text: str) -> list[str]:
+    endpoints: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            req = row.get("request") or {}
+            url = str(req.get("endpoint") or row.get("url") or row.get("endpoint") or "")
+        else:
+            url = line
+        if url.startswith("http"):
+            endpoints.append(_path_of(url))
+    return sorted(set(endpoints))
+
+
+def parse_dalfox_output(text: str) -> list[dict[str, Any]]:
+    """Dalfox v3 xuất jsonl (mỗi dòng 1 finding) hoặc json array."""
+    rows: list[dict[str, Any]] = []
+    stripped = (text or "").strip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                rows = [r for r in parsed if isinstance(r, dict)]
+        except Exception:
+            rows = []
+    if not rows:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+    findings: list[dict[str, Any]] = []
+    for row in rows:
+        url = str(row.get("url") or row.get("target") or row.get("matched_at") or "")
+        if not url and not row.get("param"):
+            continue
+        findings.append({
+            "finding_id": f"dalfox-{len(findings) + 1}",
+            "family": "XSS",
+            "severity": str(row.get("severity") or "MEDIUM").upper(),
+            "endpoint": _path_of(url),
+            "method": str(row.get("method") or "GET").upper(),
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": bool(row.get("verified") or row.get("confirmed")),
+            "title": f"[Dalfox] XSS tại tham số {row.get('param', '?')}",
+            "evidence": {
+                "param": row.get("param", ""),
+                "payload": str(row.get("payload") or "")[:300],
+                "type": row.get("type") or row.get("xss_type") or "",
+            },
+            "poc_curl": str(row.get("poc") or row.get("curl") or ""),
+            "remediation": "Escape/encode dữ liệu đầu ra theo ngữ cảnh HTML/JS và bật Content-Security-Policy (CSP).",
+        })
+    return findings
+
+
+def parse_schemathesis_output(text: str, returncode: int) -> list[dict[str, Any]]:
+    """Schemathesis không có JSON ổn định giữa các major version; trích các
+    dòng failure chính làm finding, giữ raw_tail cho người vận hành đọc."""
+    if returncode == 0:
+        return []
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if any(k in low for k in ("failed", "failure", "error", "violates", "undocumented", "server error")):
+            clean = redact_text(line.strip())[:300]
+            if clean and clean not in seen and len(clean) > 12:
+                seen.add(clean)
+                findings.append({
+                    "finding_id": f"schemathesis-{len(findings) + 1}",
+                    "family": "API_CONTRACT",
+                    "severity": "MEDIUM",
+                    "endpoint": "",
+                    "method": "",
+                    "verdict": "EXTERNAL_FINDING",
+                    "confirmed": False,
+                    "title": "[Schemathesis] Vi phạm hợp đồng OpenAPI / lỗi server",
+                    "evidence": {"line": clean},
+                    "poc_curl": "",
+                    "remediation": "Đối chiếu response thực tế với OpenAPI schema; tách lỗi 403 do WAF chặn khỏi lỗi contract của app bằng lượt chạy thẳng API gốc.",
+                })
+            if len(findings) >= 20:
+                break
+    return findings
+
+
+def parse_interactsh_jsonl(text: str) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        proto = str(row.get("protocol") or "oob").upper()
+        findings.append({
+            "finding_id": f"interactsh-{len(findings) + 1}",
+            "family": "OOB_" + proto,
+            "severity": "HIGH",
+            "endpoint": "",
+            "method": "",
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": True,
+            "title": f"[Interactsh] Callback {proto} từ mục tiêu",
+            "evidence": {
+                "protocol": proto,
+                "remote_address": row.get("remote-address", ""),
+                "timestamp": row.get("timestamp", ""),
+            },
+            "poc_curl": "",
+            "remediation": "Chặn SSRF/XXE/blind bằng allowlist domain đích và tắt external entities.",
+        })
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Runner từng công cụ
+# ---------------------------------------------------------------------------
+
+def _finish(result: dict[str, Any], started: float, rc: int, stdout: str, stderr: str, timed_out: bool) -> dict[str, Any]:
+    result["duration_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+    result["raw_tail"] = redact_text((stdout or stderr or "")[-2000:])
+    if timed_out:
+        result["status"] = "timeout"
+        result["error"] = "Công cụ chạy quá thời gian cho phép và đã bị dừng."
+    elif rc not in (0, 1) and not result["findings"]:
+        # Nhiều scanner trả 1 khi có finding; chỉ coi là lỗi khi mã lạ và không có kết quả.
+        result["status"] = "error"
+        result["error"] = redact_text((stderr or stdout or f"exit code {rc}").strip()[-500:])
+    return result
+
+
+def run_nuclei(
+    target_url: str,
+    *,
+    endpoints: list[str] | None = None,
+    profile: str = "safe",
+    headers: dict[str, str] | None = None,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    binary = find_tool("nuclei")
+    if not binary:
+        return _missing_result("nuclei")
+    base = target_url.rstrip("/")
+    urls = []
+    for ep in endpoints or []:
+        urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
+    if not urls:
+        urls = [base + "/"]
+    templates = ["http/exposures/", "http/misconfiguration/", "http/technologies/"]
+    if profile == "full":
+        templates += ["http/vulnerabilities/", "http/cves/"]
+    with tempfile.TemporaryDirectory(prefix="pbl6-nuclei-") as td:
+        targets_file = Path(td) / "targets.txt"
+        targets_file.write_text("\n".join(sorted(set(urls))), encoding="utf-8")
+        out_file = Path(td) / "findings.jsonl"
+        argv = [binary, "-l", str(targets_file)]
+        for tpl in templates:
+            argv += ["-t", tpl]
+        argv += [
+            "-etags", "dos,fuzz,bruteforce,intrusive",
+            "-rl", str(MAX_RATE), "-c", "10", "-bs", "5",
+            "-timeout", "5", "-retries", "0",
+            "-jsonl", "-o", str(out_file), "-silent", "-nc",
+        ]
+        argv += _header_args(headers)
+        result = _base_result("nuclei", argv)
+        started = time.perf_counter()
+        rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
+        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else stdout
+        result["findings"] = parse_nuclei_jsonl(text)
+        # Report the URLs Nuclei actually received, even when no template matched.
+        result["endpoints"] = sorted({_path_of(url) for url in urls})
+        return _finish(result, started, rc, stdout, stderr, timed_out)
+
+
+def run_ffuf(
+    target_url: str,
+    *,
+    wordlist: str = "",
+    headers: dict[str, str] | None = None,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    binary = find_tool("ffuf")
+    if not binary:
+        return _missing_result("ffuf")
+    if not wordlist or not Path(wordlist).exists():
+        result = _base_result("ffuf", [binary])
+        result["status"] = "error"
+        result["error"] = "Chưa có wordlist ffuf (đặt đường dẫn trong panel hoặc dùng attack-lab/wordlists/api-common.txt)."
+        return result
+    base = target_url.rstrip("/")
+    with tempfile.TemporaryDirectory(prefix="pbl6-ffuf-") as td:
+        out_file = Path(td) / "ffuf.json"
+        argv = [
+            binary, "-u", base + "/FUZZ", "-w", wordlist,
+            "-mc", "200,201,204,301,302,307,401,403,405", "-fc", "404",
+            "-t", str(MAX_CONCURRENCY), "-rate", str(MAX_RATE), "-timeout", "5",
+            "-o", str(out_file), "-of", "json", "-s",
+        ]
+        argv += _header_args(headers)
+        result = _base_result("ffuf", argv)
+        started = time.perf_counter()
+        rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
+        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+        result["endpoints"] = parse_ffuf_json(text)
+        return _finish(result, started, rc, stdout, stderr, timed_out)
+
+
+def run_katana(
+    target_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    binary = find_tool("katana")
+    if not binary:
+        return _missing_result("katana")
+    with tempfile.TemporaryDirectory(prefix="pbl6-katana-") as td:
+        out_file = Path(td) / "katana.jsonl"
+        argv = [
+            binary, "-u", target_url, "-d", "2", "-jc", "-fx",
+            "-c", "5", "-rl", "20", "-timeout", "5",
+            "-j", "-o", str(out_file), "-nc",
+        ]
+        argv += _header_args(headers)
+        result = _base_result("katana", argv)
+        started = time.perf_counter()
+        rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
+        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else stdout
+        result["endpoints"] = parse_katana_jsonl(text)
+        return _finish(result, started, rc, stdout, stderr, timed_out)
+
+
+def run_dalfox(
+    target_url: str,
+    *,
+    endpoints: list[str] | None = None,
+    headers: dict[str, str] | None = None,
+    blind_url: str = "",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    binary = find_tool("dalfox")
+    if not binary:
+        return _missing_result("dalfox")
+    base = target_url.rstrip("/")
+    urls = []
+    for ep in endpoints or []:
+        if "?" in ep:  # Dalfox cần URL có tham số để phân tích
+            urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
+    if not urls:
+        urls = [base + "/?q=test"]
+    with tempfile.TemporaryDirectory(prefix="pbl6-dalfox-") as td:
+        out_file = Path(td) / "dalfox.jsonl"
+        argv = [binary, "scan", *sorted(set(urls))[:10],
+                "-f", "jsonl", "-o", str(out_file),
+                "--workers", "10", "--delay", "100"]
+        if blind_url:
+            argv += ["--blind", blind_url]
+        argv += _header_args(headers)
+        result = _base_result("dalfox", argv)
+        started = time.perf_counter()
+        rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
+        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else stdout
+        result["findings"] = parse_dalfox_output(text)
+        # Dalfox scans these query-bearing URLs; expose them for DQN planning.
+        result["endpoints"] = sorted({_path_of(url) for url in set(urls)})
+        return _finish(result, started, rc, stdout, stderr, timed_out)
+
+
+def run_schemathesis(
+    target_url: str,
+    *,
+    spec_path: str = "",
+    headers: dict[str, str] | None = None,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    binary = find_tool("schemathesis")
+    if not binary:
+        return _missing_result("schemathesis")
+    if not spec_path or not Path(spec_path).exists():
+        result = _base_result("schemathesis", [binary])
+        result["status"] = "error"
+        result["error"] = "Không thấy file OpenAPI spec cho Schemathesis."
+        return result
+    argv = [binary, "run", spec_path, "--url", target_url.rstrip("/"),
+            "--checks", "all", "--max-examples", "20"]
+    for name, value in (headers or {}).items():
+        if value:
+            argv += ["--header", f"{name}: {value}"]
+    result = _base_result("schemathesis", argv)
+    started = time.perf_counter()
+    rc, stdout, stderr, timed_out = _run_argv(argv, timeout_s)
+    result["findings"] = parse_schemathesis_output(stdout + "\n" + stderr, rc)
+    # Schemathesis consumes the OpenAPI paths as its request surface. Return
+    # those paths even if the run found no contract violation.
+    try:
+        if Path(spec_path).is_file():
+            raw_spec = Path(spec_path).read_text(encoding="utf-8", errors="ignore")
+            try:
+                parsed_spec = json.loads(raw_spec)
+                result["endpoints"] = sorted(str(path) for path in (parsed_spec.get("paths") or {}))
+            except json.JSONDecodeError:
+                result["endpoints"] = sorted(set(re.findall(r"^\s{2}(/[\w{}./-]+):\s*$", raw_spec, re.MULTILINE)))
+    except OSError:
+        result["endpoints"] = []
+    return _finish(result, started, rc, stdout, stderr, timed_out)
+
+
+def run_interactsh(*, wait_s: int = 20, timeout_s: int = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    """Khởi động interactsh-client, lấy payload URL, chờ callback rồi dừng.
+
+    Trả thêm ``payload_url`` để Studio hiển thị/chèn vào probe khác.
+    """
+    binary = find_tool("interactsh")
+    if not binary:
+        return _missing_result("interactsh")
+    wait_s = max(5, min(int(wait_s), 120))
+    with tempfile.TemporaryDirectory(prefix="pbl6-interactsh-") as td:
+        out_file = Path(td) / "interactions.jsonl"
+        payload_file = Path(td) / "payload.txt"
+        argv = [binary, "-json", "-o", str(out_file), "-ps", "-psf", str(payload_file), "-pi", "2"]
+        result = _base_result("interactsh", argv)
+        started = time.perf_counter()
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False)
+        try:
+            time.sleep(wait_s)
+        finally:
+            proc.terminate()
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate(timeout=10)
+        payload = ""
+        if payload_file.exists():
+            lines = [ln.strip() for ln in payload_file.read_text(errors="ignore").splitlines() if ln.strip()]
+            payload = lines[0] if lines else ""
+        text = out_file.read_text(encoding="utf-8", errors="ignore") if out_file.exists() else ""
+        result["findings"] = parse_interactsh_jsonl(text)
+        result["payload_url"] = ("https://" + payload) if payload and not payload.startswith("http") else payload
+        return _finish(result, started, 0, stdout or "", stderr or "", False)
+
+
+def parse_sqlmap_output(text: str, url: str = "") -> list[dict[str, Any]]:
+    """Parse output sqlmap: moi diem tiem xac nhan thanh mot finding SQLI."""
+    findings: list[dict[str, Any]] = []
+    dbms = ""
+    m = re.search(r"back-end DBMS:\s*(.+)", text or "")
+    if m:
+        dbms = m.group(1).strip()
+    blocks = re.split(r"Parameter:\s*", text or "")
+    for block in blocks[1:]:
+        head = block.splitlines()[0].strip() if block.splitlines() else ""
+        pm = re.match(r"([^\s(]+)\s*\((\w+)\)", head)
+        param = pm.group(1) if pm else head
+        method = pm.group(2).upper() if pm else "GET"
+        types = re.findall(r"Type:\s*(.+)", block)
+        titles = re.findall(r"Title:\s*(.+)", block)
+        payloads = re.findall(r"Payload:\s*(.+)", block)
+        if not types and not titles:
+            continue
+        findings.append({
+            "finding_id": f"sqlmap-{param}-{len(findings) + 1}",
+            "family": "SQLI",
+            "severity": "HIGH",
+            "endpoint": _path_of(url),
+            "method": method,
+            "verdict": "EXTERNAL_FINDING",
+            "confirmed": True,
+            "title": f"[sqlmap] SQL Injection tai tham so '{param}'",
+            "evidence": {
+                "param": param,
+                "types": [t.strip() for t in types],
+                "titles": [t.strip() for t in titles],
+                "payloads": [pl.strip()[:300] for pl in payloads],
+                "dbms": dbms,
+                "url": url,
+            },
+            "poc_curl": "",
+            "remediation": "Dung parameterized query/ORM, khong noi chuoi SQL tu input nguoi dung.",
+        })
+    return findings
+
+
+def run_sqlmap(
+    target_url: str,
+    *,
+    endpoints: list[str] | None = None,
+    headers: dict[str, str] | None = None,
+    profile: str = "safe",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Chay sqlmap CLI truc tiep (khong can daemon sqlmapapi) tren toi da 3 URL co tham so."""
+    binary = find_tool("sqlmap")
+    if not binary:
+        return _missing_result("sqlmap")
+    base = target_url.rstrip("/")
+    urls = []
+    for ep in endpoints or []:
+        if "?" in ep:
+            urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
+    if not urls:
+        prefix = "/api/proxy" if ":8000" in base else ""
+        urls = [base + prefix + "/api/v1/vulnerable/books/search/?q=test"]
+    urls = sorted(set(urls))[:3]
+    level, risk = ("2", "2") if profile == "full" else ("1", "1")
+    per_url_timeout = max(30, int(timeout_s) // max(1, len(urls)))
+    all_findings: list[dict[str, Any]] = []
+    last_argv: list[str] = [binary]
+    outputs: list[str] = []
+    started = time.perf_counter()
+    rc, timed_out = 0, False
+    with tempfile.TemporaryDirectory(prefix="pbl6-sqlmap-") as td:
+        for url in urls:
+            argv = [binary, "-u", url, "--batch", "--disable-coloring",
+                    "--level", level, "--risk", risk, "--threads", "4",
+                    "--timeout", "10", "--retries", "1",
+                    "--output-dir", td, "--flush-session"]
+            header_blob = "\n".join(f"{k}: {v}" for k, v in (headers or {}).items() if v)
+            if header_blob:
+                argv += ["--headers", header_blob]
+            last_argv = argv
+            rc, stdout, stderr, to = _run_argv(argv, per_url_timeout)
+            timed_out = timed_out or to
+            outputs.append(stdout + "\n" + stderr)
+            all_findings += parse_sqlmap_output(stdout + "\n" + stderr, url)
+    result = _base_result("sqlmap", last_argv)
+    result["findings"] = all_findings
+    result["endpoints"] = [_path_of(u) for u in urls]
+    return _finish(result, started, rc, "\n".join(outputs), "", timed_out)
+
+
+_RUNNERS = {
+    "nuclei": run_nuclei,
+    "ffuf": run_ffuf,
+    "katana": run_katana,
+    "dalfox": run_dalfox,
+    "schemathesis": run_schemathesis,
+    "sqlmap": run_sqlmap,
+}
+
+
+def run_external_tool(
+    tool: str,
+    target_url: str,
+    *,
+    profile: str = "safe",
+    wordlist: str = "",
+    headers: dict[str, str] | None = None,
+    endpoints: list[str] | None = None,
+    spec_path: str = "",
+    blind_url: str = "",
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Điểm vào duy nhất cho Studio/CLI. Không bao giờ raise vì công cụ ngoài."""
+    tool = (tool or "").strip().lower()
+    if tool == "interactsh":
+        return run_interactsh(wait_s=min(30, timeout_s), timeout_s=timeout_s)
+    if tool not in _RUNNERS:
+        return {
+            "tool": tool, "status": "error", "command_redacted": [], "duration_ms": 0.0,
+            "findings": [], "endpoints": [], "raw_tail": "",
+            "error": f"Công cụ '{tool}' chưa được hỗ trợ chạy tự động trong Studio.",
+        }
+    try:
+        if tool == "nuclei":
+            return run_nuclei(target_url, endpoints=endpoints, profile=profile, headers=headers, timeout_s=timeout_s)
+        if tool == "ffuf":
+            return run_ffuf(target_url, wordlist=wordlist, headers=headers, timeout_s=timeout_s)
+        if tool == "katana":
+            return run_katana(target_url, headers=headers, timeout_s=timeout_s)
+        if tool == "dalfox":
+            return run_dalfox(target_url, endpoints=endpoints, headers=headers, blind_url=blind_url, timeout_s=timeout_s)
+        if tool == "sqlmap":
+            return run_sqlmap(target_url, endpoints=endpoints, headers=headers, profile=profile, timeout_s=timeout_s)
+        return run_schemathesis(target_url, spec_path=spec_path, headers=headers, timeout_s=timeout_s)
+    except Exception as exc:  # adapter không được làm sập campaign
+        return {
+            "tool": tool, "status": "error", "command_redacted": [], "duration_ms": 0.0,
+            "findings": [], "endpoints": [], "raw_tail": "",
+            "error": redact_text(f"{type(exc).__name__}: {exc}")[:500],
+        }

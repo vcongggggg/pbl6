@@ -12,6 +12,7 @@ from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.request_id import resolve_request_id
 from app.db.session import engine, init_db
+from app.services.targets import close_pinned_http_clients, validate_default_target_url
 
 settings = get_settings()
 logger = setup_logging(settings.log_level)
@@ -61,6 +62,13 @@ async def lifespan(app: FastAPI):
     init_db()
     logger.info("Database schema verified and initialized.")
 
+    # Fail closed if configured default TARGET_API_URL violates SSRF policy (#10)
+    if settings.app_env != "test":
+        _, validated_ips = validate_default_target_url(settings)
+        logger.info(
+            f"Default upstream target validated: {settings.target_api_url} (pinned={len(validated_ips)})"
+        )
+
     # Initialize shared AsyncClient for reverse proxy with connection pooling
     app.state.http_client = httpx.AsyncClient(
         timeout=httpx.Timeout(
@@ -95,6 +103,7 @@ async def lifespan(app: FastAPI):
 
     # Cleanly close HTTP client on shutdown
     logger.info(f"Shutting down {settings.app_name}...")
+    await close_pinned_http_clients()
     if hasattr(app.state, "http_client") and app.state.http_client is not None:
         await app.state.http_client.aclose()
         logger.info("Reverse proxy HTTP client closed.")
@@ -162,7 +171,21 @@ def create_application() -> FastAPI:
         }
 
     # Catch-all transparent reverse proxy mounted LAST after built-in & Gateway routes
-    _RESERVED_GATEWAY_PREFIXES = ("health", "docs", "redoc", "openapi.json", "dashboard", "api/dashboard")
+    _RESERVED_GATEWAY_PREFIXES = (
+        "health",
+        "docs",
+        "redoc",
+        "openapi.json",
+        "api/dashboard",
+        "dashboard/stats",
+        "dashboard/events",
+        "dashboard/timeline",
+        "dashboard/distribution",
+        "dashboard/reset-demo",
+        "dashboard/toggle-waf-mode",
+        "dashboard/sessions",
+        "dashboard/targets",
+    )
 
     @application.api_route(
         "/{full_path:path}",

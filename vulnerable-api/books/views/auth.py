@@ -65,30 +65,27 @@ class BookieLoginView(LoginView):
 
         return super().dispatch(request, *args, **kwargs)
 
+    @staticmethod
+    def _incr_fail_counter(key: str, window: int) -> int:
+        if cache.add(key, 1, timeout=window):
+            return 1
+        try:
+            return int(cache.incr(key))
+        except (ValueError, TypeError):
+            cache.set(key, 1, timeout=window)
+            return 1
+
     def form_invalid(self, form):
         request = self.request
         ip_actor = _client_actor(request)
         username = request.POST.get("username", "").strip()
+        window = settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW
 
-        # Increment IP failures
-        ip_fail_key = f"login_failed_count:{ip_actor}"
-        try:
-            ip_fails = int(cache.get(ip_fail_key, 0))
-        except (ValueError, TypeError):
-            ip_fails = 0
-        ip_fails += 1
-        cache.set(ip_fail_key, ip_fails, timeout=settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW)
-        
+        ip_fails = self._incr_fail_counter(f"login_failed_count:{ip_actor}", window)
+
         user_fails = 0
-        # Increment Username failures
         if username:
-            user_fail_key = f"login_failed_count:username:{username.lower()}"
-            try:
-                user_fails = int(cache.get(user_fail_key, 0))
-            except (ValueError, TypeError):
-                user_fails = 0
-            user_fails += 1
-            cache.set(user_fail_key, user_fails, timeout=settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW)
+            user_fails = self._incr_fail_counter(f"login_failed_count:username:{username.lower()}", window)
 
         logger.warning(
             f"Failed login attempt: Username={username or 'N/A'}, IP={ip_actor}. "
@@ -97,12 +94,12 @@ class BookieLoginView(LoginView):
         )
 
         if ip_fails >= settings.LOGIN_RATE_LIMIT_FAILED_ATTEMPTS:
-            logger.warning(f"IP locked out: IP={ip_actor} for {settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW}s")
-            cache.set(f"login_lockout:{ip_actor}", True, timeout=settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW)
+            logger.warning(f"IP locked out: IP={ip_actor} for {window}s")
+            cache.set(f"login_lockout:{ip_actor}", True, timeout=window)
 
         if username and user_fails >= settings.LOGIN_RATE_LIMIT_FAILED_ATTEMPTS:
-            logger.warning(f"Username locked out: Username={username} for {settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW}s")
-            cache.set(f"login_lockout:username:{username.lower()}", True, timeout=settings.LOGIN_RATE_LIMIT_LOCKOUT_WINDOW)
+            logger.warning(f"Username locked out: Username={username} for {window}s")
+            cache.set(f"login_lockout:username:{username.lower()}", True, timeout=window)
 
         return super().form_invalid(form)
 

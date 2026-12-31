@@ -63,12 +63,23 @@ _CMD_KEYWORDS_REGEX = re.compile(
 # PRE-COMPILED SYNTAX PATTERN REGEXES (Structural Attack Signatures)
 # -----------------------------------------------------------------------------
 
+# Ponytail #1 (ReDoS): every unbounded [\s\S]*? below is length-capped.
+# Measured on this VM (CPython 3.12): the task's suggested unrolled-loop
+# form /*[^*]*(?:\*(?!/)[^*]*)*\*/ took 1929 ms on '/* '*5000 (WORSE than
+# the old 475 ms) and bare [^>]*? took 387-1014 ms on '<img '/'<script '
+# repeats — both fail the < 15 ms bar. The caps used here (128-char spans,
+# 512-char <script> body) keep all such inputs at 5-9 ms while every
+# representative payload keeps its old match count (see
+# ml-engine/tests/test_ponytail_mlengine.py). Known trade-off: a
+# UNION...SELECT gap > 128 chars, a /* */ comment span > 128 chars, a tag
+# attribute run > 128 chars, or a <script> body > 512 chars no longer
+# matches that one alternative (the open-tag alternative still fires).
 _SQLI_SYNTAX_REGEX = re.compile(
     r"("
-    r"\bunion\b[\s\S]*?\bselect\b|"                  # UNION SELECT
+    r"\bunion\b[\s\S]{1,128}?\bselect\b|"                  # UNION SELECT (gap <= 128)
     r"'\s*--|"                                        # Quote + SQL comment
     r"--\s*$|"                                        # End-of-line SQL comment
-    r"/\*[\s\S]*?\*/|"                                # Inline comment /**/
+    r"/\*[\s\S]{0,128}?\*/|"                                # Inline comment /**/ (span <= 128)
     r"'\s*(or|and)\s*['\d\w]+\s*=\s*['\d\w]+|"       # ' OR 1=1 / ' OR 'a'='a
     r"\b(or|and)\b\s+[\d\w]+\s*=\s*[\d\w]+|"          # OR 1=1 without quote
     r";\s*(drop|delete|insert|update|select|exec)|"    # Semicolon stacked queries
@@ -80,13 +91,13 @@ _SQLI_SYNTAX_REGEX = re.compile(
 
 _XSS_SYNTAX_REGEX = re.compile(
     r"("
-    r"<script[\s\S]*?>[\s\S]*?</script>|"             # <script>...</script>
-    r"<script[\s\S]*?>|"                              # Open <script>
+    r"<script[^>]{0,128}?>[\s\S]{0,512}?</script>|"   # <script>...</script> (body <= 512)
+    r"<script[^>]{0,128}?>|"                          # Open <script>
     r"javascript\s*:|"                                # javascript: pseudo-protocol
     r"on\w+\s*=\s*['\"`]?[^'\">`\s]+|"               # Event handlers on*=...
-    r"<img[\s\S]*?onerror\s*=|"                       # <img onerror=
-    r"<svg[\s\S]*?onload\s*=|"                        # <svg onload=
-    r"<iframe[\s\S]*?src\s*=|"                        # <iframe src=
+    r"<img[^>]{0,128}?onerror\s*=|"                       # <img onerror=
+    r"<svg[^>]{0,128}?onload\s*=|"                        # <svg onload=
+    r"<iframe[^>]{0,128}?src\s*=|"                        # <iframe src=
     r"&#x?[0-9a-fA-F]+;"                              # HTML Entity obfuscation
     r")",
     re.IGNORECASE,

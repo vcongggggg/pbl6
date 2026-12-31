@@ -14,12 +14,22 @@ import {
 import DashboardError from "@/app/error";
 import SOCDashboard from "@/app/page";
 import { Header } from "@/components/Header";
+import { formatTimelineBucketLocal } from "@/components/ThreatTimelineChart";
+import {
+  TargetsModal,
+  buildTargetWafUrl,
+  confirmDeleteTarget,
+  deriveSlugFromUrl,
+  handleTargetsModalKeyDown,
+} from "@/components/TargetsModal";
 import { LiveEventsTable, PayloadEvidenceDrawer } from "@/components/events";
+import { isLanIp } from "@/components/events/LiveEventsTable";
 import { copyTextSafely } from "@/lib/clipboard";
 import {
   fetchAttackSessions,
   fetchDashboardEvents,
   fetchDashboardStats,
+  manageDashboardTarget,
   resetLogsData,
   toggleWafMode,
 } from "@/services/api";
@@ -611,4 +621,642 @@ test("Frontend api.ts omits ALL filters, encodes query params, and throws on HTT
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("BFF aborts oversized chunked POST stream at 16KB limit with 413 before reading trailing chunks", async () => {
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+      BACKEND_URL: "http://127.0.0.1:8000",
+    },
+    async () => {
+      let chunksPulled = 0;
+      const chunk = new Uint8Array(9_000).fill(65);
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          if (chunksPulled <= 10) {
+            controller.enqueue(chunk);
+          } else {
+            controller.close();
+          }
+        },
+      });
+      const req = new NextRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/toggle-waf-mode", {
+        method: "POST",
+        headers: {
+          Authorization: BASIC_HEADER,
+          Host: "127.0.0.1:3000",
+          Origin: "http://127.0.0.1:3000",
+        },
+        body: stream,
+        duplex: "half",
+      } as unknown as ConstructorParameters<typeof NextRequest>[1]);
+
+      const res = await bffRoute.POST(req, {
+        params: { path: ["api", "dashboard", "toggle-waf-mode"] },
+      });
+      assert.equal(res.status, 413);
+      assert.ok(chunksPulled <= 3, `Expected early abort, pulled ${chunksPulled} chunks`);
+    }
+  );
+});
+
+test("BFF allows GET and POST /api/dashboard/targets for multi-target SOC management", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input);
+      assert.ok(url.endsWith("/api/dashboard/targets"));
+      return new Response(
+        JSON.stringify({
+          status: init?.method === "POST" ? "success" : undefined,
+          items: [],
+          total: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    await withEnv(
+      {
+        DASHBOARD_ADMIN_USER: TEST_USER,
+        DASHBOARD_ADMIN_PASS: TEST_PASS,
+        ADMIN_API_KEY: TEST_API_KEY,
+        BACKEND_URL: "http://127.0.0.1:8000",
+      },
+      async () => {
+        const getRes = await bffRoute.GET(
+          makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/targets", {
+            headers: { Authorization: BASIC_HEADER },
+          }),
+          { params: { path: ["api", "dashboard", "targets"] } }
+        );
+        assert.equal(getRes.status, 200);
+
+        const postRes = await bffRoute.POST(
+          makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/targets", {
+            method: "POST",
+            headers: {
+              Authorization: BASIC_HEADER,
+              Host: "127.0.0.1:3000",
+              Origin: "http://127.0.0.1:3000",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              action: "create",
+              slug: "lingual-web",
+              base_url: "https://lingual-web.onrender.com",
+            }),
+          }),
+          { params: { path: ["api", "dashboard", "targets"] } }
+        );
+        assert.equal(postRes.status, 200);
+
+        // Negative BFF checks for /targets: unauthenticated -> 401; wrong Origin -> 403
+        const noAuthPost = await bffRoute.POST(
+          makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/targets", {
+            method: "POST",
+            headers: {
+              Host: "127.0.0.1:3000",
+              Origin: "http://127.0.0.1:3000",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ action: "create", slug: "bad", base_url: "https://example.com" }),
+          }),
+          { params: { path: ["api", "dashboard", "targets"] } }
+        );
+        assert.equal(noAuthPost.status, 401);
+
+        const wrongOriginPost = await bffRoute.POST(
+          makeRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/targets", {
+            method: "POST",
+            headers: {
+              Authorization: BASIC_HEADER,
+              Host: "127.0.0.1:3000",
+              Origin: "https://evil.attacker.com",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ action: "create", slug: "bad", base_url: "https://example.com" }),
+          }),
+          { params: { path: ["api", "dashboard", "targets"] } }
+        );
+        assert.equal(wrongOriginPost.status, 403);
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Header hides Override badge when ALL is selected and shows effective mode when filtered, and TargetsModal enforces S-1/S-5/S-12", () => {
+  const baseStats = {
+    total_requests: 10,
+    attacks_detected: 1,
+    safe_requests: 9,
+    safe_request_rate: 90,
+    avg_threat_score: 12,
+    target_status: "ok" as const,
+    target_latency_ms: 4.2,
+    target_url: "https://lingual-web.onrender.com",
+    waf_mode: "ACTIVE_BLOCKING",
+    target_waf_mode_override: "MONITOR_ONLY",
+    active_phase: "test",
+    family_counts: {},
+  };
+
+  const allHtml = renderToStaticMarkup(
+    React.createElement(Header, {
+      stats: baseStats,
+      selectedTarget: "ALL",
+      pollingInterval: 3,
+      setPollingInterval: () => {},
+      onRefresh: () => {},
+      onResetLogs: () => {},
+      onToggleWafMode: () => {},
+    })
+  );
+  assert.ok(!allHtml.includes("Override: MONITOR_ONLY"));
+  assert.ok(allHtml.includes("<span>ACTIVE_BLOCKING</span>"));
+
+  const filteredHtml = renderToStaticMarkup(
+    React.createElement(Header, {
+      stats: baseStats,
+      selectedTarget: "lingual-web",
+      pollingInterval: 3,
+      setPollingInterval: () => {},
+      onRefresh: () => {},
+      onResetLogs: () => {},
+      onToggleWafMode: () => {},
+    })
+  );
+  assert.ok(filteredHtml.includes("Override: MONITOR_ONLY"));
+  assert.ok(filteredHtml.includes("<span>MONITOR_ONLY</span>"));
+
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(TargetsModal, {
+      isOpen: true,
+      onClose: () => {},
+      targets: [],
+      onManageTarget: async () => true,
+    })
+  );
+  assert.ok(modalHtml.includes('role="dialog"'));
+  assert.ok(modalHtml.includes('aria-modal="true"'));
+  assert.ok(!modalHtml.includes('value="OFF"'));
+  assert.ok(modalHtml.includes("Schema: Inherit Global"));
+
+  // Q6: Interactive Escape close, Tab focus trap wrap, and confirm-delete behavior
+  let closed = false;
+  let prevented = false;
+  handleTargetsModalKeyDown(
+    {
+      key: "Escape",
+      preventDefault: () => {
+        prevented = true;
+      },
+    },
+    null,
+    null,
+    () => {
+      closed = true;
+    }
+  );
+  assert.equal(closed, true);
+  assert.equal(prevented, true);
+
+  let focusedTag = "";
+  const firstEl = { focus: () => { focusedTag = "first"; } } as unknown as HTMLElement;
+  const lastEl = { focus: () => { focusedTag = "last"; } } as unknown as HTMLElement;
+  const fakeContainer = { querySelectorAll: () => [firstEl, lastEl] };
+  handleTargetsModalKeyDown(
+    { key: "Tab", shiftKey: false, preventDefault: () => {} },
+    fakeContainer,
+    lastEl,
+    () => {}
+  );
+  assert.equal(focusedTag, "first");
+  handleTargetsModalKeyDown(
+    { key: "Tab", shiftKey: true, preventDefault: () => {} },
+    fakeContainer,
+    firstEl,
+    () => {}
+  );
+  assert.equal(focusedTag, "last");
+
+  assert.equal(confirmDeleteTarget("site-a", "https://site-a.example.com", () => false), false);
+  assert.equal(confirmDeleteTarget("site-a", "https://site-a.example.com", () => true), true);
+});
+
+test("S-12: isOriginAllowedForPost rejects Origin null", () => {
+  assert.equal(isOriginAllowedForPost("null", null, "127.0.0.1:3000"), false);
+});
+
+test("#9 & S-12: CSRF allows Referer fallback and BFF GET sets no-store + redirect manual", async () => {
+  assert.equal(
+    isOriginAllowedForPost(null, "http://127.0.0.1:3000/dashboard", "127.0.0.1:3000"),
+    true
+  );
+
+  const originalFetch = globalThis.fetch;
+  let capturedInit: RequestInit | undefined;
+  try {
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await withEnv(
+      {
+        DASHBOARD_ADMIN_USER: TEST_USER,
+        DASHBOARD_ADMIN_PASS: TEST_PASS,
+        ADMIN_API_KEY: TEST_API_KEY,
+        BACKEND_URL: "http://127.0.0.1:8000",
+      },
+      async () => {
+        const res = await bffRoute.GET(
+          new NextRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/stats", {
+            method: "GET",
+            headers: { Authorization: BASIC_HEADER, Host: "127.0.0.1:3000" },
+          }),
+          { params: { path: ["api", "dashboard", "stats"] } }
+        );
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("Cache-Control"), "no-store");
+        assert.equal(capturedInit?.redirect, "manual");
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("S-12: BFF rejects extra path segment with 403", async () => {
+  await withEnv(
+    {
+      DASHBOARD_ADMIN_USER: TEST_USER,
+      DASHBOARD_ADMIN_PASS: TEST_PASS,
+      ADMIN_API_KEY: TEST_API_KEY,
+      BACKEND_URL: "http://127.0.0.1:8000",
+    },
+    async () => {
+      const extraSeg = await bffRoute.GET(
+        new NextRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/stats/extra", {
+          method: "GET",
+          headers: { Authorization: BASIC_HEADER, Host: "127.0.0.1:3000" },
+        }),
+        { params: { path: ["api", "dashboard", "stats", "extra"] } }
+      );
+      assert.equal(extraSeg.status, 403);
+    }
+  );
+});
+
+test("S-12: BFF returns 502 when upstream Gateway fetch rejects", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as typeof fetch;
+
+    await withEnv(
+      {
+        DASHBOARD_ADMIN_USER: TEST_USER,
+        DASHBOARD_ADMIN_PASS: TEST_PASS,
+        ADMIN_API_KEY: TEST_API_KEY,
+        BACKEND_URL: "http://127.0.0.1:8000",
+      },
+      async () => {
+        const badGw = await bffRoute.GET(
+          new NextRequest("http://127.0.0.1:3000/api/gateway/api/dashboard/stats", {
+            method: "GET",
+            headers: { Authorization: BASIC_HEADER, Host: "127.0.0.1:3000" },
+          }),
+          { params: { path: ["api", "dashboard", "stats"] } }
+        );
+        assert.equal(badGw.status, 502);
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("S-12: manageDashboardTarget extracts string detail, array detail, and HTTP 500", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ detail: "Slug reserved" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+    await assert.rejects(
+      manageDashboardTarget({ action: "create", slug: "api", base_url: "https://example.com" }),
+      /Slug reserved/
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ detail: [{ msg: "Invalid URL" }] }), {
+        status: 422,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+    await assert.rejects(
+      manageDashboardTarget({ action: "create", slug: "x", base_url: "ftp://bad" }),
+      /Invalid URL/
+    );
+
+    globalThis.fetch = (async () =>
+      new Response("Internal Error", { status: 500 })) as typeof fetch;
+    await assert.rejects(
+      manageDashboardTarget({ action: "delete", slug: "x" }),
+      /HTTP 500/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("#16: PayloadEvidenceDrawer uses 0 weight for absent pillars in partial normalized_weights", () => {
+  const partialEvent: SecurityEventItem = {
+    event_id: "evt-ablation",
+    request_id: "req-ablation",
+    timestamp: "2026-12-07T00:00:00Z",
+    client_ip: "127.0.0.1",
+    attack_type: "SQLI",
+    severity: "HIGH",
+    rule_id: "SQLI-001",
+    rule_name: "SQL Injection",
+    location: "query",
+    action: "BLOCK",
+    risk_score: 90,
+    rule_score: 90,
+    ml_score: null,
+    anomaly_score: null,
+    evidence: "' OR 1=1--",
+    details: {
+      breakdown: {
+        rule_score: 90,
+        ml_score: null,
+        anomaly_score: null,
+        normalized_weights: { rule: 1.0 },
+      },
+    },
+  };
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: partialEvent, onClose: () => {} })
+  );
+  assert.ok(!drawerHtml.includes("w=35%"));
+  assert.ok(!drawerHtml.includes("w=25%"));
+});
+
+test("S-10 & S-12: isLanIp enforces 172.16.0.0/12 and Header shows Degraded badge / hides Override when OFF", () => {
+  const degradedOffHtml = renderToStaticMarkup(
+    React.createElement(Header, {
+      stats: {
+        total_requests: 5,
+        attacks_detected: 0,
+        safe_requests: 5,
+        safe_request_rate: 100,
+        avg_threat_score: 0,
+        target_status: "degraded",
+        target_latency_ms: 42.5,
+        target_url: "https://site-a.example.com",
+        waf_mode: "OFF",
+        target_waf_mode_override: "MONITOR_ONLY",
+        active_phase: "test",
+        family_counts: {},
+      },
+      selectedTarget: "site-a",
+      pollingInterval: 3,
+      setPollingInterval: () => {},
+      onRefresh: () => {},
+      onResetLogs: () => {},
+      onToggleWafMode: () => {},
+    })
+  );
+  assert.ok(degradedOffHtml.includes("Degraded (42.5ms)"));
+  assert.ok(!degradedOffHtml.includes("Override: MONITOR_ONLY"));
+  assert.ok(degradedOffHtml.includes("<span>OFF</span>"));
+
+  assert.equal(isLanIp("172.15.255.254"), false);
+  assert.equal(isLanIp("172.16.0.1"), true);
+  assert.equal(isLanIp("172.31.255.254"), true);
+  assert.equal(isLanIp("172.32.0.1"), false);
+});
+
+test("#8: fetchAttackSessions forwards page & limit query params for pager", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = "";
+  try {
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      capturedUrl = String(url);
+      return new Response(JSON.stringify({ total: 45, page: 2, limit: 20, items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+    const data = await fetchAttackSessions({ page: 2, limit: 20, stage: "EXPLOITATION" });
+    assert.equal(data.total, 45);
+    assert.ok(capturedUrl.includes("page=2"));
+    assert.ok(capturedUrl.includes("limit=20"));
+    assert.ok(capturedUrl.includes("stage=EXPLOITATION"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("#16: PayloadEvidenceDrawer explains override when risk_score differs from contribution sum", () => {
+  const baseEvent: SecurityEventItem = {
+    event_id: "evt-ov-1",
+    request_id: "req-ov-1",
+    timestamp: "2026-12-07T00:00:00Z",
+    client_ip: "127.0.0.1",
+    attack_type: "SQLI",
+    severity: "CRITICAL",
+    rule_id: "SQLI-001",
+    rule_name: "SQL Injection",
+    location: "query",
+    action: "BLOCKED",
+    request_method: "GET",
+    request_url: "/api/search?q=1",
+    risk_score: 95,
+    rule_score: 90,
+    ml_score: 10,
+    anomaly_score: 8,
+    evidence: "' OR 1=1--",
+    details: {
+      breakdown: {
+        rule_score: 90,
+        ml_score: 10,
+        anomaly_score: 8,
+        rule_contribution: 36,
+        ml_contribution: 3.5,
+        anomaly_contribution: 2,
+        weighted_score: 95,
+        normalized_weights: { rule: 0.4, ml: 0.35, anomaly: 0.25 },
+      },
+    },
+  };
+  const htmlOv = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: baseEvent, onClose: () => {} })
+  );
+  assert.ok(htmlOv.includes("Override applied: Rule &gt;= 85 (weighted 41.5 -&gt; final 95.0)"));
+  assert.ok(htmlOv.includes("Request URL:"));
+  assert.ok(htmlOv.includes("/api/search?q=1"));
+
+  const matchingEvent: SecurityEventItem = { ...baseEvent, risk_score: 41.5, action: "MONITOR" };
+  const htmlNoOv = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: matchingEvent, onClose: () => {} })
+  );
+  assert.ok(!htmlNoOv.includes("Override applied:"));
+});
+
+test("#17: deriveSlugFromUrl disambiguates hosts and ports without collapsing to first octet", () => {
+  assert.equal(deriveSlugFromUrl("http://192.168.1.10"), "192-168-1-10");
+  assert.equal(deriveSlugFromUrl("http://192.168.1.20"), "192-168-1-20");
+  assert.equal(deriveSlugFromUrl("http://localhost:5000"), "localhost-5000");
+  assert.equal(deriveSlugFromUrl("https://api.example.com/v1"), "api-example-com");
+});
+
+test("buildTargetWafUrl prefers host-routed URL when match_host is set", () => {
+  assert.equal(
+    buildTargetWafUrl({ match_host: "lingual.vcong.ggff.net", proxy_path: "/t/lingual" }),
+    "https://lingual.vcong.ggff.net/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "lingual.vcong.ggff.net:443", proxy_path: "/t/lingual" }),
+    "https://lingual.vcong.ggff.net:443/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "app.local", proxy_path: "/t/app" }),
+    "http://app.local/"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: "bookie.local:8000", proxy_path: "/t/bookie" }),
+    "http://bookie.local:8000/"
+  );
+  assert.equal(
+    buildTargetWafUrl(
+      { match_host: null, proxy_path: "/t/lingual" },
+      { protocol: "http:", hostname: "127.0.0.1" }
+    ),
+    "http://127.0.0.1:8000/t/lingual"
+  );
+  assert.equal(
+    buildTargetWafUrl({ match_host: null, proxy_path: "/t/lingual" }, null),
+    "/t/lingual"
+  );
+});
+
+test("Package 1 UI: LiveEventsTable shows MONITOR badge and Drawer displays ML >= 93 without Layer 1 misattribution", () => {
+  const dlpMonitorEvent: SecurityEventItem = {
+    event_id: "evt-dlp-ui-1",
+    request_id: "req-dlp-ui-1",
+    timestamp: "2026-12-13T08:45:49Z",
+    client_ip: "203.0.113.5",
+    attack_type: "EXCESSIVE_DATA_EXPOSURE",
+    severity: "CRITICAL",
+    rule_id: "DLP-RESP",
+    rule_name: "EXCESSIVE_DATA_EXPOSURE",
+    location: "response",
+    action: "MONITOR",
+    risk_score: 88.0,
+    rule_score: 0,
+    ml_score: 94.0,
+    anomaly_score: 11.4,
+    evidence: "",
+    details: {
+      breakdown: {
+        rule_score: 0,
+        ml_score: 94.0,
+        anomaly_score: 11.4,
+        rule_contribution: 0,
+        ml_contribution: 32.9,
+        anomaly_contribution: 2.9,
+        weighted_score: 35.8,
+        normalized_weights: { rule: 0.4, ml: 0.35, anomaly: 0.25 },
+      },
+    },
+  };
+
+  const tableHtml = renderToStaticMarkup(
+    React.createElement(LiveEventsTable, {
+      events: [dlpMonitorEvent],
+      totalEvents: 1,
+      page: 1,
+      limit: 15,
+      searchQuery: "",
+      setSearchQuery: () => {},
+      severityFilter: "ALL",
+      setSeverityFilter: () => {},
+      attackTypeFilter: "ALL",
+      setAttackTypeFilter: () => {},
+      setPage: () => {},
+      selectedEventId: null,
+      onSelectEvent: () => {},
+    })
+  );
+  assert.ok(tableHtml.includes("MONITOR"));
+  assert.ok(tableHtml.includes("DLP-RESP"));
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: dlpMonitorEvent, onClose: () => {} })
+  );
+  assert.ok(drawerHtml.includes("ML ≥ 93"));
+  assert.ok(drawerHtml.includes("Override applied: ML &gt;= 93"));
+  assert.ok(drawerHtml.includes("No signature match"));
+  assert.ok(!drawerHtml.includes("ML ≥ 90"));
+});
+
+test("Package 2 UI: PayloadEvidenceDrawer renders Sanitized Request Body, redacted badges, and truncated flag", () => {
+  const xssBodyEvent: SecurityEventItem = {
+    event_id: "evt-body-ui-1",
+    request_id: "req-body-ui-1",
+    timestamp: "2026-12-13T10:15:00Z",
+    client_ip: "203.0.113.9",
+    attack_type: "XSS",
+    severity: "CRITICAL",
+    rule_id: "XSS-001",
+    rule_name: "XSS",
+    location: "body",
+    action: "BLOCKED",
+    request_method: "POST",
+    request_url: "/api/v1/vulnerable/reviews/",
+    risk_score: 94.2,
+    rule_score: 85.5,
+    ml_score: 100.0,
+    anomaly_score: 100.0,
+    evidence: "<script>",
+    details: {
+      sanitized_body: '{"author":"DemoUser","password":"[REDACTED]","comment":"<script>alert(1)</script>"}',
+      body_truncated: true,
+      redacted_fields: ["password"],
+    },
+  };
+
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(PayloadEvidenceDrawer, { event: xssBodyEvent, onClose: () => {} })
+  );
+  assert.ok(drawerHtml.includes("Sanitized Request Body:"));
+  assert.ok(drawerHtml.includes("password ▸ REDACTED"));
+  assert.ok(drawerHtml.includes("truncated"));
+  assert.ok(drawerHtml.includes("alert(1)"));
+});
+
+test("ThreatTimelineChart converts UTC bucket timestamps to local 24h HH:mm", () => {
+  const expectedLocal = new Date("2026-12-13T07:05:00Z").toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  assert.equal(
+    formatTimelineBucketLocal({ time: "07:05", bucket: "2026-12-13 07:05" }),
+    expectedLocal
+  );
+  assert.equal(formatTimelineBucketLocal({ time: "07:05" }), "07:05");
 });

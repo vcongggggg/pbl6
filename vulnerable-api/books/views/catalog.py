@@ -307,30 +307,6 @@ def robots_txt(request):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# AI: Sentiment Analysis
-# ═══════════════════════════════════════════════════════════════════
-
-# Vietnamese + English positive/negative word lists for simple sentiment
-_POSITIVE_WORDS = {
-    "hay", "tot", "tuyet", "voi", "dep", "nhanh", "uy tin", "chat luong",
-    "great", "good", "excellent", "amazing", "wonderful", "love", "best",
-    "fantastic", "perfect", "recommend", "enjoyed", "beautiful", "brilliant",
-    "masterpiece", "outstanding", "superb", "awesome", "incredible", "favorite",
-    "exciting", "engaging", "fascinating", "captivating", "delightful", "impressive",
-    "satisfying", "remarkable", "touching", "inspiring", "classic", "must-read",
-    "pleased", "happy", "entertaining", "fun", "intriguing", "profound",
-    "thich", "rat hay", "rat tot", "xuat sac", "dinh", "pro",
-    "helpful", "informative", "insightful", "compelling", "riveting",
-}
-_NEGATIVE_WORDS = {
-    "te", "chan", "kem", "do", "toi", "xau",
-    "bad", "terrible", "awful", "horrible", "boring", "waste", "poor",
-    "disappointing", "worst", "hate", "slow", "confusing", "mediocre",
-    "overrated", "predictable", "dull", "weak", "annoying", "frustrating",
-    "tham", "nham", "that vong", "khong hay", "bof",
-}
-
-
 def health_check(request):
     from django.db import connections
     from django.core.cache import cache
@@ -357,6 +333,7 @@ def health_check(request):
         if val == "alive":
             health_status["cache"] = "healthy"
         else:
+            health_status["status"] = "unhealthy"
             health_status["cache"] = "unhealthy: mismatch value"
     except Exception as e:
         health_status["status"] = "unhealthy"

@@ -1,0 +1,842 @@
+{
+  "info": {
+    "_postman_id": "pbl6-waf-demo-collection-v1",
+    "name": "PBL6 - WAF Gateway Demo: Bookie Local + Deploy + Lingual (50 Cases)",
+    "description": "Bộ kịch bản Postman v2.1.0 phục vụ demo bảo vệ đồ án PBL6 gồm đầy đủ 3 mục tiêu: Bookie Lab Local (:8000 -> :5000), Bookie Deploy (https://bookie.vcong.ggff.net), Lingual Deploy (https://lingual.vcong.ggff.net) và kiểm tra Multi-Target routing.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000",
+      "type": "string"
+    },
+    {
+      "key": "proxy_prefix",
+      "value": "/api/proxy",
+      "type": "string"
+    },
+    {
+      "key": "waf_public_url",
+      "value": "https://waf.vcong.ggff.net",
+      "type": "string"
+    },
+    {
+      "key": "bookie_deploy_url",
+      "value": "https://bookie.vcong.ggff.net",
+      "type": "string"
+    },
+    {
+      "key": "lingual_deploy_url",
+      "value": "https://lingual.vcong.ggff.net",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "01. Traffic sạch (Kiểm tra không báo nhầm)",
+      "item": [
+        {
+          "name": "1.1 Tìm sách bình thường",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=python",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "python" }]
+            },
+            "description": "Request sạch để chứng minh WAF không chặn nhầm (0% false positive)."
+          }
+        },
+        {
+          "name": "1.2 Xem đánh giá sách bình thường",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/?book_id=1",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""],
+              "query": [{ "key": "book_id", "value": "1" }]
+            },
+            "description": "Đọc danh sách review hợp lệ của sách số 1."
+          }
+        },
+        {
+          "name": "1.3 Gửi đánh giá sạch (không chứa mã độc)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"book_id\": 1,\n  \"author\": \"Sinh vien PBL6\",\n  \"comment\": \"Sach rat de hieu va phu hop cho nguoi moi hoc lap trinh.\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "POST JSON sạch để đối chiếu với case XSS."
+          }
+        },
+        {
+          "name": "1.4 Ping localhost hợp lệ",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"host\": \"127.0.0.1\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/admin/ping/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "admin", "ping", ""]
+            },
+            "description": "Công cụ chẩn đoán mạng với IP sạch, không chèn ký tự lệnh shell."
+          }
+        }
+      ]
+    },
+    {
+      "name": "02. SQL Injection (CSDL & Đăng nhập)",
+      "item": [
+        {
+          "name": "2.1 SQLi cơ bản - OR 1=1",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=' OR 1=1 -- ",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "' OR 1=1 -- " }]
+            },
+            "description": "Mẫu SQLi kinh điển. ACTIVE_BLOCKING kỳ vọng 403."
+          }
+        },
+        {
+          "name": "2.2 SQLi UNION SELECT trích xuất bảng auth_user",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=python' UNION SELECT id, username, email, password FROM auth_user -- ",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "python' UNION SELECT id, username, email, password FROM auth_user -- " }]
+            },
+            "description": "SQLi dạng UNION SELECT. Rule + ML cùng chấm điểm cao."
+          }
+        },
+        {
+          "name": "2.3 SQLi Auth Bypass trên API Login",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"admin' OR '1'='1' -- \",\n  \"password\": \"anything123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/auth/login/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "auth", "login", ""]
+            },
+            "description": "Vượt xác thực đăng nhập bằng SQLi. Trên SOC kiểm tra password bị che [REDACTED]."
+          }
+        },
+        {
+          "name": "2.4 SQLi ngụy trang comment /**/ và đổi hoa thường",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=1'/**/uNiOn/**/sElEcT/**/1,2,3,4--",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "1'/**/uNiOn/**/sElEcT/**/1,2,3,4--" }]
+            },
+            "description": "Thử né regex đơn giản bằng comment nội dòng và chữ hoa/thường lẫn lộn."
+          }
+        },
+        {
+          "name": "2.5 SQLi mã hóa kép (Double URL Encode)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=%2527%2520OR%25201%253D1%2520--",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "%2527%2520OR%25201%253D1%2520--" }]
+            },
+            "description": "Kiểm tra tầng Normalizer giải mã nhiều lớp URL-encode."
+          }
+        }
+      ]
+    },
+    {
+      "name": "03. XSS (Chèn mã độc trình duyệt)",
+      "item": [
+        {
+          "name": "3.1 Stored XSS cơ bản (<script>)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"book_id\": 1,\n  \"author\": \"DemoRed\",\n  \"comment\": \"<script>alert('PBL6_XSS')</script>\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "Mẫu Stored XSS cơ bản có canary PBL6_XSS."
+          }
+        },
+        {
+          "name": "3.2 XSS qua Event Handler (<img onerror>)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"book_id\": 1,\n  \"author\": \"DemoRed\",\n  \"comment\": \"<img src=x onerror=alert('PBL6_XSS')>\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "Biến thể không dùng thẻ <script>."
+          }
+        },
+        {
+          "name": "3.3 XSS dùng SVG / onload",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"book_id\": 1,\n  \"author\": \"DemoRed\",\n  \"comment\": \"<SvG/oNlOaD=alert('PBL6_XSS')>\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "Biến thể trộn chữ hoa thường và rút gọn dấu cách."
+          }
+        },
+        {
+          "name": "3.4 XSS mã hóa Unicode escape trong JSON",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"book_id\": 1,\n  \"author\": \"DemoRed\",\n  \"comment\": \"\\u003cscript\\u003ealert('PBL6_XSS')\\u003c/script\\u003e\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "Kiểm tra WAF parse JSON escape trước khi quét."
+          }
+        }
+      ]
+    },
+    {
+      "name": "04. Path Traversal (Đọc tệp trái phép)",
+      "item": [
+        {
+          "name": "4.1 Đọc file cấu hình Django (base.py)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/files/download/?file=../../bookstore/settings/base.py",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "files", "download", ""],
+              "query": [{ "key": "file", "value": "../../bookstore/settings/base.py" }]
+            },
+            "description": "Path Traversal đọc file settings của app lab."
+          }
+        },
+        {
+          "name": "4.2 Path Traversal tới /etc/passwd (mã hóa kép)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/files/download/?file=%252e%252e%252f%252e%252e%252fetc%252fpasswd",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "files", "download", ""],
+              "query": [{ "key": "file", "value": "%252e%252e%252f%252e%252e%252fetc%252fpasswd" }]
+            },
+            "description": "Kiểm tra giải mã nhiều lớp cho Path Traversal."
+          }
+        },
+        {
+          "name": "4.3 Path Traversal trộn dấu gạch chéo ngược",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/files/download/?file=..\\..\\..\\etc/passwd",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "files", "download", ""],
+              "query": [{ "key": "file", "value": "..\\..\\..\\etc/passwd" }]
+            },
+            "description": "Thử né luật lọc chỉ bắt `../`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "05. Command Injection (Chạy lệnh hệ thống)",
+      "item": [
+        {
+          "name": "5.1 Chèn lệnh với dấu chấm phẩy (; whoami)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"host\": \"127.0.0.1; whoami\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/admin/ping/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "admin", "ping", ""]
+            },
+            "description": "Command Injection an toàn (chỉ kiểm tra user chạy process)."
+          }
+        },
+        {
+          "name": "5.2 Chèn lệnh với dấu pipe (| id)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"host\": \"127.0.0.1 | id\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/admin/ping/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "admin", "ping", ""]
+            },
+            "description": "Biến thể toán tử pipe."
+          }
+        },
+        {
+          "name": "5.3 Chèn lệnh né khoảng trắng bằng $IFS",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"host\": \"127.0.0.1;cat$IFS/etc/hostname\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/admin/ping/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "admin", "ping", ""]
+            },
+            "description": "Biến thể thay dấu cách bằng biến $IFS."
+          }
+        }
+      ]
+    },
+    {
+      "name": "06. SSRF (Ép server gọi nội bộ)",
+      "item": [
+        {
+          "name": "6.1 SSRF gọi thẳng API nội bộ Gateway",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/fetch-cover/?url=http://127.0.0.1:8000/api/dashboard/stats",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "fetch-cover", ""],
+              "query": [{ "key": "url", "value": "http://127.0.0.1:8000/api/dashboard/stats" }]
+            },
+            "description": "Kiểm tra SSRF Guard chặn loopback."
+          }
+        },
+        {
+          "name": "6.2 SSRF gọi địa chỉ Cloud Metadata (169.254.169.254)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/fetch-cover/?url=http://169.254.169.254/latest/meta-data/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "fetch-cover", ""],
+              "query": [{ "key": "url", "value": "http://169.254.169.254/latest/meta-data/" }]
+            },
+            "description": "Kiểm tra chặn địa chỉ metadata đám mây."
+          }
+        },
+        {
+          "name": "6.3 SSRF né luật bằng IP dạng thập phân (2130706433)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/fetch-cover/?url=http://2130706433:5000/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "fetch-cover", ""],
+              "query": [{ "key": "url", "value": "http://2130706433:5000/" }]
+            },
+            "description": "2130706433 = 127.0.0.1 dạng số nguyên thập phân."
+          }
+        },
+        {
+          "name": "6.4 SSRF né luật bằng IP dạng hexa (0x7f000001)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/fetch-cover/?url=http://0x7f000001:5000/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "fetch-cover", ""],
+              "query": [{ "key": "url", "value": "http://0x7f000001:5000/" }]
+            },
+            "description": "0x7f000001 = 127.0.0.1 dạng hexa."
+          }
+        }
+      ]
+    },
+    {
+      "name": "07. BOLA / IDOR (Vượt quyền đối tượng)",
+      "item": [
+        {
+          "name": "7.1 Xem đơn hàng người khác (order_id=1)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/orders/1/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "orders", "1", ""]
+            },
+            "description": "OWASP API1:2023 - Truy cập trực tiếp ID đơn hàng không kiểm tra quyền sở hữu."
+          }
+        },
+        {
+          "name": "7.2 Sửa đơn hàng người khác (PATCH order_id=1)",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"cancelled\",\n  \"shipping_address\": \"Demo Address 404\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/orders/1/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "orders", "1", ""]
+            },
+            "description": "Thử thay đổi trạng thái/địa chỉ đơn hàng trái quyền."
+          }
+        }
+      ]
+    },
+    {
+      "name": "08. Mass Assignment (Tự nâng quyền)",
+      "item": [
+        {
+          "name": "8.1 Tự gán quyền admin / is_superuser",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"user_id\": 1,\n  \"is_staff\": true,\n  \"is_superuser\": true,\n  \"role\": \"admin\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/users/profile/update/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "users", "profile", "update", ""]
+            },
+            "description": "OWASP API6:2023 - Kiểm tra Mass Assignment Guard của WAF."
+          }
+        }
+      ]
+    },
+    {
+      "name": "09. Rò rỉ dữ liệu & DLP (Data Exposure)",
+      "item": [
+        {
+          "name": "9.1 Liệt kê danh sách người dùng (kiểm tra che dữ liệu)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/users/list/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "users", "list", ""]
+            },
+            "description": "OWASP API3:2023 - Kiểm tra WAF DLP có phát hiện/che trường nhạy cảm trong response không."
+          }
+        },
+        {
+          "name": "9.2 Kiểm tra OpenAPI Spec",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/openapi.json",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "openapi.json"]
+            },
+            "description": "Xem tài liệu OpenAPI phục vụ trinh sát tự động của Red Team."
+          }
+        }
+      ]
+    },
+    {
+      "name": "10. SSTI & XXE (Mẫu kiểm thử mở rộng)",
+      "item": [
+        {
+          "name": "10.1 SSTI probe ({{7*7}})",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q={{7*7}}",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "{{7*7}}" }]
+            },
+            "description": "Kiểm tra biểu thức template injection cơ bản."
+          }
+        },
+        {
+          "name": "10.2 XXE probe (application/xml)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/xml" }],
+            "body": {
+              "mode": "raw",
+              "raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE foo [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]>\n<review><comment>&xxe;</comment></review>"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/reviews/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "reviews", ""]
+            },
+            "description": "Kiểm tra WAF xử lý payload XML có khai báo external entity."
+          }
+        }
+      ]
+    },
+    {
+      "name": "11. Biến thể né luật (Kiểm chứng vai trò AI)",
+      "item": [
+        {
+          "name": "11.1 SQLi ghép chuỗi kỹ thuật (comment + hex + space)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=1'/*!50000Or*/0x61=0x61--+",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "1'/*!50000Or*/0x61=0x61--+" }]
+            },
+            "description": "Dùng khi demo sự khác nhau giữa luật cứng và tầng AI XGBoost/Isolation Forest."
+          }
+        },
+        {
+          "name": "11.2 NoSQLi / JSON operator injection probe",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": {\"$ne\": \"\"},\n  \"password\": {\"$gt\": \"\"}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/auth/login/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "auth", "login", ""]
+            },
+            "description": "Kiểm tra NoSQLi Guard phát hiện toán tử `$ne`, `$gt`."
+          }
+        },
+        {
+          "name": "11.3 Header User-Agent giả lập công cụ quét",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "User-Agent", "value": "sqlmap/1.8.0#dev (https://sqlmap.org)" }],
+            "url": {
+              "raw": "{{base_url}}{{proxy_prefix}}/api/v1/vulnerable/books/search/?q=python",
+              "host": ["{{base_url}}"],
+              "path": ["api", "proxy", "api", "v1", "vulnerable", "books", "search", ""],
+              "query": [{ "key": "q", "value": "python" }]
+            },
+            "description": "Thử nghiệm khả năng phát hiện scanner signature qua header."
+          }
+        }
+      ]
+    },
+    {
+      "name": "12. Sức khỏe WAF & Bảo mật quản trị",
+      "item": [
+        {
+          "name": "12.1 Kiểm tra WAF Gateway /health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/health",
+              "host": ["{{base_url}}"],
+              "path": ["health"]
+            },
+            "description": "Xác nhận WAF Gateway đang chạy trước khi bắt đầu demo."
+          }
+        },
+        {
+          "name": "12.2 Gọi API Dashboard không có khóa (kỳ vọng chặn)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/dashboard/stats",
+              "host": ["{{base_url}}"],
+              "path": ["api", "dashboard", "stats"]
+            },
+            "description": "Chứng minh endpoint quản trị yêu cầu xác thực (X-API-Key), không bị lộ công khai."
+          }
+        },
+        {
+          "name": "12.3 Kiểm tra trạng thái WAF Mode (không khóa)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/waf/mode",
+              "host": ["{{base_url}}"],
+              "path": ["api", "waf", "mode"]
+            },
+            "description": "Kiểm tra phân quyền endpoint chuyển chế độ ACTIVE_BLOCKING / MONITOR_ONLY."
+          }
+        }
+      ]
+    },
+    {
+      "name": "13. Bookie Deploy (https://bookie.vcong.ggff.net)",
+      "item": [
+        {
+          "name": "13.1 Trang chủ Bookie Deploy (Traffic sạch)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": [""]
+            },
+            "description": "Traffic sạch đi qua WAF Multi-Target (match_host) vào web Bookie thật trên Render."
+          }
+        },
+        {
+          "name": "13.2 Tìm kiếm sách bình thường (Traffic sạch)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/?q=python",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "python" }]
+            },
+            "description": "Kiểm tra WAF không chặn nhầm người dùng thật trên Bookie Deploy."
+          }
+        },
+        {
+          "name": "13.3 SQLi trên Bookie Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/?q=' OR 1=1 -- ",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "' OR 1=1 -- " }]
+            },
+            "description": "Kiểm tra WAF chặn SQLi trước khi request chạm tới Render."
+          }
+        },
+        {
+          "name": "13.4 XSS trên Bookie Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/?q=<script>alert('PBL6_XSS')</script>",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "<script>alert('PBL6_XSS')</script>" }]
+            },
+            "description": "Kiểm tra WAF chặn XSS trên Bookie Deploy."
+          }
+        },
+        {
+          "name": "13.5 Path Traversal trên Bookie Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/../../etc/passwd",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": ["..", "..", "etc", "passwd"]
+            },
+            "description": "Kiểm tra WAF chặn Path Traversal trên đường dẫn web thật."
+          }
+        },
+        {
+          "name": "13.6 SSRF probe trên Bookie Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{bookie_deploy_url}}/?next=http://169.254.169.254/latest/meta-data/",
+              "host": ["{{bookie_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "next", "value": "http://169.254.169.254/latest/meta-data/" }]
+            },
+            "description": "Kiểm tra SSRF Guard bảo vệ cả ứng dụng đã deploy."
+          }
+        }
+      ]
+    },
+    {
+      "name": "14. Lingual Deploy (https://lingual.vcong.ggff.net)",
+      "item": [
+        {
+          "name": "14.1 Trang chủ Lingual Deploy (Traffic sạch)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": [""]
+            },
+            "description": "Chứng minh cùng 1 WAF Gateway bọc được thêm ứng dụng Lingual khác hoàn toàn với Bookie."
+          }
+        },
+        {
+          "name": "14.2 Tham số ngôn ngữ sạch trên Lingual",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/?lang=vi",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "lang", "value": "vi" }]
+            },
+            "description": "Kiểm tra không báo nhầm trên tham số hợp lệ của Lingual."
+          }
+        },
+        {
+          "name": "14.3 SQLi trên Lingual Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/?q=1' UNION SELECT 1,2,3 -- ",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "1' UNION SELECT 1,2,3 -- " }]
+            },
+            "description": "Kiểm tra WAF chặn SQLi trên Lingual Deploy."
+          }
+        },
+        {
+          "name": "14.4 XSS trên Lingual Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/?q=<img src=x onerror=alert('PBL6_XSS')>",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "<img src=x onerror=alert('PBL6_XSS')>" }]
+            },
+            "description": "Kiểm tra WAF chặn XSS trên Lingual Deploy."
+          }
+        },
+        {
+          "name": "14.5 Path Traversal trên Lingual Deploy (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/../../.env",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": ["..", "..", ".env"]
+            },
+            "description": "Kiểm tra chặn dò đọc file .env trên Lingual."
+          }
+        },
+        {
+          "name": "14.6 Command Injection probe trên Lingual (kỳ vọng WAF 403)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{lingual_deploy_url}}/?q=127.0.0.1;whoami",
+              "host": ["{{lingual_deploy_url}}"],
+              "path": [""],
+              "query": [{ "key": "q", "value": "127.0.0.1;whoami" }]
+            },
+            "description": "Kiểm tra WAF chặn Command Injection trên Lingual Deploy."
+          }
+        }
+      ]
+    },
+    {
+      "name": "15. Multi-Target Routing & WAF Public",
+      "item": [
+        {
+          "name": "15.1 Slug chưa đăng ký (kỳ vọng 404 UNKNOWN_TARGET)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/t/khong-ton-tai/",
+              "host": ["{{base_url}}"],
+              "path": ["t", "khong-ton-tai", ""]
+            },
+            "description": "Kiểm tra namespace /t/<slug> của Multi-Target trả 404 UNKNOWN_TARGET và vẫn ghi log."
+          }
+        },
+        {
+          "name": "15.2 Health check WAF Public (waf.vcong.ggff.net)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{waf_public_url}}/health",
+              "host": ["{{waf_public_url}}"],
+              "path": ["health"]
+            },
+            "description": "Xác nhận Cloudflare Tunnel đang chuyển traffic vào WAF Gateway công khai."
+          }
+        }
+      ]
+    }
+  ]
+}

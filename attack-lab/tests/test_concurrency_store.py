@@ -174,3 +174,40 @@ def test_campaign_resume_unknown_run_raises(tmp_path: Path) -> None:
             mode="ai_agent", campaign="sqli", dry_run=True, quiet=True,
             output=tmp_path / "report.json", resume="deadbeefcafe",
         )
+
+
+def test_dispatcher_does_not_retry_post_and_dedups_lowercase_auth_on_401() -> None:
+    from agent.tools import AuthSession
+
+    post_calls = {"n": 0}
+
+    def post_handler(request: httpx.Request) -> httpx.Response:
+        post_calls["n"] += 1
+        return httpx.Response(500, json={"error": "server error"})
+
+    d_post = HttpDispatcher(base_url=BASE, client=_client(post_handler), max_retries=2, retry_backoff_s=0.01)
+    res_post = d_post.dispatch("POST", "/api/v1/orders/", json_data={"item": 1})
+    assert res_post.status_code == 500
+    assert post_calls["n"] == 1
+
+    seen_auth_headers: list[list[tuple[str, str]]] = []
+    login_count = {"n": 0}
+
+    def auth_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/login":
+            login_count["n"] += 1
+            return httpx.Response(200, json={"access": "fresh-tok-123"})
+        auth_pairs = [(k, v) for k, v in request.headers.raw if k.lower() == b"authorization"]
+        seen_auth_headers.append([(k.decode(), v.decode()) for k, v in auth_pairs])
+        if len(seen_auth_headers) == 1:
+            return httpx.Response(401, json={"detail": "expired"})
+        return httpx.Response(200, json={"ok": True})
+
+    sess = AuthSession(base_url=BASE, login_path="/api/login", proxy_prefix="", username="u", password="p")
+    sess.token = "stale"
+    d_auth = HttpDispatcher(base_url=BASE, client=_client(auth_handler), auth=sess, proxy_prefix="")
+    res_auth = d_auth.dispatch("GET", "/api/v1/profile", headers={"authorization": "Bearer stale"})
+    assert res_auth.status_code == 200
+    assert login_count["n"] == 1
+    assert len(seen_auth_headers[-1]) == 1
+    assert seen_auth_headers[-1][0][1] == "Bearer fresh-tok-123"

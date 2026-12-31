@@ -51,7 +51,6 @@ class DecisionEngine:
     DEFAULT_RATE_LIMIT_THRESHOLD: float = 80.0
     DEFAULT_CRITICAL_RULE_THRESHOLD: float = 85.0
     DEFAULT_CRITICAL_ML_THRESHOLD: float = 93.0
-    DEFAULT_CRITICAL_RF_THRESHOLD: float = 90.0  # Backward-compatible alias
     DEFAULT_DUAL_AI_ML_THRESHOLD: float = 75.0
     DEFAULT_DUAL_AI_ANOMALY_THRESHOLD: float = 70.0
 
@@ -113,7 +112,6 @@ class DecisionEngine:
         )
         is_dual_ai_consensus = (
             self.enable_dual_ai_consensus
-            and rule_score == 0.0
             and ml_score is not None
             and ml_score >= self.dual_ai_ml_threshold
             and anom_score >= self.dual_ai_anomaly_threshold
@@ -183,7 +181,7 @@ class DecisionEngine:
                 effective_score = max(score, (ml_score or 0.0) * 0.6 + anom_score * 0.4)
                 reason = (
                     f"Dual-AI Consensus confirmed (ML: {ml_score:.1f} >= {self.dual_ai_ml_threshold:.1f}, "
-                    f"Anomaly: {anom_score:.1f} >= {self.dual_ai_anomaly_threshold:.1f}, Rule: 0.0) "
+                    f"Anomaly: {anom_score:.1f} >= {self.dual_ai_anomaly_threshold:.1f}, Rule: {rule_score:.1f}) "
                     "- immediate block override preventing score dilution."
                 )
             else:

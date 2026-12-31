@@ -55,14 +55,20 @@ class TrafficService:
         response_size: int | None,
         user_agent: str | None = None,
         timestamp: datetime.datetime | None = None,
+        target_slug: str | None = "default",
         commit: bool = True,
+        body_hash: str | None = None,
     ) -> RequestLog:
         """Create and persist a traffic record into SQLite."""
         if timestamp is None:
             timestamp = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
         safe_headers_json = sanitize_headers(headers)
-        body_hash = hashlib.sha256(body_bytes).hexdigest() if body_bytes else None
+        resolved_body_hash = (
+            body_hash
+            if body_hash is not None
+            else (hashlib.sha256(body_bytes).hexdigest() if body_bytes else None)
+        )
 
         log_entry = RequestLog(
             request_id=request_id,
@@ -74,10 +80,11 @@ class TrafficService:
             path=path,
             headers=safe_headers_json,
             query_params=query_params,
-            body_hash=body_hash,
+            body_hash=resolved_body_hash,
             response_status=response_status,
             response_time_ms=response_time_ms,
             response_size=response_size,
+            target_slug=target_slug or "default",
         )
 
         try:

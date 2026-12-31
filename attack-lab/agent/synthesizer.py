@@ -680,7 +680,7 @@ class OpenAPIPayloadSynthesizer:
                                 param_name=primary_param,
                                 request_type=req_type,
                                 baseline_payload=variant,
-                                extra_fields=dict(extra),
+                                extra_fields={**(ep.get("hidden_fields") or {}), **extra},
                                 bypass_keywords=keywords,
                                 upload_content=upload_content,
                                 upload_content_type=upload_ctype,

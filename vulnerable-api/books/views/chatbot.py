@@ -1,3 +1,5 @@
+import socket
+
 from .helpers import *
 from .helpers import _rate_limit_response
 
@@ -51,9 +53,20 @@ def _set_last_books(request, books: list[dict[str, Any]]) -> None:
     request.session.modified = True
 
 
+def _resolve_ollama_base_url(configured: str) -> str:
+    """Resolve Compose 'auto' sentinel: prefer in-network 'ollama' service when --profile chatbot is active."""
+    if configured.strip().lower() != "auto":
+        return configured
+    try:
+        socket.getaddrinfo("ollama", 11434)
+        return "http://ollama:11434"
+    except OSError:
+        return "http://host.docker.internal:11434"
+
+
 def _build_chatbot(request) -> BookieChatbot:
     config = OllamaConfig(
-        base_url=settings.OLLAMA_BASE_URL,
+        base_url=_resolve_ollama_base_url(settings.OLLAMA_BASE_URL),
         model=settings.OLLAMA_MODEL,
         timeout=settings.OLLAMA_TIMEOUT,
         max_tokens=settings.OLLAMA_MAX_TOKENS,
@@ -95,21 +108,84 @@ def _stream_chat_payload(payload_or_generator, is_real_stream=False, chunk_size:
         yield json.dumps({"type": "final", "payload": payload}, ensure_ascii=False).encode("utf-8") + b"\n"
 
 
+def _chunk_opens_action_object(full_text: str) -> bool:
+    """True when the first ``{...}`` object in ``full_text`` parses as JSON
+    with an ``"action"`` key — the same parse the action handling below
+    uses. A bare ``{`` in ordinary prose (or in a non-action JSON object)
+    must NOT stop the stream (ponytail #20)."""
+    match = re.search(r"\{[\s\S]*?\}", full_text, re.DOTALL)
+    if not match:
+        return False
+    try:
+        parsed = json.loads(match.group(0))
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return isinstance(parsed, dict) and "action" in parsed
+
+
+def _find_closing_brace(text: str) -> int:
+    """Return index of the matching '}' for leading '{', or -1 if incomplete."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
 def _stream_chat_payload_with_history(request, stream_gen, user_message, found_books) -> Iterable[bytes]:
     yield json.dumps({"type": "start"}, ensure_ascii=False).encode("utf-8") + b"\n"
     full_text = ""
+    pending_brace = ""
     stream_to_user = True
     try:
         for chunk in stream_gen:
             full_text += chunk
-            if stream_to_user:
-                if "{" in chunk:
-                    parts = chunk.split("{", 1)
-                    if parts[0]:
-                        yield json.dumps({"type": "delta", "content": parts[0]}, ensure_ascii=False).encode("utf-8") + b"\n"
-                    stream_to_user = False
+            if not stream_to_user:
+                continue
+            buf = pending_brace + chunk
+            pending_brace = ""
+            while buf and stream_to_user:
+                if not buf.startswith("{"):
+                    idx = buf.find("{")
+                    if idx == -1:
+                        yield json.dumps({"type": "delta", "content": buf}, ensure_ascii=False).encode("utf-8") + b"\n"
+                        buf = ""
+                    else:
+                        if idx > 0:
+                            yield json.dumps({"type": "delta", "content": buf[:idx]}, ensure_ascii=False).encode("utf-8") + b"\n"
+                        buf = buf[idx:]
+                    continue
+                end_idx = _find_closing_brace(buf)
+                if end_idx == -1:
+                    pending_brace = buf
+                    buf = ""
                 else:
-                    yield json.dumps({"type": "delta", "content": chunk}, ensure_ascii=False).encode("utf-8") + b"\n"
+                    candidate = buf[: end_idx + 1]
+                    if _chunk_opens_action_object(candidate):
+                        stream_to_user = False
+                        buf = ""
+                    else:
+                        yield json.dumps({"type": "delta", "content": candidate}, ensure_ascii=False).encode("utf-8") + b"\n"
+                        buf = buf[end_idx + 1 :]
+        if stream_to_user and pending_brace:
+            yield json.dumps({"type": "delta", "content": pending_brace}, ensure_ascii=False).encode("utf-8") + b"\n"
     except OllamaError:
         fallback_text = "Xin lỗi, Bookie đang hơi chậm. Bạn thử lại sau vài giây nhé!"
         full_text = full_text or fallback_text
@@ -179,6 +255,18 @@ def api_chatbot(request) -> JsonResponse:
         
         if not user_message:
             return JsonResponse({"error": "No message provided"}, status=400)
+
+        from ..chatbot import _is_prompt_injection
+
+        if _is_prompt_injection(user_message):
+            refusal = {
+                "text": "Bookie xin lỗi, yêu cầu này vi phạm chính sách an toàn thông tin của hệ thống.",
+                "type": "text",
+            }
+            return StreamingHttpResponse(
+                _stream_chat_payload(refusal),
+                content_type="application/x-ndjson",
+            )
             
         history = _get_chat_history(request)
         last_books = _get_last_books(request)
@@ -207,48 +295,6 @@ def api_chatbot(request) -> JsonResponse:
         return JsonResponse({"error": str(e)}, status=400)
 
 
-def api_chatbot_sync_unused(request) -> JsonResponse:
-    """Legacy synchronous fallback kept out of URL routing."""
-    if request.method != "POST":
-        return JsonResponse({"error": "Only POST allowed"}, status=405)
-    
-    try:
-        data = json.loads(request.body)
-        user_message = data.get("message", "").strip()
-        if not user_message:
-            return JsonResponse({"error": "No message provided"}, status=400)
-            
-        history = _get_chat_history(request)
-        import books.views
-        bot = books.views._build_chatbot(request)
-        
-        # 1. Xử lý phản hồi
-        response = bot.get_response(user_message, history, None)
-        
-        # 2. Cập nhật lịch sử (User)
-        updated = _append_chat_history(
-            request,
-            history,
-            "user",
-            user_message,
-            settings.OLLAMA_CONTEXT_TURNS,
-        )
-        # 3. Cập nhật lịch sử (Assistant)
-        _append_chat_history(
-            request,
-            updated,
-            "assistant",
-            response.get("text", ""),
-            settings.OLLAMA_CONTEXT_TURNS,
-        )
-        if response.get("type") == "books":
-            _set_last_books(request, response.get("books", []))
-            
-        return JsonResponse(response)
-    except Exception as e:
-        return JsonResponse({"error": str(e)}, status=400)
-
-
 def api_chatbot_stream(request) -> HttpResponse:
     """True Streaming API for Bookie Chatbot (NDJSON)."""
     if request.method != "POST":
@@ -262,6 +308,18 @@ def api_chatbot_stream(request) -> HttpResponse:
         user_message = data.get("message", "").strip()
         if not user_message:
             return JsonResponse({"error": "No message provided"}, status=400)
+
+        from ..chatbot import _is_prompt_injection
+
+        if _is_prompt_injection(user_message):
+            refusal = {
+                "text": "Bookie xin lỗi, yêu cầu này vi phạm chính sách an toàn thông tin của hệ thống.",
+                "type": "text",
+            }
+            return StreamingHttpResponse(
+                _stream_chat_payload(refusal),
+                content_type="application/x-ndjson",
+            )
 
         history = _get_chat_history(request)
         import books.views
@@ -302,6 +360,11 @@ def api_chatbot_stream(request) -> HttpResponse:
             prompt = bot.build_prompt(user_message, history, found_books)
         stream_gen = bot._client.stream_generate(prompt)
 
+        # Save the guest session BEFORE returning the streaming response,
+        # mirroring the catalog branch above: otherwise a brand-new guest
+        # never receives a session cookie and the history written by the
+        # generator is orphaned (ponytail #20).
+        request.session.save()
         return StreamingHttpResponse(
             _stream_chat_payload_with_history(request, stream_gen, user_message, found_books),
             content_type="application/x-ndjson",

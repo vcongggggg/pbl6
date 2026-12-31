@@ -274,3 +274,36 @@ def test_violation_history_cleanup_after_window():
     removed = limiter.cleanup_expired_records(max_idle_seconds=300.0, now=now)
     assert removed >= 1
     assert ip not in limiter._violation_history
+
+
+def test_static_scope_extension_and_framework_prefixes():
+    """Framework static prefixes and asset extensions use static quota without starving global API."""
+    limiter = SlidingWindowRateLimiter(window_seconds=60.0, default_limit=60)
+    ip = "198.51.100.42"
+    base_time = 20000.0
+
+    for static_path in (
+        "/_next/static/media/font.woff2",
+        "/_next/static/chunks/app/login/page-123.js",
+        "/assets/index.js",
+        "/_nuxt/entry.css",
+        "/wp-content/theme/app.css",
+        "/t/lingual/chunk.js?v=1",
+    ):
+        assert limiter.resolve_scope(static_path) == "static"
+
+    assert limiter.resolve_scope("/api/v1/export.js") == "global"
+    assert limiter.resolve_scope("/auth/login.js") == "auth"
+    assert limiter.resolve_scope("/admin/app.js") == "admin"
+    assert limiter.resolve_scope("/static/files/report.pdf") == "files"
+
+    for i in range(65):
+        res = limiter.check_rate_limit(ip, f"/_next/static/chunks/c{i}.js", now=base_time + i * 0.01)
+        assert res.scope == "static"
+        assert res.limit == 180
+        assert res.is_limited is False
+
+    api_res = limiter.check_rate_limit(ip, "/api/vocabulary/groups", now=base_time + 1.0)
+    assert api_res.scope == "global"
+    assert api_res.limit == 60
+    assert api_res.is_limited is False

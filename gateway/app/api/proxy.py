@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import logging
 import queue
@@ -46,7 +47,12 @@ from app.security.risk_engine import RiskEngine
 from app.security.schema_validator import SchemaValidator, SchemaViolation
 from app.security.scoring import RuleScorer
 from app.services.proxy import ProxyService
-from app.services.security import SecurityEventService
+from app.services.security import SecurityEventService, sanitize_request_body_snippet
+from app.services.targets import (
+    get_cached_target_snapshot,
+    load_target_snapshot_sync,
+    resolve_target_from_snapshot,
+)
 from app.services.traffic import TrafficService
 
 logger = logging.getLogger("waf.gateway.api.proxy")
@@ -68,11 +74,14 @@ _response_dlp = ResponseDLPGuard()
 _WAF_MODE_CACHE: dict[int, tuple[str | None, float]] = {}
 _WAF_MODE_CACHE_TTL: float = 5.0
 _WAF_MODE_LOCK = threading.Lock()
+_WAF_MODE_GEN: int = 0
 
 
 def invalidate_waf_mode_cache() -> None:
     """Clears cached runtime WAF mode across all DB engine bindings."""
+    global _WAF_MODE_GEN
     with _WAF_MODE_LOCK:
+        _WAF_MODE_GEN += 1
         _WAF_MODE_CACHE.clear()
 
 
@@ -85,6 +94,24 @@ def _auto_invalidate_waf_mode_cache(_mapper: Any, _connection: Any, target: Any)
         invalidate_waf_mode_cache()
 
 
+def _get_cached_waf_mode(bind: Any, settings: Settings) -> str | None:
+    """Returns the cached WAF mode without I/O, or None on a cache miss/expiry.
+
+    The cache-hit path is a dict lookup under _WAF_MODE_LOCK with no I/O, so
+    it is safe to run inline on the asyncio event loop; only a miss needs the
+    thread offload in _resolve_active_waf_mode (which opens SQLite).
+    """
+    cache_key = id(bind)
+    now = time.monotonic()
+    with _WAF_MODE_LOCK:
+        cached = _WAF_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            cached_val, cached_at = cached
+            if (now - cached_at) < _WAF_MODE_CACHE_TTL:
+                return cached_val if cached_val is not None else settings.waf_mode
+    return None
+
+
 def _resolve_active_waf_mode(bind: Any, settings: Settings) -> str:
     """Returns active runtime WAF mode from RAM TTL cache, opening SQLite ONLY on cache miss."""
     cache_key = id(bind)
@@ -95,18 +122,28 @@ def _resolve_active_waf_mode(bind: Any, settings: Settings) -> str:
             cached_val, cached_at = cached
             if (now - cached_at) < _WAF_MODE_CACHE_TTL:
                 return cached_val if cached_val is not None else settings.waf_mode
+        gen = _WAF_MODE_GEN
 
-        db_mode: str | None = None
-        try:
-            with SessionLocal() as db:
-                cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
-                if cfg and cfg.value:
-                    db_mode = cfg.value
-        except Exception:
-            pass
+    db_mode: str | None = None
+    session_factory = (
+        SessionLocal
+        if (bind is None or bind is engine)
+        else _SESSION_FACTORY_CACHE.setdefault(
+            cache_key, sessionmaker(autocommit=False, autoflush=False, bind=bind)
+        )
+    )
+    try:
+        with session_factory() as db:
+            cfg = db.query(WafConfigModel).filter(WafConfigModel.key == "waf_mode").first()
+            if cfg and cfg.value:
+                db_mode = cfg.value
+    except Exception:
+        pass
 
-        _WAF_MODE_CACHE[cache_key] = (db_mode, time.monotonic())
-        return db_mode if db_mode is not None else settings.waf_mode
+    with _WAF_MODE_LOCK:
+        if _WAF_MODE_GEN == gen:
+            _WAF_MODE_CACHE[cache_key] = (db_mode, time.monotonic())
+    return db_mode if db_mode is not None else settings.waf_mode
 
 
 def _run_security_inspection(
@@ -122,6 +159,7 @@ def _run_security_inspection(
     anomaly_detector: AnomalyDetector,
     settings: Settings,
     request_id: str,
+    schema_enabled: bool,
 ) -> tuple[
     ApiProtocol,
     ExtractedApiPayload,
@@ -136,25 +174,36 @@ def _run_security_inspection(
     float | None,
 ]:
     """Executes CPU-bound synchronous WAF inspection off the asyncio event loop (PERF-PBL6-001)."""
+    rule_failed = False
+
     # 1. Multi-Protocol Web API Sniffer & Protocol-Specific Decapsulation (LOGIC-PBL6-002)
-    api_protocol = ApiProtocolDetector.classify_protocol(
-        path=path_norm,
-        headers=req_headers,
-        body_bytes=body_bytes,
-        query_params=query_str,
-    )
-    extracted_api = UniversalPayloadExtractor.extract(
-        protocol=api_protocol,
-        path=path_norm,
-        query_params=query_str,
-        headers=req_headers,
-        body_bytes=body_bytes,
-    )
+    try:
+        api_protocol = ApiProtocolDetector.classify_protocol(
+            path=path_norm,
+            headers=req_headers,
+            body_bytes=body_bytes,
+            query_params=query_str,
+        )
+        extracted_api = UniversalPayloadExtractor.extract(
+            protocol=api_protocol,
+            path=path_norm,
+            query_params=query_str,
+            headers=req_headers,
+            body_bytes=body_bytes,
+        )
+    except Exception as proto_err:
+        rule_failed = True
+        logger.error(f"Protocol inspection failed for request [{request_id}]: {proto_err}")
+        api_protocol = ApiProtocol.REST
+        extracted_api = ExtractedApiPayload(
+            protocol=ApiProtocol.REST,
+            canonical_payload=path_norm,
+            raw_payload=path_norm,
+        )
     payload_content = extracted_api.canonical_payload or path_norm
 
     # 2. Deterministic Signature Rule Engine (including decapsulated payload)
     detection_result = DetectionResult()
-    rule_failed = False
     try:
         detection_result = rule_engine.inspect_request(
             path=path_norm,
@@ -173,16 +222,21 @@ def _run_security_inspection(
 
     # 3. Positive Security Model: OpenAPI Schema Validation (Master Plan B1 & LOGIC-PBL6-003)
     schema_violations: list[SchemaViolation] = []
-    if settings.schema_validation_enabled:
+    if schema_enabled:
         content_type = req_headers.get("content-type")
-        schema_violations = schema_validator.validate_request(
-            method=method,
-            path=path_norm,
-            query_params=query_str,
-            body_bytes=body_bytes,
-            content_type=content_type,
-            policy=getattr(settings, "schema_enforcement_policy", "route_tiered"),
-        )
+        try:
+            schema_violations = schema_validator.validate_request(
+                method=method,
+                path=path_norm,
+                query_params=query_str,
+                body_bytes=body_bytes,
+                content_type=content_type,
+                policy=getattr(settings, "schema_enforcement_policy", "route_tiered"),
+            )
+        except Exception as schema_err:
+            rule_failed = True
+            logger.error(f"Schema validation failed for request [{request_id}]: {schema_err}")
+            schema_violations = []
         has_penalty_violations = any(v.is_penalty for v in schema_violations)
         if (
             has_penalty_violations
@@ -221,8 +275,10 @@ def _run_security_inspection(
         ml_body = None
 
     feature_vector_27: list[float] | None = None
+    ml_result = None
     if settings.ml_enabled:
-        used_predict_http = False
+        ml_is_available = False
+        ml_score = None
         if callable(getattr(ml_detector, "predict_http", None)):
             try:
                 ml_out = ml_detector.predict_http(
@@ -232,25 +288,27 @@ def _run_security_inspection(
                 )
                 if isinstance(ml_out, tuple) and len(ml_out) == 2:
                     ml_result, feature_vector_27 = ml_out
-                    used_predict_http = True
-            except (TypeError, ValueError):
-                used_predict_http = False
-
-        if not used_predict_http:
+                else:
+                    ml_result = ml_out
+            except Exception as ml_err:
+                logger.error(f"ML inference failed for request [{request_id}]: {ml_err}")
+                ml_result = None
+        else:
             try:
                 feature_vector_27 = extract_27_from_http(
                     path=path_norm,
                     query_params=query_str,
                     body=ml_body,
                 ).tolist()
-            except Exception:
-                feature_vector_27 = None
-            ml_result = ml_detector.predict(payload_content, feature_vector=feature_vector_27)
+                ml_result = ml_detector.predict(payload_content, feature_vector=feature_vector_27)
+            except Exception as ml_err:
+                logger.error(f"ML inference failed for request [{request_id}]: {ml_err}")
+                ml_result = None
 
-        ml_is_available = bool(ml_result.model_loaded and ml_detector.ml_available)
-        ml_score = ml_result.risk_score if ml_is_available else None
+        if ml_result is not None:
+            ml_is_available = bool(ml_result.model_loaded and ml_detector.ml_available)
+            ml_score = ml_result.risk_score if ml_is_available else None
     else:
-        ml_result = None
         ml_is_available = True
         ml_score = None
         if settings.anomaly_enabled:
@@ -263,12 +321,16 @@ def _run_security_inspection(
             except Exception:
                 feature_vector_27 = None
 
+    anomaly_result = None
+    anomaly_score = None
     if settings.anomaly_enabled:
-        anomaly_result = anomaly_detector.predict(payload_content, feature_vector=feature_vector_27)
-        anomaly_score = anomaly_result.anomaly_score if anomaly_result.model_loaded else None
-    else:
-        anomaly_result = None
-        anomaly_score = None
+        try:
+            anomaly_result = anomaly_detector.predict(payload_content, feature_vector=feature_vector_27)
+            anomaly_score = anomaly_result.anomaly_score if anomaly_result.model_loaded else None
+        except Exception as anom_err:
+            logger.error(f"Anomaly detection failed for request [{request_id}]: {anom_err}")
+            anomaly_result = None
+            anomaly_score = None
 
     return (
         api_protocol,
@@ -437,6 +499,13 @@ def _persist_background_logs(
         det_payload: Any = [detection_kwargs, dlp_kwargs]
     else:
         det_payload = detection_kwargs or dlp_kwargs
+    if traffic_kwargs is not None and traffic_kwargs.get("body_bytes"):
+        raw_body = traffic_kwargs["body_bytes"]
+        traffic_kwargs = {
+            **traffic_kwargs,
+            "body_hash": traffic_kwargs.get("body_hash") or hashlib.sha256(raw_body).hexdigest(),
+            "body_bytes": b"",
+        }
     with _QUEUE_LOCK:
         _BIND_CACHE[bind_key] = bind
         # Keep 5-tuple item shape in _PENDING_WRITES so direct queue test callers remain compatible.
@@ -484,6 +553,19 @@ def flush_background_logs(timeout: float = 5.0) -> bool:
         time.sleep(0.01)
 
 
+def _schedule_background_logs(
+    background_tasks: BackgroundTasks,
+    settings: Settings,
+    bind: Any,
+    **kwargs: Any,
+) -> None:
+    """Persist logs inline outside tests (S-13), or via BackgroundTasks in tests."""
+    if getattr(settings, "app_env", "") != "test":
+        _persist_background_logs(bind, **kwargs)
+    else:
+        background_tasks.add_task(_persist_background_logs, bind, **kwargs)
+
+
 def get_schema_validator() -> SchemaValidator:
     """Dependency injecting the OpenAPI schema validator instance."""
     return _schema_validator
@@ -492,6 +574,72 @@ def get_schema_validator() -> SchemaValidator:
 def get_bola_detector() -> BOLADetector:
     """Dependency injecting the stateful BOLA/IDOR detector instance."""
     return _bola_detector
+
+
+def _ip_matches_trusted(ip_str: str, trusted_entries: list[str]) -> bool:
+    """Return True if ip_str matches any exact entry or CIDR range in trusted_entries."""
+    cleaned_ip = (ip_str or "").strip()
+    if not cleaned_ip or not trusted_entries:
+        return False
+    ip_obj = None
+    try:
+        parsed = ipaddress.ip_address(cleaned_ip)
+        ip_obj = getattr(parsed, "ipv4_mapped", None) or parsed
+    except ValueError:
+        ip_obj = None
+
+    for raw_entry in trusted_entries:
+        entry = (raw_entry or "").strip()
+        if not entry:
+            continue
+        if cleaned_ip.lower() == entry.lower():
+            return True
+        if ip_obj is None:
+            continue
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+            if ip_obj.version == net.version and ip_obj in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def resolve_client_ip(request: Request, trusted_proxy_ips: list[str]) -> str:
+    """Resolve real client IP from CF-Connecting-IP/X-Forwarded-For only when peer is a trusted proxy."""
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    if not trusted_proxy_ips or not _ip_matches_trusted(peer_ip, trusted_proxy_ips):
+        return peer_ip
+
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        try:
+            return str(ipaddress.ip_address(cf_ip))
+        except ValueError:
+            pass
+
+    xff = (
+        ",".join(request.headers.getlist("x-forwarded-for"))
+        if hasattr(request.headers, "getlist")
+        else (request.headers.get("x-forwarded-for") or "")
+    )
+    if xff:
+        valid_ips: list[str] = []
+        for part in xff.split(","):
+            cand = part.strip()
+            if not cand:
+                continue
+            try:
+                valid_ips.append(str(ipaddress.ip_address(cand)))
+            except ValueError:
+                continue
+        if valid_ips:
+            for cand in reversed(valid_ips):
+                if not _ip_matches_trusted(cand, trusted_proxy_ips):
+                    return cand
+            return valid_ips[0]
+
+    return peer_ip
 
 
 def get_proxy_service(
@@ -547,6 +695,41 @@ def get_anomaly_detector_dep() -> AnomalyDetector:
 
 
 @router.api_route(
+    "/t/{target_slug}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    summary="Multi-Target Reverse Proxy Root Endpoint",
+)
+@router.api_route(
+    "/t/{target_slug}/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    summary="Multi-Target Reverse Proxy Endpoint",
+)
+@router.api_route(
+    "/api/proxy/t/{target_slug}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+@router.api_route(
+    "/api/proxy/t/{target_slug}/{path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
+async def targeted_proxy_endpoint(
+    target_slug: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    path: str = "",
+) -> Response:
+    """Routes incoming traffic to a specific registered upstream target by slug with full WAF inspection."""
+    return await proxy_endpoint(
+        path=path,
+        request=request,
+        background_tasks=background_tasks,
+        target_slug=target_slug,
+    )
+
+
+@router.api_route(
     "/api/proxy/{path:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
     summary="Reverse Proxy Endpoint with Security Inspection",
@@ -561,6 +744,7 @@ async def proxy_endpoint(
     path: str,
     request: Request,
     background_tasks: BackgroundTasks,
+    target_slug: str | None = None,
 ) -> Response:
     """Handles async offloaded security inspection, reverse proxying, and non-blocking DB logging."""
     req_start = time.perf_counter()
@@ -580,10 +764,69 @@ async def proxy_endpoint(
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    client_ip = request.client.host if request.client else "127.0.0.1"
+    client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
     user_agent = request.headers.get("user-agent")
     req_headers_dict = dict(request.headers)
     db_bind = engine
+
+    # 1b. Resolve protected upstream target (path slug -> Host header -> active DB default -> .env fallback)
+    target_snapshot = get_cached_target_snapshot(db_bind)
+    if target_snapshot is None:
+        target_snapshot = await anyio.to_thread.run_sync(load_target_snapshot_sync, db_bind)
+    resolved_target, target_err_code, target_err_msg = resolve_target_from_snapshot(
+        target_snapshot,
+        settings,
+        explicit_slug=target_slug,
+        host_header=request.headers.get("host"),
+    )
+    if resolved_target is None:
+        err_status = target_err_code or 404
+        err_code = "TARGET_DISABLED" if err_status == 503 else "UNKNOWN_TARGET"
+        err_body = json.dumps({
+            "error": err_code,
+            "detail": target_err_msg,
+            "request_id": request_id,
+        }).encode("utf-8")
+        err_path_norm = f"/{path}" if not path.startswith("/") else path
+        logged_path = (
+            f"/t/{target_slug.strip().lower()}{err_path_norm}"
+            if target_slug
+            else err_path_norm
+        )
+        logged_slug = target_slug.strip().lower() if target_slug else "default"
+        _schedule_background_logs(
+            background_tasks,
+            settings,
+            db_bind,
+            traffic_kwargs={
+                "request_id": request_id,
+                "client_ip": client_ip,
+                "user_agent": user_agent,
+                "method": request.method,
+                "url": str(request.url),
+                "path": logged_path,
+                "headers": req_headers_dict,
+                "query_params": str(request.url.query) if request.url.query else None,
+                "body_bytes": b"",
+                "response_status": err_status,
+                "response_time_ms": round((time.perf_counter() - req_start) * 1000.0, 3),
+                "response_size": len(err_body),
+                "target_slug": logged_slug,
+            },
+        )
+        return Response(
+            content=err_body,
+            status_code=err_status,
+            media_type="application/json",
+            headers={"X-Request-ID": request_id},
+        )
+    effective_target_slug = resolved_target.slug
+    effective_target_url = resolved_target.base_url
+    effective_schema_enabled = (
+        settings.schema_validation_enabled
+        if resolved_target.schema_validation_enabled is None
+        else (settings.schema_validation_enabled and resolved_target.schema_validation_enabled)
+    )
 
     # SEC-PBL6-002: Check Content-Length and stream body with cumulative byte counter
     content_length_header = request.headers.get("content-length")
@@ -647,8 +890,13 @@ async def proxy_endpoint(
     query_str = str(request.url.query) if request.url.query else None
     path_norm = f"/{path}" if not path.startswith("/") else path
 
-    # 2. Check active runtime WAF Mode via RAM TTL cache off event loop (PERF-PBL6-001)
-    active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
+    # 2. Resolve active runtime WAF Mode from the RAM TTL cache inline; only
+    # a cache miss pays a thread hop (which opens SQLite). See _get_cached_waf_mode.
+    active_waf_mode = _get_cached_waf_mode(db_bind, settings)
+    if active_waf_mode is None:
+        active_waf_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
+    if resolved_target.waf_mode_override and active_waf_mode != "OFF":
+        active_waf_mode = resolved_target.waf_mode_override
 
     # A-39: WAF_MODE=OFF bypasses AI/Rule/Schema/BOLA/DLP/RateLimit inspection & SecurityEvent logging.
     if active_waf_mode == "OFF":
@@ -657,28 +905,35 @@ async def proxy_endpoint(
             path=path,
             request_id=request_id,
             body_bytes=body_bytes,
+            target_base_url=effective_target_url,
+            skip_ssrf_recheck=resolved_target.is_env_default,
+            resolved_client_ip=client_ip,
         )
         latency_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
         if getattr(settings, "expose_debug_headers", False):
             response.headers["X-WAF-Mode"] = "OFF"
             response.headers["X-WAF-Decision"] = "ALLOW"
-        background_tasks.add_task(
-            _persist_background_logs,
+            response.headers["X-WAF-Target"] = effective_target_slug
+        _off_traffic_kwargs = {
+            "request_id": request_id,
+            "client_ip": client_ip,
+            "user_agent": user_agent,
+            "method": request.method,
+            "url": str(request.url),
+            "path": path_norm,
+            "headers": req_headers_dict,
+            "query_params": query_str,
+            "body_bytes": body_bytes,
+            "response_status": response.status_code,
+            "response_time_ms": latency_ms,
+            "response_size": response_size,
+            "target_slug": effective_target_slug,
+        }
+        _schedule_background_logs(
+            background_tasks,
+            settings,
             db_bind,
-            traffic_kwargs={
-                "request_id": request_id,
-                "client_ip": client_ip,
-                "user_agent": user_agent,
-                "method": request.method,
-                "url": str(request.url),
-                "path": path_norm,
-                "headers": req_headers_dict,
-                "query_params": query_str,
-                "body_bytes": body_bytes,
-                "response_status": response.status_code,
-                "response_time_ms": latency_ms,
-                "response_size": response_size,
-            },
+            traffic_kwargs=_off_traffic_kwargs,
         )
         return response
 
@@ -704,6 +959,7 @@ async def proxy_endpoint(
             path=path_norm,
             session_id=session_id,
             user_agent=user_agent,
+            target_slug=effective_target_slug,
         )
 
         if rate_limit_result.is_limited:
@@ -716,6 +972,7 @@ async def proxy_endpoint(
                     "limit": rate_limit_result.limit,
                     "retry_after": rate_limit_result.retry_after,
                     "action": "MONITOR",
+                    "target_slug": effective_target_slug,
                 }
             else:
                 is_html = _is_browser_html_request(request)
@@ -760,8 +1017,9 @@ async def proxy_endpoint(
                     rate_limit_body = json.dumps(rl_payload).encode("utf-8")
 
                 elapsed_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
-                background_tasks.add_task(
-                    _persist_background_logs,
+                _schedule_background_logs(
+                    background_tasks,
+                    settings,
                     db_bind,
                     rate_limit_kwargs={
                         "request_id": request_id,
@@ -771,6 +1029,7 @@ async def proxy_endpoint(
                         "limit": rate_limit_result.limit,
                         "retry_after": rate_limit_result.retry_after,
                         "action": "RATE_LIMIT",
+                        "target_slug": effective_target_slug,
                     },
                     traffic_kwargs={
                         "request_id": request_id,
@@ -785,6 +1044,7 @@ async def proxy_endpoint(
                         "response_status": 429,
                         "response_time_ms": elapsed_ms,
                         "response_size": len(rate_limit_body),
+                        "target_slug": effective_target_slug,
                     },
                 )
 
@@ -792,7 +1052,7 @@ async def proxy_endpoint(
                     "Retry-After": str(rate_limit_result.retry_after),
                     "X-RateLimit-Limit": str(rate_limit_result.limit),
                     "X-RateLimit-Remaining": "0",
-                    "X-RateLimit-Reset": str(rate_limit_result.retry_after),
+                    "X-RateLimit-Reset": str(int(time.time()) + int(rate_limit_result.retry_after)),
                     "X-Request-ID": request_id,
                 }
                 if getattr(settings, "expose_debug_headers", False):
@@ -836,6 +1096,7 @@ async def proxy_endpoint(
         anomaly_detector,
         settings,
         request_id,
+        effective_schema_enabled,
     )
 
     has_penalty_violations = any(v.is_penalty for v in schema_violations)
@@ -855,8 +1116,23 @@ async def proxy_endpoint(
             }).encode("utf-8")
 
             elapsed_ms = round((time.perf_counter() - req_start) * 1000.0, 3)
-            background_tasks.add_task(
-                _persist_background_logs,
+            schema_body_meta = (
+                sanitize_request_body_snippet(body_bytes, content_type=request.headers.get("content-type"))
+                if body_bytes
+                else None
+            )
+            schema_details_extra: dict[str, Any] = {
+                "decision": "BLOCK",
+                "reason": "Request payload violated OpenAPI schema contract (schema_strict_mode active)",
+                "api_protocol": api_protocol.value,
+                "schema_violations": violation_details,
+                "target_slug": effective_target_slug,
+            }
+            if schema_body_meta is not None:
+                schema_details_extra.update(schema_body_meta)
+            _schedule_background_logs(
+                background_tasks,
+                settings,
                 db_bind,
                 rate_limit_kwargs=pending_rate_limit_kwargs,
                 detection_kwargs={
@@ -867,13 +1143,9 @@ async def proxy_endpoint(
                     "risk_score": 100.0,
                     "ml_score": None,
                     "anomaly_score": None,
-                    "details_extra": {
-                        "decision": "BLOCK",
-                        "reason": "Request payload violated OpenAPI schema contract (schema_strict_mode active)",
-                        "api_protocol": api_protocol.value,
-                        "schema_violations": violation_details,
-                    },
+                    "details_extra": schema_details_extra,
                     "attack_type_override": "SCHEMA_VIOLATION",
+                    "target_slug": effective_target_slug,
                 },
                 traffic_kwargs={
                     "request_id": request_id,
@@ -888,6 +1160,7 @@ async def proxy_endpoint(
                     "response_status": 400,
                     "response_time_ms": elapsed_ms,
                     "response_size": len(body_resp),
+                    "target_slug": effective_target_slug,
                 },
             )
 
@@ -917,6 +1190,7 @@ async def proxy_endpoint(
             path=path_norm,
             method=request.method,
             session_id=session_id,
+            target_slug=effective_target_slug,
         )
         if bola_res.is_bola and bola_res.rule_match is not None:
             detection_result.matches.append(bola_res.rule_match)
@@ -945,16 +1219,19 @@ async def proxy_endpoint(
         )
 
     if rule_failed:
+        # Fail-CLOSED (SEC-PBL6-003): a rule-engine exception must never leave
+        # the request on the ALLOW path. Force the weighted score to at least
+        # the block threshold so the policy decision below is BLOCK, and make
+        # sure a SecurityEvent is recorded (see record_security_event below).
+        fail_closed_floor = float(settings.risk_block_threshold)
         logger.warning(
-            f"Rule engine inspection failed for request [{request_id}]. Applying fail-closed risk penalty: +25.0"
+            f"Rule engine inspection failed for request [{request_id}]. Applying fail-closed override: "
+            f"forcing risk score to >= {fail_closed_floor} (was {risk_breakdown.weighted_score})"
         )
-        risk_breakdown.weighted_score = min(
-            100.0,
-            round(risk_breakdown.weighted_score + 25.0, 2),
-        )
+        risk_breakdown.weighted_score = max(risk_breakdown.weighted_score, fail_closed_floor)
 
     has_penalty_violations = any(v.is_penalty for v in schema_violations)
-    if settings.schema_validation_enabled and has_penalty_violations:
+    if effective_schema_enabled and has_penalty_violations:
         logger.info(
             f"Applying Positive Security risk penalty: +{settings.schema_violation_penalty} to request [{request_id}]"
         )
@@ -988,7 +1265,8 @@ async def proxy_endpoint(
     dlp_kwargs: dict[str, Any] | None = None
     record_security_event = (
         (detection_result and (detection_result.is_attack or decision.action != PolicyAction.ALLOW))
-        or bool(settings.schema_validation_enabled and has_penalty_violations)
+        or bool(effective_schema_enabled and has_penalty_violations)
+        or rule_failed
     )
     if record_security_event:
         action_label = (
@@ -1002,12 +1280,56 @@ async def proxy_endpoint(
         )
         override_type = None
         if not detection_result or not detection_result.is_attack:
-            if protocol_attack_label is not None:
+            if rule_failed:
+                override_type = "RULE_ENGINE_FAILURE"
+            elif protocol_attack_label is not None:
                 override_type = protocol_attack_label
-            elif settings.schema_validation_enabled and has_penalty_violations:
+            elif effective_schema_enabled and has_penalty_violations:
                 override_type = "SCHEMA_VIOLATION"
             elif not ml_is_available:
                 override_type = "ML_UNAVAILABLE"
+
+        body_meta = (
+            sanitize_request_body_snippet(body_bytes, content_type=request.headers.get("content-type"))
+            if body_bytes
+            else None
+        )
+        details_extra_payload: dict[str, Any] = {
+            "decision": decision.action.value,
+            "reason": decision.reason,
+            "rule_engine_failed": rule_failed,
+            "rule_engine_failure_reason": (
+                "Rule engine inspection raised an exception; fail-closed override forced "
+                "risk score to the block threshold."
+                if rule_failed
+                else None
+            ),
+            "api_protocol": api_protocol.value,
+            "protocol_alert": extracted_api.protocol_alert,
+            "is_protocol_anomaly": extracted_api.is_protocol_anomaly,
+            "schema_violations": [v.to_dict() for v in schema_violations] if schema_violations else [],
+            "breakdown": risk_breakdown.to_dict(),
+            "ml_inference": (
+                ml_result.to_dict()
+                if (ml_result and ml_result.model_loaded)
+                else (
+                    {"status": "disabled"}
+                    if not settings.ml_enabled
+                    else {
+                        "status": "unavailable",
+                        "fail_safe_penalty": settings.ml_unavailable_risk_penalty,
+                    }
+                )
+            ),
+            "anomaly_inference": (
+                anomaly_result.to_dict() if (anomaly_result and anomaly_result.model_loaded) else None
+            ),
+            "ml_available": ml_is_available,
+            "target_slug": effective_target_slug,
+            "target_url": effective_target_url,
+        }
+        if body_meta is not None:
+            details_extra_payload.update(body_meta)
 
         detection_kwargs = {
             "request_id": request_id,
@@ -1017,32 +1339,9 @@ async def proxy_endpoint(
             "risk_score": decision.risk_score,
             "ml_score": risk_breakdown.ml_score,
             "anomaly_score": risk_breakdown.anomaly_score,
-            "details_extra": {
-                "decision": decision.action.value,
-                "reason": decision.reason,
-                "api_protocol": api_protocol.value,
-                "protocol_alert": extracted_api.protocol_alert,
-                "is_protocol_anomaly": extracted_api.is_protocol_anomaly,
-                "schema_violations": [v.to_dict() for v in schema_violations] if schema_violations else [],
-                "breakdown": risk_breakdown.to_dict(),
-                "ml_inference": (
-                    ml_result.to_dict()
-                    if (ml_result and ml_result.model_loaded)
-                    else (
-                        {"status": "disabled"}
-                        if not settings.ml_enabled
-                        else {
-                            "status": "unavailable",
-                            "fail_safe_penalty": settings.ml_unavailable_risk_penalty,
-                        }
-                    )
-                ),
-                "anomaly_inference": (
-                    anomaly_result.to_dict() if (anomaly_result and anomaly_result.model_loaded) else None
-                ),
-                "ml_available": ml_is_available,
-            },
+            "details_extra": details_extra_payload,
             "attack_type_override": override_type,
+            "target_slug": effective_target_slug,
         }
 
     # 9. Enforcement: Block with 403 Forbidden, rate limit with 429, or forward to upstream
@@ -1113,15 +1412,26 @@ async def proxy_endpoint(
             path=path,
             request_id=request_id,
             body_bytes=body_bytes,
+            target_base_url=effective_target_url,
+            skip_ssrf_recheck=resolved_target.is_env_default,
+            resolved_client_ip=client_ip,
         )
         # Outbound Response DLP Guard (OWASP API3:2023 Excessive Data Exposure)
         debug_exposed = bool(getattr(settings, "expose_debug_headers", False))
-        if active_waf_mode != "OFF":
+        _resp_body = response.body
+        _resp_ct = response.headers.get("content-type")
+        _resp_status = response.status_code
+        if (
+            active_waf_mode != "OFF"
+            and _resp_body
+            and 200 <= _resp_status < 300
+            and _response_dlp.looks_like_json(_resp_body, _resp_ct)
+        ):
             dlp_res = await anyio.to_thread.run_sync(
                 _response_dlp.inspect_and_redact,
-                response.body,
-                response.headers.get("content-type"),
-                response.status_code,
+                _resp_body,
+                _resp_ct,
+                _resp_status,
                 active_waf_mode,
             )
             if dlp_res.has_leak:
@@ -1165,8 +1475,10 @@ async def proxy_endpoint(
                         "api_protocol": api_protocol.value,
                         "dlp_leaked_fields": dlp_res.leaked_fields,
                         "dlp_redacted": dlp_res.redacted,
+                        "target_slug": effective_target_slug,
                     },
                     "attack_type_override": AttackType.EXCESSIVE_DATA_EXPOSURE.value,
+                    "target_slug": effective_target_slug,
                 }
                 if detection_kwargs is None:
                     detection_kwargs = dlp_event_kwargs
@@ -1177,7 +1489,7 @@ async def proxy_endpoint(
         if rate_limit_result:
             response.headers["X-RateLimit-Limit"] = str(rate_limit_result.limit)
             response.headers["X-RateLimit-Remaining"] = str(rate_limit_result.remaining)
-            response.headers["X-RateLimit-Reset"] = str(rate_limit_result.retry_after)
+            response.headers["X-RateLimit-Reset"] = str(int(time.time()) + int(rate_limit_result.retry_after))
         _attach_debug_waf_headers(
             response.headers,
             settings=settings,
@@ -1196,27 +1508,33 @@ async def proxy_endpoint(
         ):
             response.headers["X-WAF-Schema-Notice"] = "UNDOCUMENTED_ROUTE"
 
-    # 10. Offload SQLite persistence into FastAPI BackgroundTasks (PERF-PBL6-001)
-    background_tasks.add_task(
-        _persist_background_logs,
+    if getattr(settings, "expose_debug_headers", False):
+        response.headers["X-WAF-Target"] = effective_target_slug
+
+    # 10. Offload SQLite persistence into non-blocking queue writer (PERF-PBL6-001)
+    _traffic_kwargs = {
+        "request_id": request_id,
+        "client_ip": client_ip,
+        "user_agent": user_agent,
+        "method": request.method,
+        "url": str(request.url),
+        "path": path_norm,
+        "headers": req_headers_dict,
+        "query_params": query_str,
+        "body_bytes": body_bytes,
+        "response_status": response.status_code,
+        "response_time_ms": latency_ms,
+        "response_size": response_size,
+        "target_slug": effective_target_slug,
+    }
+    _schedule_background_logs(
+        background_tasks,
+        settings,
         db_bind,
         detection_kwargs=detection_kwargs,
         dlp_kwargs=dlp_kwargs,
         rate_limit_kwargs=pending_rate_limit_kwargs,
-        traffic_kwargs={
-            "request_id": request_id,
-            "client_ip": client_ip,
-            "user_agent": user_agent,
-            "method": request.method,
-            "url": str(request.url),
-            "path": path_norm,
-            "headers": req_headers_dict,
-            "query_params": query_str,
-            "body_bytes": body_bytes,
-            "response_status": response.status_code,
-            "response_time_ms": latency_ms,
-            "response_size": response_size,
-        },
+        traffic_kwargs=_traffic_kwargs,
     )
 
     return response
@@ -1225,6 +1543,8 @@ async def proxy_endpoint(
 _STATIC_PASSTHROUGH_PATHS = (
     "/static/{asset_path:path}",
     "/media/{asset_path:path}",
+    "/_next/static/{asset_path:path}",
+    "/assets/{asset_path:path}",
     "/favicon.ico",
     "/robots.txt",
     "/manifest.json",
@@ -1232,51 +1552,235 @@ _STATIC_PASSTHROUGH_PATHS = (
 )
 
 
-async def _static_asset_passthrough(request: Request, asset_path: str = "") -> Response:
-    """Forward static/PWA assets with path-traversal rejection and rate limiting."""
-    raw_path = f"{request.url.path} {asset_path}".lower()
-    if ".." in raw_path or "%2e" in raw_path or "\\" in raw_path or "%5c" in raw_path:
-        return Response(
-            content=json.dumps({"error": "INVALID_ASSET_PATH", "detail": "Path traversal tokens forbidden."}),
-            status_code=400,
-            media_type="application/json",
-        )
-
+async def _static_asset_passthrough(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    asset_path: str = "",
+) -> Response:
+    """Forward static/PWA assets with rule inspection, rate limiting, and traffic logging (#20)."""
+    req_start = time.perf_counter()
     settings = get_settings()
     request_id = getattr(request.state, "request_id", None) or resolve_request_id(
         request.headers.get("x-request-id")
     )
-    active_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, engine, settings)
+    client_ip = resolve_client_ip(request, settings.trusted_proxy_ips)
+    user_agent = request.headers.get("user-agent")
+    req_headers_dict = dict(request.headers)
+    path_norm = request.url.path or "/"
+    query_str = str(request.url.query) if request.url.query else None
+    db_bind = engine
+
+    def _static_traffic(status_code: int, resp_size: int, slug: str) -> dict[str, Any]:
+        return {
+            "request_id": request_id,
+            "client_ip": client_ip,
+            "user_agent": user_agent,
+            "method": request.method,
+            "url": str(request.url),
+            "path": path_norm,
+            "headers": req_headers_dict,
+            "query_params": query_str,
+            "body_bytes": b"",
+            "response_status": status_code,
+            "response_time_ms": round((time.perf_counter() - req_start) * 1000.0, 3),
+            "response_size": resp_size,
+            "target_slug": slug,
+        }
+
+    raw_path = f"{path_norm} {asset_path}".lower()
+    if ".." in raw_path or "%2e" in raw_path or "\\" in raw_path or "%5c" in raw_path:
+        trav_body = json.dumps({"error": "INVALID_ASSET_PATH", "detail": "Path traversal tokens forbidden."}).encode("utf-8")
+        _schedule_background_logs(
+            background_tasks,
+            settings,
+            db_bind,
+            traffic_kwargs=_static_traffic(400, len(trav_body), "default"),
+        )
+        return Response(
+            content=trav_body,
+            status_code=400,
+            media_type="application/json",
+            headers={"X-Request-ID": request_id},
+        )
+
+    proxy_service = get_proxy_service(request=request, settings=settings)
+    static_snap = get_cached_target_snapshot(db_bind)
+    if static_snap is None:
+        static_snap = await anyio.to_thread.run_sync(load_target_snapshot_sync, db_bind)
+    static_target, static_err_code, static_err_msg = resolve_target_from_snapshot(
+        static_snap, settings, host_header=request.headers.get("host")
+    )
+    if static_target is None:
+        err_status = static_err_code or 503
+        err_body = json.dumps({
+            "error": "TARGET_DISABLED" if static_err_code == 503 else "UNKNOWN_TARGET",
+            "detail": static_err_msg,
+            "request_id": request_id,
+        }).encode("utf-8")
+        _schedule_background_logs(
+            background_tasks,
+            settings,
+            db_bind,
+            traffic_kwargs=_static_traffic(err_status, len(err_body), "default"),
+        )
+        return Response(
+            content=err_body,
+            status_code=err_status,
+            media_type="application/json",
+            headers={"X-Request-ID": request_id},
+        )
+    active_mode = _get_cached_waf_mode(db_bind, settings)
+    if active_mode is None:
+        active_mode = await anyio.to_thread.run_sync(_resolve_active_waf_mode, db_bind, settings)
+    if static_target.waf_mode_override and active_mode != "OFF":
+        active_mode = static_target.waf_mode_override
+
     static_rl_monitor = False
+    pending_rl_kwargs: dict[str, Any] | None = None
     if settings.rate_limit_enabled and active_mode != "OFF":
-        client_ip = request.client.host if request.client else "127.0.0.1"
         rl = get_rate_limiter(settings=settings).check_rate_limit(
             client_ip=client_ip,
-            path=request.url.path,
+            path=path_norm,
             custom_limit=max(120, settings.rate_limit_per_minute * 3),
-            user_agent=request.headers.get("user-agent"),
+            user_agent=user_agent,
+            target_slug=static_target.slug,
         )
         if rl.is_limited:
             if active_mode in ("MONITOR_ONLY", "MONITOR"):
                 static_rl_monitor = True
+                pending_rl_kwargs = {
+                    "request_id": request_id,
+                    "client_ip": client_ip,
+                    "scope": rl.scope,
+                    "current_count": getattr(rl, "current_count", getattr(rl, "limit", 0)),
+                    "limit": rl.limit,
+                    "retry_after": rl.retry_after,
+                    "action": "MONITOR",
+                    "target_slug": static_target.slug,
+                }
             else:
+                rl_body = json.dumps({"error": "RATE_LIMIT_EXCEEDED", "retry_after": rl.retry_after}).encode("utf-8")
+                _schedule_background_logs(
+                    background_tasks,
+                    settings,
+                    db_bind,
+                    rate_limit_kwargs={
+                        "request_id": request_id,
+                        "client_ip": client_ip,
+                        "scope": rl.scope,
+                        "current_count": getattr(rl, "current_count", getattr(rl, "limit", 0)),
+                        "limit": rl.limit,
+                        "retry_after": rl.retry_after,
+                        "action": "RATE_LIMIT",
+                        "target_slug": static_target.slug,
+                    },
+                    traffic_kwargs=_static_traffic(429, len(rl_body), static_target.slug),
+                )
                 return Response(
-                    content=json.dumps({"error": "RATE_LIMIT_EXCEEDED", "retry_after": rl.retry_after}),
+                    content=rl_body,
                     status_code=429,
                     media_type="application/json",
                     headers={"Retry-After": str(rl.retry_after), "X-Request-ID": request_id},
                 )
 
-    proxy_service = get_proxy_service(request=request, settings=settings)
-    target_path = request.url.path.lstrip("/")
-    response, _, _ = await proxy_service.forward(
+    static_detection: DetectionResult | None = None
+    static_rule_failed = False
+    static_detection_kwargs: dict[str, Any] | None = None
+    if active_mode != "OFF" and settings.ablation_mode not in ("ml_only", "anomaly_only"):
+        try:
+            static_detection = await anyio.to_thread.run_sync(
+                lambda: get_rule_engine().inspect_request(
+                    path=path_norm,
+                    query_params=query_str,
+                    headers=req_headers_dict,
+                )
+            )
+        except Exception as sec_err:
+            static_rule_failed = True
+            logger.error(f"Static rule inspection failed for request [{request_id}]: {sec_err}")
+
+        if static_rule_failed or (static_detection is not None and static_detection.is_attack):
+            rule_score = static_detection.rule_risk_score if static_detection else 0.0
+            eff_score = max(rule_score, float(settings.risk_block_threshold) if static_rule_failed else 0.0)
+            should_block = (active_mode not in ("MONITOR_ONLY", "MONITOR")) and (
+                static_rule_failed or eff_score >= settings.risk_block_threshold or rule_score >= 85.0
+            )
+            action_label = "BLOCKED" if should_block else "MONITOR"
+            primary_family = (
+                static_detection.attack_families[0].value
+                if (static_detection and static_detection.attack_families)
+                else ("RULE_ENGINE_FAILURE" if static_rule_failed else "UNKNOWN")
+            )
+            static_detection_kwargs = {
+                "request_id": request_id,
+                "client_ip": client_ip,
+                "detection_result": static_detection or DetectionResult(),
+                "action": action_label,
+                "risk_score": eff_score,
+                "ml_score": None,
+                "anomaly_score": None,
+                "details_extra": {
+                    "decision": "BLOCK" if should_block else "MONITOR",
+                    "reason": (
+                        "Rule engine inspection raised an exception on static route; fail-closed."
+                        if static_rule_failed
+                        else "Rule match detected on static asset request."
+                    ),
+                    "rule_engine_failed": static_rule_failed,
+                    "target_slug": static_target.slug,
+                },
+                "attack_type_override": "RULE_ENGINE_FAILURE" if static_rule_failed else None,
+                "target_slug": static_target.slug,
+            }
+            if should_block:
+                block_resp, block_size = build_block_response(
+                    request,
+                    settings=settings,
+                    request_id=request_id,
+                    path=path_norm.lstrip("/"),
+                    path_norm=path_norm,
+                    primary_family=primary_family,
+                    matched_rules=[m.rule_id for m in (static_detection.matches if static_detection else [])],
+                    decision_action="BLOCK",
+                    decision_risk_score=eff_score,
+                    decision_reason=static_detection_kwargs["details_extra"]["reason"],
+                    rule_score=rule_score,
+                    active_waf_mode=active_mode,
+                    api_protocol=ApiProtocol.GENERIC_WEB,
+                    ml_result=None,
+                    anomaly_result=None,
+                    breakdown_dict={"rule_score": rule_score, "weighted_score": eff_score},
+                )
+                _schedule_background_logs(
+                    background_tasks,
+                    settings,
+                    db_bind,
+                    detection_kwargs=static_detection_kwargs,
+                    rate_limit_kwargs=pending_rl_kwargs,
+                    traffic_kwargs=_static_traffic(403, block_size, static_target.slug),
+                )
+                return block_resp
+
+    target_path = path_norm.lstrip("/")
+    response, _, resp_size = await proxy_service.forward(
         request=request,
         path=target_path,
         request_id=request_id,
         body_bytes=b"",
+        target_base_url=static_target.base_url,
+        skip_ssrf_recheck=static_target.is_env_default,
+        resolved_client_ip=client_ip,
     )
     if static_rl_monitor and getattr(settings, "expose_debug_headers", False):
         response.headers["X-WAF-Action"] = "MONITOR"
+    _schedule_background_logs(
+        background_tasks,
+        settings,
+        db_bind,
+        detection_kwargs=static_detection_kwargs,
+        rate_limit_kwargs=pending_rl_kwargs,
+        traffic_kwargs=_static_traffic(response.status_code, resp_size, static_target.slug),
+    )
     return response
 
 

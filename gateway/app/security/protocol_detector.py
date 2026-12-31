@@ -129,9 +129,11 @@ class ApiProtocolDetector:
         )
         if (
             "text/xml" in content_type
+            or "application/xml" in content_type
+            or "+xml" in content_type
             or "application/soap+xml" in content_type
             or soap_via_header
-            or body_prefix.startswith("<?xml")
+            or body_prefix.startswith(("<?xml", "<!doctype", "<!entity"))
             or "<soap:envelope" in body_prefix
             or "<soapenv:envelope" in body_prefix
             or clean_path.endswith(".wsdl")
@@ -151,7 +153,9 @@ class ApiProtocolDetector:
         # Inspect JSON body for GraphQL signatures
         if "application/json" in content_type and body_bytes:
             try:
-                raw_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                raw_json = json.loads(
+                    body_bytes.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n")
+                )
                 if isinstance(raw_json, dict):
                     # GraphQL requests contain 'query' or 'mutation' (as GraphQL string)
                     query_val = raw_json.get("query") or raw_json.get("mutation")
@@ -166,6 +170,15 @@ class ApiProtocolDetector:
                     # JSON-RPC requests contain 'jsonrpc' or 'method' + 'params'
                     if "jsonrpc" in raw_json or ("method" in raw_json and "params" in raw_json):
                         return ApiProtocol.JSON_RPC
+                elif isinstance(raw_json, list):
+                    for item in raw_json:
+                        if isinstance(item, dict):
+                            qval = item.get("query") or item.get("mutation")
+                            if isinstance(qval, str) and (
+                                ("{" in qval and "}" in qval)
+                                or bool(re.search(r"^\s*(?:query|mutation|subscription)\b[^{]*\{", qval, re.IGNORECASE))
+                            ):
+                                return ApiProtocol.GRAPHQL
             except Exception:
                 pass
 
@@ -253,31 +266,65 @@ class UniversalPayloadExtractor:
         variables_str = ""
         query_depth = 0
         is_anomaly = False
+        is_mutation = False
         alert = None
 
         if body_bytes:
             try:
-                body_decoded = body_bytes.decode("utf-8", errors="replace").strip()
-                if body_decoded.startswith("{") and body_decoded.endswith("}"):
+                body_decoded = body_bytes.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").rstrip()
+                if (body_decoded.startswith("{") and body_decoded.endswith("}")) or (
+                    body_decoded.startswith("[") and body_decoded.endswith("]")
+                ):
                     data = json.loads(body_decoded)
-                    query_str = data.get("query", "") or data.get("mutation", "")
-                    variables = data.get("variables")
-                    if variables and isinstance(variables, (dict, list)):
-                        variables_str = " ".join(cls._flatten_json_leaves(variables))
+                    ops = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+                    op_queries: list[str] = []
+                    op_vars: list[str] = []
+                    for op in ops:
+                        if not isinstance(op, dict):
+                            continue
+                        if op.get("mutation") and not op.get("query"):
+                            is_mutation = True
+                        raw_query = op.get("query") or op.get("mutation")
+                        # Non-string query (e.g. {"query": 123} / {"query": {...}})
+                        # must be coerced inside the try: downstream depth/literal
+                        # scans call .lower()/re.findall() and would raise TypeError.
+                        if isinstance(raw_query, str) and raw_query:
+                            op_queries.append(raw_query)
+                            d = cls._calculate_graphql_depth(raw_query)
+                            if d > query_depth:
+                                query_depth = d
+                        elif raw_query is not None and raw_query != "":
+                            coerced = json.dumps(raw_query)
+                            op_queries.append(coerced)
+                            d = cls._calculate_graphql_depth(coerced)
+                            if d > query_depth:
+                                query_depth = d
+                        variables = op.get("variables")
+                        if variables and isinstance(variables, (dict, list)):
+                            flat_vars = cls._flatten_json_leaves(variables)
+                            if flat_vars:
+                                op_vars.append(" ".join(flat_vars))
+                    query_str = " ".join(op_queries)
+                    variables_str = " ".join(op_vars)
                 else:
                     # Raw GraphQL query string (Content-Type: application/graphql)
                     query_str = body_decoded
             except Exception:
                 query_str = body_bytes.decode("utf-8", errors="replace")
 
-        # Fallback to GET query params for GraphQL (e.g. /graphql?query=...)
+        # Fallback to GET query params for GraphQL (e.g. /graphql?query=... or ?mutation=...)
         if not query_str and query_params:
             parsed_qs = urllib.parse.parse_qs(query_params)
-            query_str = parsed_qs.get("query", [""])[0]
+            if parsed_qs.get("query", [""])[0]:
+                query_str = parsed_qs["query"][0]
+            elif parsed_qs.get("mutation", [""])[0]:
+                query_str = parsed_qs["mutation"][0]
+                is_mutation = True
 
         if query_str:
             # Measure query nesting depth to detect Recursive DoS
-            query_depth = cls._calculate_graphql_depth(query_str)
+            if query_depth == 0:
+                query_depth = cls._calculate_graphql_depth(query_str)
             if query_depth > 7:
                 is_anomaly = True
                 alert = f"GraphQL Deep Nesting Denial-of-Service Risk (Depth: {query_depth} > 7)"
@@ -303,7 +350,7 @@ class UniversalPayloadExtractor:
             metadata={
                 "graphql_depth": query_depth,
                 "has_variables": bool(variables_str),
-                "operation_type": "MUTATION" if "mutation" in query_str.lower() else "QUERY",
+                "operation_type": "MUTATION" if (is_mutation or "mutation" in query_str.lower()) else "QUERY",
             },
             is_protocol_anomaly=is_anomaly,
             protocol_alert=alert,
@@ -437,32 +484,81 @@ class UniversalPayloadExtractor:
         )
 
     @staticmethod
-    def _flatten_json_leaves(obj: Any) -> list[str]:
-        """Recursively traverses JSON dictionaries and lists to extract all string/number leaf values."""
-        results = []
+    def _flatten_json_leaves(
+        obj: Any,
+        _depth: int = 0,
+        _max_depth: int = 32,
+        _budget: list[int] | None = None,
+    ) -> list[str]:
+        """Recursively traverses JSON dictionaries and lists to extract bounded leaf values."""
+        if _budget is None:
+            _budget = [1000]
+        if _depth >= _max_depth or _budget[0] <= 0:
+            return []
+        results: list[str] = []
         if isinstance(obj, dict):
             for k, v in obj.items():
+                if _budget[0] <= 0:
+                    break
                 results.append(str(k))
-                results.extend(UniversalPayloadExtractor._flatten_json_leaves(v))
+                _budget[0] -= 1
+                results.extend(
+                    UniversalPayloadExtractor._flatten_json_leaves(v, _depth + 1, _max_depth, _budget)
+                )
         elif isinstance(obj, list):
             for elem in obj:
-                results.extend(UniversalPayloadExtractor._flatten_json_leaves(elem))
+                if _budget[0] <= 0:
+                    break
+                results.extend(
+                    UniversalPayloadExtractor._flatten_json_leaves(elem, _depth + 1, _max_depth, _budget)
+                )
         elif obj is not None:
             results.append(str(obj))
+            _budget[0] -= 1
         return results
 
     @staticmethod
     def _calculate_graphql_depth(query: str) -> int:
-        """Calculates nesting depth of a GraphQL query using curly braces tracking."""
+        """Calculates nesting depth of a GraphQL query while ignoring braces inside strings/comments."""
         max_depth = 0
         current_depth = 0
-        for char in query:
-            if char == "{":
+        i = 0
+        n = len(query)
+        while i < n:
+            ch = query[i]
+            if ch == "#":
+                newline = query.find("\n", i + 1)
+                i = n if newline == -1 else newline + 1
+                continue
+            if ch == '"':
+                if query[i : i + 3] == '"""':
+                    i += 3
+                    while i < n:
+                        if query[i] == "\\" and i + 3 < n and query[i : i + 4] == '\\"""':
+                            i += 4
+                            continue
+                        if query[i : i + 3] == '"""':
+                            i += 3
+                            break
+                        i += 1
+                else:
+                    i += 1
+                    while i < n:
+                        if query[i] == "\\":
+                            i += 2
+                            continue
+                        if query[i] == '"':
+                            i += 1
+                            break
+                        i += 1
+                continue
+            if ch == "{":
                 current_depth += 1
                 if current_depth > max_depth:
                     max_depth = current_depth
-            elif char == "}":
+            elif ch == "}":
                 if current_depth > 0:
                     current_depth -= 1
+            i += 1
         return max_depth
 
