@@ -600,7 +600,7 @@ CONSOLES_HTML = """<!doctype html>
                 <label for="external_wordlist">Wordlist ffuf (trống = mặc định)</label>
                 <input id="external_wordlist" placeholder="attack-lab/wordlists/api-common.txt" />
               </div>
-              <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin:6px 0">
+              <label class="check-row">
                 <input type="checkbox" id="external_compare_waf" /> Đối chiếu trinh sát qua WAF vs thẳng origin (Katana/ffuf)
               </label>
               <div class="field">

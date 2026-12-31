@@ -982,16 +982,34 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_zap_daemon(binary: str, port: int, api_key: str) -> subprocess.Popen:
-    argv = [binary, "-daemon", "-port", str(port), "-host", "127.0.0.1",
-            "-config", f"api.key={api_key}",
-            "-config", "api.addrs.addr.name=127.0.0.1",
-            "-config", "api.addrs.addr.regex=false",
-            "-config", f"scanner.threadPerHost={min(5, MAX_CONCURRENCY)}"]
-    cwd = str(Path(binary).parent) if Path(binary).parent != Path(".") else None
-    return subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, shell=False, cwd=cwd)
+def _start_zap_daemon(
+    binary: str, port: int, api_key: str, *, home_dir: str | None = None,
+) -> subprocess.Popen:
+    zap_args = [
+        "-daemon", "-port", str(port), "-host", "127.0.0.1",
+        "-config", f"api.key={api_key}",
+        "-config", "api.addrs.addr.name=127.0.0.1",
+        "-config", "api.addrs.addr.regex=false",
+        "-config", "start.checkForUpdates=false",
+        "-config", f"scanner.threadPerHost={min(5, MAX_CONCURRENCY)}",
+    ]
+    if home_dir:
+        zap_args = ["-dir", home_dir, *zap_args]
+    bin_path = Path(binary)
+    cwd = str(bin_path.parent) if bin_path.parent != Path(".") else None
+    argv = [binary, *zap_args]
+    if os.name == "nt" and binary.lower().endswith(".bat"):
+        java_bin = shutil.which("java")
+        jars = sorted(bin_path.parent.glob("zap-*.jar"))
+        if java_bin and jars:
+            # Launch JAR directly so cmd.exe doesn't break '=' args or orphan java.exe.
+            argv = [java_bin, "-Xmx512m", "-jar", str(jars[-1]), *zap_args]
+    # DEVNULL prevents Windows pipe buffer deadlock on ZAP startup logs.
+    return subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        shell=False, cwd=cwd,
+    )
 
 
 def run_zap(
@@ -1023,9 +1041,14 @@ def run_zap(
     started = time.perf_counter()
     deadline = started + timeout_s
     proc = None
+    zap_home: tempfile.TemporaryDirectory[str] | None = None
     raw_parts: list[str] = []
     try:
-        proc = starter(binary or "zap", port, api_key)
+        if _starter is None:
+            zap_home = tempfile.TemporaryDirectory(prefix="pbl6-zap-")
+            proc = starter(binary or "zap", port, api_key, home_dir=zap_home.name)
+        else:
+            proc = starter(binary or "zap", port, api_key)
         # Cho API san sang
         ready = False
         while time.perf_counter() < deadline:
@@ -1090,6 +1113,14 @@ def run_zap(
         except Exception:
             pass
         if proc is not None:
+            if os.name == "nt" and proc.poll() is None and getattr(proc, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, shell=False,
+                    )
+                except Exception:
+                    pass
             try:
                 proc.terminate()
                 proc.wait(timeout=10)
@@ -1098,6 +1129,8 @@ def run_zap(
                     proc.kill()
                 except Exception:
                     pass
+        if zap_home is not None:
+            zap_home.cleanup()
 
 _RUNNERS = {
     "nuclei": run_nuclei,
