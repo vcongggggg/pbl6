@@ -113,7 +113,8 @@ def test_web_ui_extracts_wire_waf_score_and_passes_to_dqn_state() -> None:
     orig_encode = web_ui.encode_pentest_state_64d
 
     def _spy_encode(**kwargs):
-        captured.append((float(kwargs["rule_score"]), float(kwargs["threat_score"])))
+        if kwargs.get("last_status") is not None:
+            captured.append((float(kwargs["rule_score"]), float(kwargs["threat_score"])))
         return orig_encode(**kwargs)
 
     class _FakeResp:

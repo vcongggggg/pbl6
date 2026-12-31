@@ -414,7 +414,7 @@ def test_dqn_recommend_skipped_when_chain_triggers() -> None:
     DQN phải bỏ qua vòng đó, nếu không action DQN bị đốt (add vào
     tried_action_ids nhưng payload bị mutate_chained ghi đè)."""
     source = Path(web_ui.__file__).read_text(encoding="utf-8")
-    stream = source[source.index("async def attack_stream"):]
+    stream = source[source.index("async def _run_one_case"):]
     pos_chain = stream.index("should_chain = bool(")
     pos_recommend = stream.index("_ADVISOR.recommend(")
     assert pos_chain < pos_recommend, "should_chain phải tính trước recommend()"

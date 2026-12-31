@@ -11,6 +11,101 @@ interface PayloadEvidenceDrawerProps {
   onClose: () => void;
 }
 
+function formatReasonVi(
+  rawReason: string,
+  attackType?: string,
+  dlpRedacted?: boolean,
+  action?: string
+): string {
+  const text = (rawReason || "").trim();
+  if (!text) {
+    if ((attackType || "").toUpperCase() === "RATE_LIMIT_EXCEEDED") {
+      return "Vượt quá giới hạn tốc độ cho phép — tạm thời hãm tốc (HTTP 429).";
+    }
+    return "Được đánh giá bởi hệ thống chấm điểm rủi ro lai 3 tầng của WAF Gateway.";
+  }
+
+  let m = text.match(/^Outbound Response DLP intercepted (\d+) leaked credential\/secret field\(s\):\s*(.+)$/i);
+  if (m) {
+    const didRedact =
+      dlpRedacted !== undefined ? dlpRedacted : action === "BLOCK" || action === "BLOCKED";
+    return didRedact
+      ? `Lớp chống rò rỉ đầu ra (Response DLP) đã chặn & che ${m[1]} trường bí mật bị backend trả lộ: ${m[2]}`
+      : `Lớp chống rò rỉ đầu ra (Response DLP) phát hiện ${m[1]} trường bí mật bị backend trả lộ (chế độ MONITOR_ONLY — chỉ ghi log, KHÔNG che dữ liệu): ${m[2]}`;
+  }
+
+  m = text.match(/^High-confidence attack signature confirmed \(Rule:\s*([\d.]+)\s*>=\s*([\d.]+)\)/i);
+  if (m) {
+    return `Xác nhận dấu hiệu tấn công độ tin cậy cao (Tầng Luật: ${m[1]} >= ${m[2]}) — chặn ngay lập tức.`;
+  }
+
+  m = text.match(/^High-confidence supervised ML classification confirmed \(Score:\s*([\d.]+)\s*>=\s*([\d.]+)\)/i);
+  if (m) {
+    return `AI XGBoost xác nhận tấn công độ tin cậy cao (Điểm ML: ${m[1]} >= ${m[2]}) — chặn ngay lập tức.`;
+  }
+
+  m = text.match(/^Dual-AI Consensus confirmed \(ML:\s*([\d.]+)\s*>=\s*[\d.]+,\s*Anomaly:\s*([\d.]+)\s*>=\s*[\d.]+,\s*Rule:\s*([\d.]+)\)/i);
+  if (m) {
+    return `Đồng thuận 2 tầng AI (XGBoost: ${m[1]}, Isolation Forest: ${m[2]}, Luật: ${m[3]}) — kích hoạt ép chặn ngay.`;
+  }
+
+  m = text.match(/^Critical threat severity exceeded \(Score\s*([\d.]+)\s*>=\s*([\d.]+)\)/i);
+  if (m) {
+    return `Điểm rủi ro vượt ngưỡng nguy hiểm (${m[1]} >= ${m[2]}) — chặn request ngay lập tức.`;
+  }
+
+  m = text.match(/^Elevated risk score \(([\d.]+)\) in rate limiting zone \[(\d+)-(\d+)\)/i);
+  if (m) {
+    return `Điểm rủi ro cao (${m[1]}) nằm trong vùng giới hạn tốc độ [${m[2]}–${m[3]}) — áp dụng hãm tốc (HTTP 429).`;
+  }
+
+  m = text.match(/^Low\/Medium threat signature recorded \(Score\s*([\d.]+)\)\s*\[(\d+)-(\d+)\)/i);
+  if (m) {
+    return `Ghi nhận dấu hiệu nghi ngờ mức thấp/trung bình (Điểm ${m[1]} trong vùng [${m[2]}–${m[3]})) — cho qua & giám sát.`;
+  }
+
+  m = text.match(/^Safe request verified \(Score\s*([\d.]+)\s*<\s*([\d.]+)\)/i);
+  if (m) {
+    return `Request hợp lệ, an toàn (Điểm ${m[1]} < ${m[2]}) — cho phép đi qua.`;
+  }
+
+  m = text.match(/^WAF in MONITOR_ONLY mode - threat detected \(Score\s*([\d.]+)\)/i);
+  if (m) {
+    return `WAF đang ở chế độ Giám sát (MONITOR_ONLY) — phát hiện mối đe dọa (Điểm ${m[1]}) nhưng chỉ ghi log, không chặn.`;
+  }
+
+  m = text.match(/^Traffic within safe parameters \(Score\s*([\d.]+)\s*<\s*([\d.]+)\)/i);
+  if (m) {
+    return `Lưu lượng nằm trong ngưỡng an toàn (Điểm ${m[1]} < ${m[2]}).`;
+  }
+
+  if (/^WAF is disabled \(OFF mode\)/i.test(text)) {
+    return "WAF đang tắt (chế độ OFF) — cho phép toàn bộ lưu lượng đi qua.";
+  }
+
+  if (/^Request payload violated OpenAPI schema contract/i.test(text)) {
+    return "Payload vi phạm hợp đồng OpenAPI 3.0 (đang bật schema_strict_mode) — chặn ngay.";
+  }
+
+  if (/^Rule match detected on static asset request\.?$/i.test(text)) {
+    return "Phát hiện dấu hiệu tấn công khớp luật trên đường dẫn tài nguyên tĩnh.";
+  }
+
+  if (/^Rule engine inspection raised an exception/i.test(text)) {
+    return "Bộ luật gặp lỗi khi kiểm tra — kích hoạt chặn an toàn (fail-closed).";
+  }
+
+  if (/rate limit/i.test(text) || (attackType || "").toUpperCase() === "RATE_LIMIT_EXCEEDED") {
+    return "Vượt quá giới hạn tốc độ cho phép — tạm thời hãm tốc (HTTP 429).";
+  }
+
+  if (/^Evaluated by Gateway Hybrid Risk/i.test(text)) {
+    return "Được đánh giá bởi hệ thống chấm điểm rủi ro lai 3 tầng của WAF Gateway.";
+  }
+
+  return text;
+}
+
 export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ event, onClose }) => {
   const [activeTab, setActiveTab] = useState<"decision" | "vector">("decision");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -79,13 +174,19 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
   const hasScoreOverride = Math.abs(finalScore - contribSum) >= 0.5;
   const overrideNote =
     ruleRaw >= 85
-      ? `Override applied: Rule >= 85 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
+      ? `Áp dụng ép chặn: Luật >= 85 (tổng trọng số ${contribSum.toFixed(1)} -> điểm cuối ${finalScore.toFixed(1)})`
       : mlRaw != null && Number(mlRaw) >= 93
-      ? `Override applied: ML >= 93 (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`
-      : `Override/Penalty applied (weighted ${contribSum.toFixed(1)} -> final ${finalScore.toFixed(1)})`;
+      ? `Áp dụng ép chặn: ML >= 93 (tổng trọng số ${contribSum.toFixed(1)} -> điểm cuối ${finalScore.toFixed(1)})`
+      : `Áp dụng phạt / ghi đè điểm (tổng trọng số ${contribSum.toFixed(1)} -> điểm cuối ${finalScore.toFixed(1)})`;
 
   const evidence = event.evidence || primaryMatch?.evidence || primaryMatch?.raw_input || "N/A";
   const reason = details.reason || "Evaluated by Gateway Hybrid Risk & Decision Engine.";
+  const reasonVi = formatReasonVi(
+    reason,
+    event.attack_type,
+    typeof details.dlp_redacted === "boolean" ? details.dlp_redacted : undefined,
+    event.action
+  );
   const sanitizedBody =
     typeof details.sanitized_body === "string" && details.sanitized_body.trim()
       ? details.sanitized_body
@@ -178,7 +279,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
             }`}
           >
             <Layers className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Decision &amp; Evidence</span>
+            <span>Quyết định &amp; Bằng chứng</span>
           </button>
           <button
             onClick={() => setActiveTab("vector")}
@@ -189,7 +290,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
             }`}
           >
             <Binary className="w-3.5 h-3.5 text-purple-400" />
-            <span>{vectorDim}-D Vector</span>
+            <span>Vector {vectorDim} đặc trưng</span>
           </button>
         </div>
 
@@ -198,7 +299,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
             <>
               <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Decision / Hybrid Risk:</span>
+                  <span className="text-slate-400">Quyết định / Điểm rủi ro:</span>
                   <div className="flex items-center gap-2">
                     <span className="text-white font-bold">{finalScore.toFixed(1)}/100</span>
                     <span className={`px-2 py-0.5 rounded border text-[11px] font-bold ${actionStyle}`}>
@@ -207,13 +308,13 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                   </div>
                 </div>
                 {hasScoreOverride && (
-                  <p className="text-[11px] text-amber-300/90">{overrideNote}</p>
+                  <p className="text-[11px] text-amber-300/90 break-words">{overrideNote}</p>
                 )}
-                <p className="text-[11px] text-slate-300 font-sans leading-relaxed bg-slate-950/70 p-2 rounded border border-slate-800/80">
-                  {reason}
+                <p className="text-[11px] text-slate-300 font-sans leading-relaxed bg-slate-950/70 p-2 rounded border border-slate-800/80 break-words [overflow-wrap:anywhere]">
+                  {reasonVi}
                 </p>
                 <div className="flex justify-between items-center pt-1">
-                  <span className="text-slate-400">Client IP:</span>
+                  <span className="text-slate-400">IP nguồn:</span>
                   <span className="inline-flex items-center gap-1.5 text-slate-200">
                     {isLanIp(event.client_ip) ? (
                       <Network className="w-3 h-3 text-rose-400" />
@@ -224,7 +325,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                   </span>
                 </div>
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-400">Location / Rule:</span>
+                  <span className="text-slate-400">Vị trí / Luật:</span>
                   <span className="text-cyan-400">
                     {event.location} • {event.rule_id}
                   </span>
@@ -263,7 +364,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
                   <div className="pt-1.5 space-y-1.5 border-t border-slate-800/70">
                     <div className="flex items-center justify-between text-slate-400">
                       <span className="inline-flex items-center gap-1.5">
-                        <span>Sanitized Request Body:</span>
+                        <span>Nội dung Request (đã che bí mật):</span>
                         {bodyTruncated && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60 text-[10px]">
                             truncated
@@ -304,36 +405,44 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
 
               <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-400">
-                  <span className="font-bold text-slate-200 uppercase">3-Layer Risk Breakdown</span>
-                  <span>Override: Rule ≥ 85 | ML ≥ 93 | Risk ≥ 80</span>
+                  <span className="font-bold text-slate-200 uppercase">Phân tích điểm 3 tầng phòng thủ</span>
+                  <span>Ép chặn: Luật ≥ 85 | ML ≥ 93 | Tổng ≥ 80</span>
                 </div>
 
                 {[
                   {
-                    label: "Layer 1: Rule Engine",
+                    label: "Tầng 1: Bộ luật (Rule Engine)",
                     weight: `${(wRule * 100).toFixed(0)}%`,
                     raw: ruleRaw,
                     contrib: ruleContrib,
                     bar: "bg-blue-500",
-                    sub: primaryMatch?.rule_id ? String(primaryMatch.rule_id) : "No signature match",
+                    sub: primaryMatch?.rule_id ? String(primaryMatch.rule_id) : "Không khớp mẫu luật",
                   },
                   {
-                    label: "Layer 2: XGBoost ML",
+                    label: "Tầng 2: AI XGBoost ML",
                     weight: `${(wMl * 100).toFixed(0)}%`,
                     raw: mlRaw != null ? Number(mlRaw) : null,
                     contrib: mlContrib,
                     bar: "bg-purple-500",
                     sub: mlInf?.attack_type
                       ? `${mlInf.attack_type} (${((Number(mlInf.confidence || 0) <= 1 ? Number(mlInf.confidence || 0) * 100 : Number(mlInf.confidence || 0))).toFixed(1)}%)`
-                      : "Unavailable",
+                      : mlRaw != null
+                      ? "Chỉ chấm chiều vào"
+                      : "Không áp dụng",
                   },
                   {
-                    label: "Layer 3: Isolation Forest",
+                    label: "Tầng 3: AI Isolation Forest",
                     weight: `${(wAnom * 100).toFixed(0)}%`,
                     raw: anomRaw != null ? Number(anomRaw) : null,
                     contrib: anomContrib,
                     bar: "bg-emerald-500",
-                    sub: anomInf ? (anomInf.is_anomaly ? "ANOMALY" : "NORMAL") : "Unavailable",
+                    sub: anomInf
+                      ? anomInf.is_anomaly
+                        ? "BẤT THƯỜNG (Zero-Day)"
+                        : "BÌNH THƯỜNG"
+                      : anomRaw != null
+                      ? "Chỉ chấm chiều vào"
+                      : "Không áp dụng",
                   },
                 ].map((layer) => (
                   <div key={layer.label} className="bg-slate-950/70 border border-slate-800/80 rounded-lg p-2.5 space-y-1">
@@ -357,7 +466,7 @@ export const PayloadEvidenceDrawer: React.FC<PayloadEvidenceDrawerProps> = ({ ev
 
               <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400 font-semibold text-[11px]">Captured Payload Evidence</span>
+                  <span className="text-slate-400 font-semibold text-[11px]">Bằng chứng payload bắt được</span>
                   <button
                     onClick={() => copy(evidence, "ev")}
                     className="text-slate-400 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
