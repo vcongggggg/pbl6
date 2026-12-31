@@ -247,19 +247,19 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
       </div>
 
       {/* Table Container */}
-      <div className="overflow-x-auto overflow-y-auto flex-1 min-h-0 mt-2">
+      <div className="overflow-x-auto overflow-y-auto no-scrollbar flex-1 min-h-0 mt-2">
         <table className="w-full text-left text-xs font-mono">
           <thead className="sticky top-0 bg-slate-900/95 backdrop-blur z-10">
             <tr className="border-b border-slate-800 text-slate-400 font-semibold uppercase text-[11px]">
-              <th className="py-2.5 px-3">Time</th>
-              <th className="py-2.5 px-3">Client IP (Origin)</th>
-              <th className="py-2.5 px-3">Request ID</th>
-              <th className="py-2.5 px-3">Attack Type</th>
-              <th className="py-2.5 px-3">Severity</th>
-              <th className="py-2.5 px-3">Location</th>
-              <th className="py-2.5 px-3">Rule ID</th>
-              <th className="py-2.5 px-3">Score</th>
-              <th className="py-2.5 px-3 text-right">Action</th>
+              <th className="py-2 px-2">Time</th>
+              <th className="py-2 px-2">Client IP (Origin)</th>
+              <th className="py-2 px-2">Request ID</th>
+              <th className="py-2 px-2">Attack Type</th>
+              <th className="py-2 px-2">Severity</th>
+              <th className="py-2 px-2">Location</th>
+              <th className="py-2 px-2">Rule ID</th>
+              <th className="py-2 px-2">Score</th>
+              <th className="py-2 px-2 text-right">Action</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/60">
@@ -283,14 +283,14 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                   >
                     {/* Timestamp */}
                     <td
-                      className="py-3 px-3 text-slate-300 whitespace-nowrap"
+                      className="py-2.5 px-2 text-slate-300 whitespace-nowrap"
                       title={ev.timestamp || undefined}
                     >
                       {timeStr}
                     </td>
 
                     {/* Client IP (Distinctive LAN vs Local) */}
-                    <td className="py-3 px-3 whitespace-nowrap">
+                    <td className="py-2.5 px-2 whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
@@ -298,14 +298,14 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                               ? "bg-rose-950/50 text-rose-300 border-rose-800/60 shadow-[0_0_8px_rgba(244,63,94,0.2)]"
                               : "bg-slate-800 text-slate-300 border-slate-700"
                           }`}
-                          title={isLan ? "Attacker from LAN Network (Machine 2)" : "Localhost Request"}
+                          title={isLan ? `Attacker from LAN Network: ${ev.client_ip}` : ev.client_ip}
                         >
                           {isLan ? (
-                            <Network className="w-3 h-3 text-rose-400" />
+                            <Network className="w-3 h-3 text-rose-400 shrink-0" />
                           ) : (
-                            <Laptop className="w-3 h-3 text-slate-400" />
+                            <Laptop className="w-3 h-3 text-slate-400 shrink-0" />
                           )}
-                          <span>{ev.client_ip}</span>
+                          <span className="max-w-[155px] truncate">{ev.client_ip}</span>
                         </span>
 
                         <button
@@ -323,9 +323,9 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* Request ID */}
-                    <td className="py-3 px-3 text-cyan-400 font-bold whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-cyan-400 font-bold whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        <span>#{ev.request_id.slice(0, 8)}...</span>
+                        <span title={ev.request_id}>#{ev.request_id.slice(0, 6)}</span>
                         <button
                           onClick={(e) => copyToClipboard(ev.request_id, `req-${ev.event_id}`, e)}
                           className="text-slate-500 hover:text-slate-300 transition"
@@ -341,8 +341,9 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* Attack Type */}
-                    <td className="py-3 px-3">
+                    <td className="py-2.5 px-2">
                       <span
+                        title={ev.attack_type}
                         className={`px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${getAttackTypeBadge(
                           ev.attack_type
                         )}`}
@@ -352,7 +353,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* Severity */}
-                    <td className="py-3 px-3">
+                    <td className="py-2.5 px-2">
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-bold tracking-wide uppercase whitespace-nowrap ${getSeverityBadge(
                           ev.severity
@@ -363,7 +364,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* Detection Location */}
-                    <td className="py-3 px-3 text-slate-300 whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-slate-300 whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         {ev.target_slug && ev.target_slug !== "default" && (
                           <span className="px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-800/60 text-[10px]">
@@ -377,12 +378,12 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* Rule ID */}
-                    <td className="py-3 px-3 text-slate-300 font-bold whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-slate-300 font-bold whitespace-nowrap">
                       {ev.rule_id}
                     </td>
 
                     {/* Threat Score (Dual Hybrid Risk & Rule) */}
-                    <td className="py-3 px-3 whitespace-nowrap">
+                    <td className="py-2.5 px-2 whitespace-nowrap">
                       <div className="font-bold text-amber-400 font-mono">
                         {(ev.risk_score ?? ev.rule_score).toFixed(1)}
                       </div>
@@ -394,7 +395,7 @@ export const LiveEventsTable: React.FC<LiveEventsTableProps> = ({
                     </td>
 
                     {/* View Action Button & Decision Badge */}
-                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5 justify-end">
                         {(ev.action === "BLOCKED" || ev.action === "BLOCK") && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-950/80 text-rose-300 border border-rose-800 shadow-[0_0_8px_rgba(244,63,94,0.35)] animate-pulse">
