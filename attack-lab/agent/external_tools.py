@@ -28,6 +28,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:
+    from .store import redact_text
+except ImportError:  # pragma: no cover
+    from agent.store import redact_text
+
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -98,21 +103,6 @@ MAX_TIMEOUT_S = 600
 DEFAULT_TIMEOUT_S = 180
 _MAX_OUTPUT_BYTES = 5 * 1024 * 1024
 
-_SECRET_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"]+"),
-    re.compile(r"(?i)((?:password|passwd|api[._-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
-    re.compile(r"(?i)(cookie\s*:\s*)[^\r\n'\"]+"),
-)
-
-
-def redact_text(text: str) -> str:
-    """Che secret xuất hiện trong chuỗi tự do (command, PoC curl, log)."""
-    out = str(text or "")
-    for pat in _SECRET_PATTERNS:
-        out = pat.sub(r"\1<redacted>", out)
-    return out
-
-
 def _env_override(tool: str) -> str | None:
     val = (os.getenv(f"RED_TOOL_{tool.upper()}_PATH") or "").strip()
     return val or None
@@ -127,7 +117,7 @@ def find_tool(tool: str) -> str | None:
         found = shutil.which(name)
         if found:
             return found
-    if tool == "zap":  # ZAP Windows thường không vào PATH
+    if tool == "zap" and os.name == "nt":  # ZAP Windows thường không vào PATH
         for cand in (
             r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat",
             r"C:\Program Files (x86)\ZAP\Zed Attack Proxy\zap.bat",
@@ -138,16 +128,43 @@ def find_tool(tool: str) -> str | None:
     return None
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _extract_version_line(stdout: str, stderr: str) -> str:
+    """Chọn dòng phiên bản sạch, bỏ qua cảnh báo runtime và ASCII banner."""
+    combined = _ANSI_RE.sub("", f"{stdout or ''}\n{stderr or ''}")
+    candidates: list[str] = []
+    for raw in combined.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("warning:") or "projectdiscovery.io" in low or "press enter to continue" in low:
+            continue
+        alnum = sum(ch.isalnum() for ch in line)
+        art = sum(ch in r"/\_|" for ch in line)
+        if alnum == 0 or art > alnum:
+            continue
+        candidates.append(line)
+    for line in candidates:
+        if "version" in line.lower() or re.search(r"\bv?\d+\.\d+(?:\.\d+)?", line):
+            return redact_text(line)[:120]
+    return redact_text(candidates[0][:120]) if candidates else ""
+
+
 def _probe_version(tool: str, binary: str) -> str:
     try:
+        # zap.bat expects its install directory as cwd so it can locate zap-*.jar.
+        cwd = str(Path(binary).parent) if tool == "zap" and Path(binary).exists() else None
         proc = subprocess.run(
             [binary, *TOOL_DEFS[tool]["version_args"]],
+            stdin=subprocess.DEVNULL,
+            cwd=cwd,
             capture_output=True, text=True,
             timeout=25 if tool == "zap" else 10, shell=False,
-            cwd=str(Path(binary).parent) if tool == "zap" and Path(binary).parent != Path(".") else None,
         )
-        text = (proc.stdout or proc.stderr or "").strip().splitlines()
-        return redact_text(text[0][:120]) if text else ""
+        return _extract_version_line(proc.stdout, proc.stderr)
     except Exception:
         return ""
 
@@ -182,7 +199,7 @@ def _run_argv(argv: list[str], timeout_s: int) -> tuple[int, str, str, bool]:
     """Chạy argv không shell; trả (returncode, stdout, stderr, timed_out)."""
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True,
+            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=max(5, min(int(timeout_s), MAX_TIMEOUT_S)), shell=False,
         )
         return (
@@ -526,24 +543,28 @@ def run_nuclei(
     if not binary:
         return _missing_result("nuclei")
     base = target_url.rstrip("/")
-    urls = []
+    extra_urls: list[str] = []
     for ep in endpoints or []:
-        urls.append(ep if ep.startswith("http") else base + "/" + ep.lstrip("/"))
-    if not urls:
-        urls = [base + "/"]
+        full = ep if ep.startswith("http") else base + "/" + ep.lstrip("/")
+        if full != base + "/" and full not in extra_urls:
+            extra_urls.append(full)
+    max_extra = 4 if profile == "full" else 2
+    urls = [base + "/", *extra_urls[:max_extra]]
     templates = nuclei_templates(profile)
     with tempfile.TemporaryDirectory(prefix="pbl6-nuclei-") as td:
         targets_file = Path(td) / "targets.txt"
-        targets_file.write_text("\n".join(sorted(set(urls))), encoding="utf-8")
+        targets_file.write_text("\n".join(urls), encoding="utf-8")
         out_file = Path(td) / "findings.jsonl"
         argv = [binary, "-l", str(targets_file)]
         for tpl in templates:
             argv += ["-t", tpl]
+        if profile != "full":
+            argv += ["-tags", "api,swagger,openapi,debug,cors,headers,env,config"]
         argv += [
             "-etags", "dos,fuzz,bruteforce,intrusive",
             "-rl", str(MAX_RATE), "-c", "10", "-bs", "5",
             "-timeout", "5", "-retries", "0",
-            "-jsonl", "-o", str(out_file), "-silent", "-nc",
+            "-jsonl", "-o", str(out_file), "-silent", "-nc", "-duc",
         ]
         argv += _header_args(headers)
         result = _base_result("nuclei", argv)
@@ -608,7 +629,7 @@ def run_katana(
         argv = [
             binary, "-u", target_url, "-d", "2", "-jc", "-fx",
             "-c", "5", "-rl", "20", "-timeout", "5",
-            "-j", "-o", str(out_file), "-nc",
+            "-j", "-o", str(out_file), "-nc", "-duc",
         ]
         argv += _header_args(headers)
         result = _base_result("katana", argv)
@@ -720,8 +741,9 @@ class InteractshSession:
         payload_file = td / "payload.txt"
         self.argv = [binary, "-json", "-o", str(self._out_file), "-ps", "-psf", str(payload_file), "-pi", "2"]
         self._proc = subprocess.Popen(
-            self.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False,
-            start_new_session=True,
+            self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, shell=False,
+            start_new_session=(os.name != "nt"),
         )
         deadline = time.monotonic() + max(1.0, wait_payload_s)
         while time.monotonic() < deadline:
@@ -747,16 +769,26 @@ class InteractshSession:
         started = time.perf_counter()
         stdout = stderr = ""
         if self._proc is not None:
-            try:
-                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                self._proc.terminate()
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    self._proc.terminate()
+            else:
+                # Windows: kill the entire process tree so .cmd/.bat children release stdout/stderr pipes.
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(self._proc.pid)],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10, shell=False,
+                )
             try:
                 stdout, stderr = self._proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        self._proc.kill()
+                else:
                     self._proc.kill()
                 stdout, stderr = self._proc.communicate(timeout=10)
         text = ""
@@ -844,21 +876,29 @@ def run_sqlmap(
     binary = find_tool("sqlmap")
     if not binary:
         return _missing_result("sqlmap")
-    base = target_url.rstrip("/")
-    if endpoints:
-        urls = select_scan_targets(target_url, endpoints, limit=3)
-    else:
-        prefix = "/api/proxy" if ":8000" in base else ""
-        urls = [base + prefix + "/api/v1/vulnerable/books/search/?q=test"]
+    param_eps = [ep for ep in (endpoints or []) if "?" in str(ep or "")]
+    if not param_eps:
+        return {
+            "tool": "sqlmap",
+            "status": "skipped",
+            "command_redacted": [],
+            "duration_ms": 0.0,
+            "findings": [],
+            "endpoints": [],
+            "raw_tail": "",
+            "error": "Không có endpoint có tham số (?param=...) để chạy sqlmap.",
+        }
+    urls = select_scan_targets(target_url, param_eps, limit=3)
     level, risk = ("2", "2") if profile == "full" else ("1", "1")
     per_url_timeout = max(30, int(timeout_s) // max(1, len(urls)))
     all_findings: list[dict[str, Any]] = []
     last_argv: list[str] = [binary]
-    outputs: list[str] = []
+    stdouts: list[str] = []
+    stderrs: list[str] = []
     started = time.perf_counter()
-    rc, timed_out = 0, False
+    first_bad_rc, timed_out = 0, False
     with tempfile.TemporaryDirectory(prefix="pbl6-sqlmap-") as td:
-        for url in urls:
+        for url_idx, url in enumerate(urls, start=1):
             argv = [binary, "-u", url, "--batch", "--disable-coloring",
                     "--level", level, "--risk", risk, "--threads", "4",
                     "--timeout", "10", "--retries", "1",
@@ -869,16 +909,23 @@ def run_sqlmap(
             last_argv = argv
             rc, stdout, stderr, to = _run_argv(argv, per_url_timeout)
             timed_out = timed_out or to
-            outputs.append(stdout + "\n" + stderr)
-            all_findings += parse_sqlmap_output(stdout + "\n" + stderr, url)
+            if rc not in (0, 1) and first_bad_rc == 0:
+                first_bad_rc = rc
+            stdouts.append(stdout)
+            stderrs.append(stderr)
+            for finding in parse_sqlmap_output(stdout + "\n" + stderr, url):
+                param = finding.get("evidence", {}).get("param", "p")
+                finding["finding_id"] = f"sqlmap-{url_idx}-{param}-{len(all_findings) + 1}"
+                all_findings.append(finding)
     result = _base_result("sqlmap", last_argv)
     result["findings"] = all_findings
-    result["endpoints"] = [_path_of(u) for u in urls]
     result["profile"] = profile
     result["scanned_targets"] = urls
     if not all_findings:
         result["note"] = zero_finding_note("sqlmap", profile, urls)
-    return _finish(result, started, rc, "\n".join(outputs), "", timed_out)
+    finished = _finish(result, started, first_bad_rc, "\n".join(stdouts), "\n".join(stderrs), timed_out)
+    finished["endpoints"] = [_path_of(u) for u in urls]
+    return finished
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +989,8 @@ def _start_zap_daemon(binary: str, port: int, api_key: str) -> subprocess.Popen:
             "-config", "api.addrs.addr.regex=false",
             "-config", f"scanner.threadPerHost={min(5, MAX_CONCURRENCY)}"]
     cwd = str(Path(binary).parent) if Path(binary).parent != Path(".") else None
-    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, shell=False, cwd=cwd)
 
 

@@ -1027,6 +1027,7 @@ CONSOLES_HTML = """<!doctype html>
                 <span class="v-${esc(a.verdict)} mono" style="white-space:nowrap">${esc(a.status_code)} · ${esc(a.verdict)} · ${esc(Math.round(Number(a.latency_ms || 0)))}ms</span>
               </div>`).join("")}</div>`
           : "";
+        const fromTool = (s.input && s.input.discovered_by) ? s.input.discovered_by : "";
         return `
           <div class="tl-item${sel}" onclick="selectStep(${idx})">
             <span class="tl-node ${m[2]}">${m[3]}</span>
@@ -1039,6 +1040,7 @@ CONSOLES_HTML = """<!doctype html>
                 <span>${esc(stageVi)}</span>
                 <span>·</span>
                 <span class="mono">${esc(s.tool || "-")}</span>
+                ${fromTool ? `<span class="badge">từ ${esc(fromTool)}</span>` : ""}
                 ${ms > 0 ? `<span>·</span><span class="mono">${esc(ms)} ms</span>` : ""}
               </div>
               ${s.reasoning ? `<div class="tl-reason">${esc(s.reasoning)}</div>` : ""}

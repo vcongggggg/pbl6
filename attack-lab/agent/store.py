@@ -109,8 +109,11 @@ def redact_secrets(value: Any, _depth: int = 0) -> Any:
 
 
 _SECRET_TEXT_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"]+"),
-    re.compile(r"(?i)((?:password|passwd|api[_-]?key|access_token|auth_token|refresh_token|csrf\w*)\s*[=:]\s*)[^\s&'\"]+"),
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s'\"\\,}]+"),
+    re.compile(
+        r'(?i)((?:password|passwd|api[._-]?key|access_token|auth_token|refresh_token|csrf\w*)(?:\\?["\'])?\s*[=:]\s*(?:\\?["\'])?)[^\s&\'",}\\]+'
+    ),
+    re.compile(r'(?i)((?:\\?["\'])token(?:\\?["\'])\s*:\s*(?:\\?["\']))[^\s&\'",}\\]+'),
     re.compile(r"(?i)(cookie\s*:\s*)[^\r\n'\"]+"),
 )
 

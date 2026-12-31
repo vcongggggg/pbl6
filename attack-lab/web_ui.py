@@ -859,6 +859,86 @@ async def external_tools_status(request: Request) -> dict[str, Any]:
     return {"count": len(tools), "tools": tools, "default_wordlist": _default_wordlist()}
 
 
+_STATIC_ASSET_EXTS = (
+    ".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+    ".ico", ".woff", ".woff2", ".map", ".ttf", ".eot",
+)
+
+
+def _is_static_path(raw_ep: str) -> bool:
+    path = urllib.parse.urlsplit(raw_ep or "").path.lower()
+    return any(path.endswith(ext) for ext in _STATIC_ASSET_EXTS)
+
+
+def _cases_from_discovered_endpoints(
+    endpoints: list[str],
+    tool_name: str,
+    campaign: str,
+    payload_variants: int,
+    existing_cases: list[dict[str, Any]],
+    max_extra: int = 6,
+) -> list[dict[str, Any]]:
+    """Chuyển endpoint phát hiện từ katana/ffuf thành test case deduped cho pha probe."""
+    seen_eps: set[tuple[str, tuple[str, ...]]] = set()
+    ep_dicts: list[dict[str, Any]] = []
+    allowed_paths: set[str] = set()
+    for raw in endpoints or []:
+        parts = urllib.parse.urlsplit(str(raw or "").strip())
+        path = parts.path or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        if _is_static_path(path):
+            continue
+        qparams = tuple(sorted(urllib.parse.parse_qs(parts.query, keep_blank_values=True).keys()))
+        key = (path, qparams)
+        if key in seen_eps:
+            continue
+        seen_eps.add(key)
+        allowed_paths.add(path)
+        ep_dicts.append({
+            "path": path,
+            "method": "GET",
+            "parameters": [
+                {"name": k, "location": "query", "param_type": "string"}
+                for k in qparams
+            ],
+        })
+    if not ep_dicts:
+        return []
+    synthesized = OpenAPIPayloadSynthesizer({"endpoints": ep_dicts}).synthesize_test_cases(
+        campaign=campaign, payload_variants=payload_variants,
+    )
+    seen_cases = {
+        (
+            str(c.get("method") or "GET").upper(),
+            str(c.get("endpoint") or ""),
+            str(c.get("family") or ""),
+            str(c.get("param_name") or ""),
+        )
+        for c in existing_cases
+    }
+    added: list[dict[str, Any]] = []
+    for case in synthesized:
+        ep_path = str(case.get("endpoint") or "")
+        if ep_path not in allowed_paths:
+            continue
+        ck = (
+            str(case.get("method") or "GET").upper(),
+            ep_path,
+            str(case.get("family") or ""),
+            str(case.get("param_name") or ""),
+        )
+        if ck in seen_cases:
+            continue
+        seen_cases.add(ck)
+        enriched = dict(case)
+        enriched["discovered_by"] = tool_name
+        added.append(enriched)
+        if len(added) >= max_extra:
+            break
+    return added
+
+
 @app.post("/api/tools/run")
 async def run_external_tools(req: ToolsRunRequest, request: Request) -> dict[str, Any]:
     """Chạy độc lập các công cụ ngoài đã chọn (demo từng công cụ trong Studio)."""
@@ -871,6 +951,11 @@ async def run_external_tools(req: ToolsRunRequest, request: Request) -> dict[str
             sess = _AUTH_SESSIONS.get(req.auth_session_id)
         if sess is None:
             raise HTTPException(status_code=401, detail="auth_session_id không tồn tại hoặc đã hết hạn.")
+        if sess["target"] != target:
+            raise HTTPException(
+                status_code=400,
+                detail="auth_session_id thuộc target khác — đăng nhập lại cho target này.",
+            )
         auth_session = sess["auth"]
     headers = _external_headers(auth_session)
     wordlist = (req.wordlist or "").strip() or _default_wordlist()
@@ -1378,6 +1463,7 @@ async def attack_stream(
                 "OpenAPIPayloadSynthesizer + PentestDQNAdvisor" if dqn_case_plan else "OpenAPIPayloadSynthesizer",
                 "AI lập kế hoạch kiểm thử",
                 "done",
+                step_key="plan",
                 reasoning=f"Chọn {len(selected_cases)} kịch bản cho chiến dịch '{campaign}' theo chiến lược '{strategy}'.",
                 input_data={"campaign": campaign, "strategy": strategy, "max_cases": max_cases, "payload_variants": payload_variants},
                 output_data={
@@ -1393,13 +1479,23 @@ async def attack_stream(
         # ---- Công cụ chuẩn ngành bên ngoài (Nuclei/ffuf/Katana/Dalfox/...) ----
         _ext_headers = _external_headers(auth_session)
         _case_endpoints: list[str] = []
+        _seen_case_endpoints: set[str] = set()
+
+        def _add_case_endpoint(raw_ep: str) -> None:
+            ep_str = str(raw_ep or "").strip()
+            if not ep_str or _is_static_path(ep_str):
+                return
+            if ep_str in _seen_case_endpoints:
+                return
+            _seen_case_endpoints.add(ep_str)
+            _case_endpoints.append(ep_str)
+
         for _c in selected_cases:
             _ep = str(_c.get("endpoint") or "")
             _param = str(_c.get("param_name") or "")
             if _ep and _param and str(_c.get("request_type") or "query") == "query" and "?" not in _ep:
                 _ep = f"{_ep}?{_param}=test"
-            if _ep:
-                _case_endpoints.append(_ep)
+            _add_case_endpoint(_ep)
 
         # Phiên Interactsh sống suốt campaign để probe blind/OOB dùng domain thật.
         _interactsh_session: InteractshSession | None = None
@@ -1411,7 +1507,7 @@ async def attack_stream(
         _discovery_compare: dict[str, Any] = {}
 
         async def _external_phase(tool_names: list[str]):
-            """Chạy từng công cụ ngoài, phát step SSE + gom finding vào report."""
+            """Chạy từng công cụ ngoài, phát step SSE + nối kết quả sang pha sau."""
             for _tool in tool_names:
                 # Katana/ffuf have already run in the recon phase so their
                 # endpoint results were available to DQN case synthesis.
@@ -1444,11 +1540,25 @@ async def attack_stream(
                 studio_findings.extend(_findings)
                 _eps = _result.get("endpoints") or []
                 _status = str(_result.get("status") or "error")
-                _step_status = "finding" if _findings else ("done" if _status == "ok" else "error")
-                _reason = (
-                    str(_result.get("note") or f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới.")
-                    if _status == "ok" else str(_result.get("error") or _status)
-                )
+                _step_status = "finding" if _findings else ("done" if _status == "ok" else ("skipped" if _status == "skipped" else "error"))
+                _new_cases: list[dict[str, Any]] = []
+                if _tool in ("katana", "ffuf") and _eps:
+                    for _e in _eps:
+                        _add_case_endpoint(_e)
+                    _new_cases = _cases_from_discovered_endpoints(
+                        _eps, _tool, campaign, payload_variants, selected_cases, max_extra=6,
+                    )
+                    if _new_cases:
+                        selected_cases.extend(_new_cases)
+                if _status == "ok":
+                    if _result.get("note"):
+                        _reason = str(_result["note"])
+                    elif _tool in ("katana", "ffuf") and _eps:
+                        _reason = f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới (+{len(_new_cases)} case đưa vào Red Team)."
+                    else:
+                        _reason = f"{_tool}: {len(_findings)} finding, {len(_eps)} endpoint mới."
+                else:
+                    _reason = str(_result.get("error") or _status)
                 yield _sse_frame("external_tool", _result)
                 yield _sse_frame("step", _make_step(
                     _stage, _tool, f"Công cụ ngoài: {_tool}", _step_status,
@@ -1458,12 +1568,32 @@ async def attack_stream(
                     input_data={"target_url": _scan_target, "profile": external_profile,
                                 "command": " ".join(_result.get("command_redacted") or [])},
                     output_data={"status": _status, "findings": _findings, "endpoints": _eps[:100],
+                                 "cases_added": len(_new_cases),
                                  "payload_url": _result.get("payload_url", ""),
                                  "note": _result.get("note", ""),
                                  "scanned_targets": _result.get("scanned_targets", []),
                                  "raw_tail": _result.get("raw_tail", ""), "error": _result.get("error", "")},
                     finding_count=len(_findings),
                 ))
+                if _new_cases:
+                    yield _sse_frame(
+                        "step",
+                        _make_step(
+                            "plan",
+                            "OpenAPIPayloadSynthesizer + PentestDQNAdvisor" if strategy == "dqn" else "OpenAPIPayloadSynthesizer",
+                            "AI lập kế hoạch kiểm thử",
+                            "done",
+                            step_key="plan",
+                            reasoning=f"Cập nhật kế hoạch: {len(selected_cases)} kịch bản (bổ sung {len(_new_cases)} case từ {_tool}).",
+                            input_data={"campaign": campaign, "strategy": strategy, "max_cases": max_cases, "payload_variants": payload_variants},
+                            output_data={
+                                "cases_synthesized": len(cases) + len(_new_cases),
+                                "cases_selected": len(selected_cases),
+                                "discovered_by": _tool,
+                                "endpoints": [f"{str(c.get('method') or 'GET').upper()} {c.get('endpoint', '')} ({c.get('family', '')})" for c in selected_cases],
+                            },
+                        ),
+                    )
 
         async for _frame in _external_phase(["katana", "ffuf"]):
             yield _frame
@@ -2088,7 +2218,13 @@ async def attack_stream(
                     }
                 return ev_data
 
-            def _collect_case_step(case_events: list[tuple[str, dict[str, Any]]], *, step_key: str | None = None, finalize: bool = True) -> dict[str, Any] | None:
+            def _collect_case_step(
+                case_events: list[tuple[str, dict[str, Any]]],
+                *,
+                step_key: str | None = None,
+                finalize: bool = True,
+                discovered_by: str = "",
+            ) -> dict[str, Any] | None:
                 probe_evs = [d for n, d in case_events if n == "probe"]
                 if not probe_evs:
                     return None
@@ -2138,6 +2274,9 @@ async def attack_stream(
                         "remediation": remediation_for_family(family_c),
                     })
 
+                _step_input: dict[str, Any] = {"endpoint": ep, "method": method_c, "family": family_c, "strategy": strategy, "attempts": len(probe_evs)}
+                if discovered_by:
+                    _step_input["discovered_by"] = discovered_by
                 tool_name = "EvasionEngine + PentestDQNAdvisor" if strategy == "dqn" else ("EvasionEngine" if strategy == "random" else "HttpDispatcher (Static)")
                 return _make_step(
                     "probe",
@@ -2147,7 +2286,7 @@ async def attack_stream(
                     step_key=step_key,
                     duration_ms=total_ms,
                     reasoning=reason,
-                    input_data={"endpoint": ep, "method": method_c, "family": family_c, "strategy": strategy, "attempts": len(probe_evs)},
+                    input_data=_step_input,
                     output_data={
                         "verdict": verdict_final,
                         "status_code": last.get("status_code"),
@@ -2252,6 +2391,10 @@ async def attack_stream(
                     _case_ep = str(case.get("endpoint") or "")
                     _case_m = str(case.get("method") or "GET").upper()
                     _case_fam = str(case.get("family") or "")
+                    _case_src = str(case.get("discovered_by") or "")
+                    _run_input: dict[str, Any] = {"endpoint": _case_ep, "method": _case_m, "family": _case_fam, "strategy": strategy}
+                    if _case_src:
+                        _run_input["discovered_by"] = _case_src
                     yield _sse_frame(
                         "step",
                         _make_step(
@@ -2261,7 +2404,7 @@ async def attack_stream(
                             "running",
                             step_key=_case_key,
                             reasoning="Đang gửi request kiểm thử đầu tiên...",
-                            input_data={"endpoint": _case_ep, "method": _case_m, "family": _case_fam, "strategy": strategy},
+                            input_data=_run_input,
                         ),
                     )
                     _case_evs: list[tuple[str, dict[str, Any]]] = []
@@ -2270,34 +2413,36 @@ async def attack_stream(
                         _case_evs.append((ev_name, stamped))
                         yield _sse_frame(ev_name, stamped)
                         if ev_name == "probe":
-                            live_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=False)
+                            live_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=False, discovered_by=_case_src)
                             if live_step is not None:
                                 yield _sse_frame("step", live_step)
                         aux_step = _collect_aux_step(ev_name, stamped)
                         if aux_step is not None:
                             yield _sse_frame("step", aux_step)
-                    case_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=True)
+                    case_step = _collect_case_step(_case_evs, step_key=_case_key, finalize=True, discovered_by=_case_src)
                     if case_step is not None:
                         yield _sse_frame("step", case_step)
             else:
                 sem = asyncio.Semaphore(concurrency)
 
-                async def _run_guarded(idx_case: int, case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+                async def _run_guarded(idx_case: int, case: dict[str, Any]) -> tuple[int, list[tuple[str, dict[str, Any]]]]:
                     async with sem:
-                        return [ev async for ev in _run_one_case(idx_case, case, totals, round_counter)]
+                        return idx_case, [ev async for ev in _run_one_case(idx_case, case, totals, round_counter)]
 
                 _tasks = [asyncio.create_task(_run_guarded(i, c)) for i, c in enumerate(selected_cases)]
                 try:
                     for _finished in asyncio.as_completed(_tasks):
+                        _done_idx, _raw_evs = await _finished
+                        _case_src = str(selected_cases[_done_idx].get("discovered_by") or "")
                         _case_evs = []
-                        for ev_name, ev_data in await _finished:
+                        for ev_name, ev_data in _raw_evs:
                             stamped = _stamp_event(ev_name, ev_data)
                             _case_evs.append((ev_name, stamped))
                             yield _sse_frame(ev_name, stamped)
                             aux_step = _collect_aux_step(ev_name, stamped)
                             if aux_step is not None:
                                 yield _sse_frame("step", aux_step)
-                        case_step = _collect_case_step(_case_evs)
+                        case_step = _collect_case_step(_case_evs, discovered_by=_case_src)
                         if case_step is not None:
                             yield _sse_frame("step", case_step)
                 finally:
@@ -2345,8 +2490,16 @@ async def attack_stream(
                 )
                 for _s in studio_steps:
                     _store.save_step(saved_run_id, _s)
-                for _f in studio_findings:
-                    _store.save_finding(saved_run_id, _f)
+                _seen_fids: set[str] = set()
+                for _f_idx, _f in enumerate(studio_findings, start=1):
+                    _fid_raw = str(_f.get("finding_id") or f"finding-{_f_idx}")
+                    _fid = _fid_raw
+                    _dup_n = 2
+                    while _fid in _seen_fids:
+                        _fid = f"{_fid_raw}-{_dup_n}"
+                        _dup_n += 1
+                    _seen_fids.add(_fid)
+                    _store.save_finding(saved_run_id, {**_f, "finding_id": _fid} if _fid != _fid_raw else _f)
                 _store.update_summary(saved_run_id, final_summary)
                 _run_doc = _store.load_run(saved_run_id)
                 if _run_doc is not None:
